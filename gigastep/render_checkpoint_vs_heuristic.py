@@ -15,7 +15,7 @@ from mava.systems.ppo.types import (
 )
 from mava.utils.checkpointing import Checkpointer
 from mava.utils.network_utils import get_action_head
-from mava.wrappers import AgentIDWrapper, AutoResetWrapper, GigastepWrapper
+from mava.wrappers import AgentIDWrapper, AutoResetWrapper, HeuristicEnemyGigastepWrapper
 from omegaconf import DictConfig, OmegaConf
 
 from gigastep import ScenarioBuilder
@@ -111,7 +111,9 @@ def render(config: DictConfig):
     # --- Initialize environment --- #
     scenario = ScenarioBuilder.from_config(config.env.scenario.task_config)
     env = AutoResetWrapper(
-        AgentIDWrapper(GigastepWrapper(scenario.make(**config.env.kwargs), has_global_state=True))
+        AgentIDWrapper(
+            HeuristicEnemyGigastepWrapper(scenario.make(**config.env.kwargs), has_global_state=True)
+        )
     )
 
     # --- Initialize actor and critic --- #
@@ -167,7 +169,9 @@ def render(config: DictConfig):
     config.logger.system_name = "rec_mappo"
     # Need to provide specific checkpoint UID to load from
     loaded_checkpoint = Checkpointer(
-        model_name=config.logger.system_name, rel_dir="checkpoints", checkpoint_uid="20250821092339"
+        model_name=config.logger.system_name,
+        rel_dir="checkpoints",
+        checkpoint_uid="mappo_new_dynamics_gigastep_heuristic_5v5_seed_46",
     )
     # Restore the learner state from the checkpoint
     restored_params, _ = loaded_checkpoint.restore_params(

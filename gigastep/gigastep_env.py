@@ -1,5 +1,6 @@
 from functools import partial
 
+import chex
 import jax
 import jax.numpy as jnp
 import type_enforced
@@ -290,52 +291,95 @@ class GigastepEnv:
         return self.action_space.n
 
     @partial(jax.jit, static_argnums=(0,))
-    def _step_agents(self, state, action, max_thrust):
-        """return next_state"""
-        c_heading = 4
-        c_dive = 5
-        c_dive_throttle = 0.5
-        c_throttle = 1.5
-        v_min = 1.3
-        g = 9.81
-        v_resistance = 0.4
+    def _step_agents(self, state: dict, action: jax.Array, max_thrust: float) -> dict:
+        """Updates physics model of agent.
 
+        Args:
+            state (dict): Current model state.
+            action (jax.Array): Agent's action.
+            max_thrust (float): Maximum thrust.
+
+        Returns:
+            dict: New model state after action is applied.
+        """
+        # --- Gains and limits --- #
+        dt = self.time_delta
+        g = 9.81
+        v_min = 1.3
+        v_max = 12.0
+        v_eps = 0.3
+
+        # --- Attitude response --- #
+        k_roll = 2.0  # rad/s per unit aileron (aileron command interpreted as a rate)
+        k_pitch = 1.8  # rad/s per unit elevator (elevator command interpreted as a rate)
+        d_att = (
+            0.6  # attitude "spring/damper" toward 0 if stick is released (like plane leveling out)
+        )
+
+        # --- Speed response --- #
+        k_thrust = 1.5  # thrust gain (scales with per-agent max_thrust)
+        drag_q = 0.4  # quadratic drag coefficient
+        k_bank = 0.6  # bank-induced drag coefficient
+
+        # --- Collect agent's action --- #
         if self.discrete_actions:
             action = self.action_lut[action].reshape(3).astype(jnp.float32)
-
         action = jnp.clip(action, -1, 1)
-        u_heading, u_dive, u_throttle = action
+        aileron, elevator, throttle = jnp.clip(action, -1.0, 1.0)
         # x, y, z, v, heading, health, seen, alive, team = state
         alive = state["alive"]
 
-        # Change heading and pitch based on action
-        heading = state["heading"] + self.time_delta * u_heading * c_heading * alive
-        # keep within pi
-        heading = jnp.fmod(heading + jnp.pi, 2 * jnp.pi) - jnp.pi
+        # --- Get current state --- #
+        roll = state["roll"]
+        pitch = state["pitch"]
+        heading = state["heading"]
+        v = state["v"]
 
-        # Apply throttle
-        v = state["v"] + self.time_delta * u_throttle * c_throttle * alive * max_thrust
-        v = v - self.time_delta * v_resistance * jnp.square(v) * alive
+        # --- Attitude update --- #
+        # First-order response + mild self-centering (d_att term)
+        roll_dot = k_roll * aileron - d_att * roll
+        pitch_dot = k_pitch * elevator - d_att * pitch
+        roll = roll + dt * roll_dot * alive
+        pitch = pitch + dt * pitch_dot * alive
+        # avoid singularities; ±~51.5° is plenty for this toy model
+        pitch = jnp.clip(pitch, -0.9, 0.9)
 
-        vx = v * jnp.cos(heading)
-        vy = v * jnp.sin(heading)
-        vz = c_dive * u_dive
+        # Coordinated-turn yaw rate: ψ̇ ≈ g * tan(φ) / V (scaled by cos θ to temper at high pitch)
+        turn_rate = g * jnp.tan(roll) / jnp.maximum(v, v_eps) * jnp.cos(pitch)
+        heading = heading + dt * turn_rate * alive
+        heading = jnp.fmod(heading + jnp.pi, 2.0 * jnp.pi) - jnp.pi  # wrap to (-π, π]
 
-        x = state["x"] + self.time_delta * vx * alive
-        y = state["y"] + self.time_delta * vy * alive
-        z = state["z"] + self.time_delta * vz * alive
-        z = jnp.clip(z, 0, self.z_max)
+        # --- Speed update --- #
+        # Map throttle [-1,1] -> [0,1]
+        thr_frac = 0.5 * (throttle + 1.0)
+        drag_bank = (
+            1.0 + k_bank * jnp.tan(roll) ** 2
+        )  # ~induced drag ~ n^2, n≈1/cos(roll), bleed speed in hard turns
+        dv = (
+            k_thrust * thr_frac * max_thrust - drag_q * drag_bank * v * v - g * jnp.sin(pitch)
+        ) * dt
+        v = jnp.clip(v + dv, v_min, v_max)
 
-        z_delta = state["z"] - z
-        v_new = jnp.sqrt(
-            jnp.maximum(jnp.square(v) + c_dive_throttle * g * z_delta, jnp.square(v_min))
-        )  # 0 at minimum
+        # --- Translate body velocity to world ---
+        vxy = v * jnp.cos(pitch)
+        vx = vxy * jnp.cos(heading)
+        vy = vxy * jnp.sin(heading)
+        vz = v * jnp.sin(pitch)
+
+        # --- Update state --- #
+        x = state["x"] + dt * vx * alive
+        y = state["y"] + dt * vy * alive
+        z = state["z"] + dt * vz * alive
+        z = jnp.clip(z, 0, self.z_max)  # keep within vertical bounds
+
         next_state = {
             "x": x,
             "y": y,
             "z": z,
-            "v": v_new,
+            "v": v,
             "heading": heading,
+            "roll": roll,
+            "pitch": pitch,
             "health": state["health"],
             "alive": alive,
             "sprite": state["sprite"],
@@ -345,7 +389,7 @@ class GigastepEnv:
 
     # @partial(jax.jit, static_argnums=(0,))
     @type_enforced.Enforcer
-    def step(self, states: tuple[dict, dict], actions, key):
+    def step(self, states: tuple[dict, dict], actions: jax.Array | int, key: chex.PRNGKey):
         """returns obs, next_states, reward, dones, episode_done"""
         # --- Step through individual agent physics models --- #
         v_step = jax.vmap(self._step_agents)
@@ -675,6 +719,8 @@ class GigastepEnv:
             "z": z,
             "v": agent_states["v"],
             "heading": agent_states["heading"],
+            "roll": agent_states["roll"],
+            "pitch": agent_states["pitch"],
             "health": health,
             "alive": alive,
             "sprite": agent_states["sprite"],
@@ -1136,6 +1182,9 @@ class GigastepEnv:
             maxval=self._maps["start_heading_b"][map_idx][1],
             dtype=self.precision,
         )
+        roll = jnp.zeros(self.n_agents, dtype=self.precision)
+        pitch = jnp.zeros(self.n_agents, dtype=self.precision)
+
         # To avoid collisions in the reset step, we resample agents that are too close to each other or to boxes
         # up to 3 times
         for i in range(3):
@@ -1208,6 +1257,8 @@ class GigastepEnv:
             "z": z,
             "v": v,
             "heading": heading,
+            "roll": roll,
+            "pitch": pitch,
             "health": health,
             "alive": alive,
             "sprite": self._per_agent_sprites,
