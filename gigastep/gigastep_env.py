@@ -267,11 +267,13 @@ class GigastepEnv:
         self._obs_type = obs_type
 
         # --- Set teams --- #
+        # For RGB obs/rendering, team 0 is mapped to blue, team 1 is mapped to red;
+        # for ego-centric versions, blue are allies, red are enemies from the PoV of any ego agent
         if per_agent_team is None:
-            team_blue = self.n_agents // 2
-            team_red = self.n_agents - team_blue
+            team0_count = self.n_agents // 2
+            team1_count = self.n_agents - team0_count
             per_agent_team = jnp.concatenate(
-                [jnp.ones((team_blue,)), jnp.zeros((team_red,))], axis=0
+                [jnp.zeros((team0_count,)), jnp.ones((team1_count,))], axis=0
             )
         self._per_agent_team = per_agent_team
         n_ego_agents = 0
