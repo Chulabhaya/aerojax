@@ -14,6 +14,7 @@ class ScenarioBuilder:
         self._per_agent_damage_range = []
         self._per_agent_thrust = []
         self._per_agent_idle_reward = []
+        self._num_agent_types = None
         self._map = "empty"
         self._map_size = None
         self._kwargs = {}
@@ -48,19 +49,45 @@ class ScenarioBuilder:
 
     def add_type(self, team, agent_type):
         if agent_type == "default":
-            self.add(team=team, sprite=1, max_health=1, range=1, thrust=1)
+            self.add(
+                team=team, sprite=1, max_health=1, range=1, damage_range=1, idle_reward=0, thrust=1
+            )
         elif agent_type == "more_health":
-            self.add(team=team, sprite=7, max_health=3, range=1, thrust=1)
+            self.add(
+                team=team, sprite=7, max_health=3, range=1, damage_range=1, idle_reward=0, thrust=1
+            )
         elif agent_type == "more_range":
-            self.add(team=team, sprite=3, max_health=0.5, range=2, thrust=1)
+            self.add(
+                team=team,
+                sprite=3,
+                max_health=0.5,
+                range=2,
+                damage_range=1,
+                idle_reward=0,
+                thrust=1,
+            )
         elif agent_type == "faster":
-            self.add(team=team, sprite=5, max_health=1, range=1, thrust=2)
+            self.add(
+                team=team, sprite=5, max_health=1, range=1, damage_range=1, idle_reward=0, thrust=2
+            )
         elif agent_type == "super":
-            self.add(team=team, sprite=6, max_health=3, range=1, thrust=0.8)
+            self.add(
+                team=team,
+                sprite=6,
+                max_health=3,
+                range=1,
+                damage_range=1,
+                idle_reward=0,
+                thrust=0.8,
+            )
         elif agent_type == "seeker":
-            self.add(team=team)
+            self.add(
+                team=team, sprite=2, max_health=1, range=1, damage_range=1, idle_reward=0, thrust=1
+            )
         elif agent_type == "hider":
-            self.add(team=team, damage_range=0, idle_reward=1)
+            self.add(
+                team=team, sprite=4, max_health=1, range=1, damage_range=0, idle_reward=1, thrust=1
+            )
         else:
             raise ValueError(f"Unknown agent type {agent_type}")
 
@@ -89,6 +116,7 @@ class ScenarioBuilder:
             "per_agent_damage_range": jnp.array(self._per_agent_damage_range),
             "per_agent_thrust": jnp.array(self._per_agent_thrust),
             "per_agent_idle_reward": jnp.array(self._per_agent_idle_reward),
+            "num_agent_types": self._num_agent_types,
             "maps": self._map,
         }
         if self._map_size is not None:
@@ -105,6 +133,9 @@ class ScenarioBuilder:
         for agents_type, num in config["team_1"].items():
             for _ in range(num):
                 builder.add_type(1, agents_type)
+
+        # Calculate the number of unique types
+        builder._num_agent_types = len(set(builder._per_agent_sprites))
 
         map = config.get("map", "all")
         map_size = config.get("map_size", None)
