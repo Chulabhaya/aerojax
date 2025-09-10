@@ -87,65 +87,129 @@ def draw_agents_from_ego(obs, x, y, z, teams, seen, agent_id, sprite):
 
 
 class GigastepEnv:
+    """Gigastep is a low-fidelity, aerial-platform-based, multi-agent reinforement learning environment with 3D physics that contains several tactical scenarios such as within-visual-range (WVR) combat, beyond-visual-range (BVR) combat, hide-and-seek, and waypoint following."""
+
     def __init__(
         self,
-        very_close_cone_depth=1.0,
-        cone_depth=3.0,
-        cone_angle=jnp.pi * 0.75,
-        damage_cone_depth=2.05,
-        damage_cone_angle=jnp.pi / 4,
-        damage_per_second=1,
-        min_tracking_time=3,
-        max_tracking_time=10,
-        communication_range=8,
-        healing_per_second=0.1,
-        use_stochastic_obs=True,
-        use_stochastic_comm=True,
-        enable_waypoints=False,
-        collision_range=0.4,
-        collision_altitude=0.5,
-        limit_x=10,
-        limit_y=10,
-        waypoint_size=0.6,
-        resolution_x=84,
-        resolution_y=84,
-        n_agents=10,
-        maps="empty",
-        per_agent_sprites=None,
-        per_agent_thrust=None,
-        per_agent_max_health=None,
-        per_agent_range=None,
-        per_agent_damage_range=None,
-        per_agent_team=None,
-        per_agent_idle_reward=None,
-        reward_game_won=10,
-        reward_defeat_one_opponent=100,
-        reward_detection=0,
-        reward_damage=0,
-        reward_idle=0,
-        reward_agent_disabled=0,
-        reward_collision_agent=0,
-        reward_collision_obstacle=0,
-        reward_hit_waypoint=0,
-        divide_reward_by_team_size=True,
-        discrete_actions=False,
-        obs_type="rgb",
-        max_agent_in_vec_obs=15,
-        max_episode_length=500,
-        episode_ends_one_team_dead=True,
-        jit=True,
-        debug_reward=False,
-        precision=jnp.float32,
-        enable_view_cone_overlay=False,
+        very_close_cone_depth: float = 1.0,
+        cone_depth: float = 8.0,
+        cone_horizontal_angle: float = jnp.deg2rad(60.0),
+        cone_vertical_angle: float = jnp.deg2rad(30.0),
+        damage_cone_depth: float = 4.0,
+        damage_cone_horizontal_angle: float = jnp.deg2rad(60.0),
+        damage_cone_vertical_angle: float = jnp.deg2rad(30.0),
+        damage_per_second: float = 0.1,
+        min_tracking_time: float = 3,
+        max_tracking_time: float = 10,
+        communication_range: float = 8,
+        healing_per_second: float = 0.01,
+        use_stochastic_obs: bool = True,
+        use_stochastic_comm: bool = True,
+        enable_waypoints: bool = False,
+        collision_range: float = 0.8,
+        collision_altitude: float = 0.4,
+        limit_x: float = 20,
+        limit_y: float = 20,
+        limit_z: float = 15,
+        waypoint_size: float = 1.2,
+        resolution_x: int = 84,
+        resolution_y: int = 84,
+        n_agents: int = 10,
+        maps: str = "empty",
+        per_agent_sprites: jax.Array = None,
+        per_agent_thrust: jax.Array = None,
+        per_agent_max_health: jax.Array = None,
+        per_agent_range: jax.Array = None,
+        per_agent_damage_range: jax.Array = None,
+        per_agent_team: jax.Array = None,
+        per_agent_idle_reward: jax.Array = None,
+        num_agent_types: int = None,
+        reward_game_won: float = 10,
+        reward_defeat_one_opponent: float = 100,
+        reward_detection: float = 0,
+        reward_damage: float = 0,
+        reward_idle: float = 0,
+        reward_agent_disabled: float = 0,
+        reward_collision_agent: float = 0,
+        reward_collision_obstacle: float = 0,
+        reward_hit_waypoint: float = 0,
+        divide_reward_by_team_size: bool = True,
+        discrete_actions: bool = False,
+        obs_type: str = "vector",
+        max_agent_in_vec_obs: int = 15,
+        max_episode_length: int = 500,
+        episode_ends_one_team_dead: bool = True,
+        jit: bool = True,
+        debug_reward: bool = False,
+        enable_view_cone_overlay: bool = False,
     ):
+        """_summary_
+
+        Args:
+            very_close_cone_depth (float, optional): Guaranteed detection slant range, in km. Defaults to 1.0.
+            cone_depth (float, optional): View cone range, in km. Defaults to 8.0.
+            cone_horizontal_angle (float, optional): View cone horizontal angle, in radians. Defaults to jnp.deg2rad(60.0).
+            cone_vertical_angle (float, optional): View cone vertical angle, in radians. Defaults to jnp.deg2rad(30.0).
+            damage_cone_depth (float, optional): Damage cone range, in km. Defaults to 4.0.
+            damage_cone_horizontal_angle (float, optional): Damage cone horizontal angle, in radians. Defaults to jnp.deg2rad(60.0).
+            damage_cone_vertical_angle (float, optional): Damage cone vertical angle, in radians. Defaults to jnp.deg2rad(30.0).
+            damage_per_second (float, optional): Damage taken per timestep unit. Defaults to 1.
+            min_tracking_time (float, optional): Minimum tracking time required before damage, in seconds. Defaults to 3.
+            max_tracking_time (float, optional): Maximum tracking time at which damage maxes out, in seconds. Defaults to 10.
+            communication_range (float, optional): Communication range to allies, in km. Defaults to 8.
+            healing_per_second (float, optional): Healing given per timestep unit. Defaults to 0.1.
+            use_stochastic_obs (bool, optional): Whether sensor cones have stochasticity in detections. Defaults to True.
+            use_stochastic_comm (bool, optional): Whether allied communications have stochasticity. Defaults to True.
+            enable_waypoints (bool, optional): Whether to enable waypoints. Defaults to False.
+            collision_range (float, optional): Collision threshold with other agents in x/y, in km. Defaults to 1.5.
+            collision_altitude (float, optional): Collision threshold with other agents in z, in km. Defaults to 0.4.
+            limit_x (float, optional): Maximum size of x dimension in maps, in km. Defaults to 20.
+            limit_y (float, optional): Maximum size of y dimension in maps, in km. Defaults to 20.
+            limit_z (float, optional): Maximum size of z dimension in maps, in km. Defaults to 15.
+            waypoint_size (float, optional): Size of side of waypoint square, in km. Defaults to 0.6.
+            resolution_x (int, optional): Size of x dimension in pixel renderings, in pixels. Defaults to 84.
+            resolution_y (int, optional): Size of y dimension in pixel renderings, in pixels. Defaults to 84.
+            n_agents (int, optional): Number of agents. Defaults to 10.
+            maps (str, optional): What kind of maps to use. Defaults to "empty".
+            per_agent_sprites (jax.Array, optional): Sprites of each agent. Defaults to None.
+            per_agent_thrust (jax.Array, optional): Thrust of each agent. Defaults to None.
+            per_agent_max_health (jax.Array, optional): Max health of each agent. Defaults to None.
+            per_agent_range (jax.Array, optional): Range of each agent. Defaults to None.
+            per_agent_damage_range (jax.Array, optional): Damage range of each agent. Defaults to None.
+            per_agent_team (jax.Array, optional): Team of each agent. Defaults to None.
+            per_agent_idle_reward (jax.Array, optional): Idle reward of each agent. Defaults to None.
+            reward_game_won (float, optional): Reward for winning the game. Defaults to 10.
+            reward_defeat_one_opponent (float, optional): Reward for defeating an opponent. Defaults to 100.
+            reward_detection (float, optional): Reward for detections. Defaults to 0.
+            reward_damage (float, optional): Reward for doing damage. Defaults to 0.
+            reward_idle (float, optional): Reward for being idle. Defaults to 0.
+            reward_agent_disabled (float, optional): Reward for being disabled. Defaults to 0.
+            reward_collision_agent (float, optional): Reward for colliding with another agent. Defaults to 0.
+            reward_collision_obstacle (float, optional): Reward for colliding with an obstacle. Defaults to 0.
+            reward_hit_waypoint (float, optional): Reward for hitting a waypoint. Defaults to 0.
+            divide_reward_by_team_size (bool, optional): Normalize rewards by team size. Defaults to True.
+            discrete_actions (bool, optional): Discrete actions if true, continuous actions otherwise. Defaults to False.
+            obs_type (str, optional): Specify vector observations or RGB image observations. Defaults to "vector".
+            max_agent_in_vec_obs (int, optional): Limit the number of agents that can appear in observation. Defaults to 15.
+            max_episode_length (int, optional): Maximum episode length. Defaults to 500.
+            episode_ends_one_team_dead (bool, optional): Specify whether episode ends if a team is dead. Defaults to True.
+            jit (bool, optional): Whether to jit compile. Defaults to True.
+            debug_reward (bool, optional): Whether to enable reward debug data. Defaults to False.
+            enable_view_cone_overlay (bool, optional): Whether to enable view cone overlay in 2D image renderings. Defaults to False.
+
+        Raises:
+            ValueError: If unknown type of observation format is specified.
+        """
         self.n_agents = n_agents
         self.very_close_cone_depth = jnp.square(very_close_cone_depth)
         self.cone_depth = jnp.square(cone_depth)
         self.damage_cone_depth = jnp.square(damage_cone_depth)
-        self.cone_angle = cone_angle
+        self.cone_horizontal_angle = jnp.clip(cone_horizontal_angle, 0.0, jnp.pi)
+        self.cone_vertical_angle = jnp.clip(cone_vertical_angle, 0.0, 0.5 * jnp.pi)
         self.min_tracking_time = min_tracking_time
         self.max_tracking_time = max_tracking_time
-        self.damage_cone_angle = damage_cone_angle
+        self.damage_cone_horizontal_angle = jnp.clip(damage_cone_horizontal_angle, 0.0, jnp.pi)
+        self.damage_cone_vertical_angle = jnp.clip(damage_cone_vertical_angle, 0.0, 0.5 * jnp.pi)
         self.damage_per_second = damage_per_second
         self.healing_per_second = healing_per_second
         self.collision_range = jnp.square(collision_range)
@@ -169,11 +233,11 @@ class GigastepEnv:
         self.reward_collision_obstacle = reward_collision_obstacle
         self.reward_hit_waypoint = reward_hit_waypoint
         self.divide_reward_by_team_size = divide_reward_by_team_size
-        self.precision = precision
 
         # --- Used for visualization ---
         self.enable_view_cone_overlay = enable_view_cone_overlay
 
+        # --- Set up heterogeneous agents --- #
         if per_agent_sprites is None:
             per_agent_sprites = jnp.ones(n_agents, dtype=jnp.int32)
         self._per_agent_sprites = per_agent_sprites
@@ -192,10 +256,17 @@ class GigastepEnv:
         if per_agent_idle_reward is None:
             per_agent_idle_reward = jnp.zeros(n_agents, dtype=jnp.float32)
         self._per_agent_idle_reward = per_agent_idle_reward
+        if num_agent_types is None:
+            # By default assume there's only one agent type in the scenario
+            num_agent_types = 1
+        self._num_agent_types = num_agent_types
 
+        # --- Set observation type --- #
         if obs_type not in ("rgb", "vector", "rgb_vector"):
             raise ValueError(f"Unknown obs_type {obs_type} (options: rgb, vector, rgb_vector)")
         self._obs_type = obs_type
+
+        # --- Set teams --- #
         if per_agent_team is None:
             team_blue = self.n_agents // 2
             team_red = self.n_agents - team_blue
@@ -214,25 +285,45 @@ class GigastepEnv:
         self.n_agents_team1 = n_ego_agents
         self.n_agents_team2 = n_opponents
 
-        self.limits = (limit_x, limit_y)
-        self.z_max = 10
-        self.resolution = (resolution_x, resolution_y)
-        self.time_delta = 0.1
+        # --- Setup maps --- #
+        self.limits = (limit_x, limit_y, limit_z)  # km
+        self.z_max = 15  # km
+        self.resolution = (resolution_x, resolution_y)  # pixels
+        self.time_delta = 1.0  # seconds
 
         self._maps_names = maps
         self._maps = get_builtin_maps(maps, self.limits)
         # maps need to be prerendered because range indexing is not supported in jax.jit
         self._prerendered_maps = prerender_maps(self._maps["boxes"], self.resolution, self.limits)
 
+        # --- Set up learned agent physics model parameters --- #
+        self.v_max = 480  # m/s
+        self.v_min = 100  # m/s
+        self.roll_max = jnp.deg2rad(180.0)  # rad
+        self.roll_min = jnp.deg2rad(-180.0)  # rad
+        self.gamma_max = jnp.deg2rad(60.0)  # limit on max flight-path angle, rad
+        self.gamma_min = jnp.deg2rad(-60.0)  # limit on min flight-path angle, rad
+        self.alpha_max = jnp.deg2rad(25.0)  # limit on max angle of attack, rad
+        self.alpha_min = jnp.deg2rad(-10.0)  # limit on min angle of attack, rad
+        self.theta_max = jnp.minimum(
+            self.gamma_max + self.alpha_max, jnp.deg2rad(90.0) - 1e-3
+        )  # limit on max pitch, rad
+        self.theta_min = jnp.maximum(
+            self.gamma_min + self.alpha_min, -jnp.deg2rad(90.0) + 1e-3
+        )  # limit on min pitch, rad
+
+        # --- Set up observation spaces --- #
         # How many variables we need to represent the map
         rgb_obs_spec = Box(
             low=jnp.zeros([self.resolution[0], self.resolution[1], 3], dtype=jnp.uint8),
             high=255 * jnp.ones([self.resolution[0], self.resolution[1], 3], dtype=jnp.uint8),
         )
-        # 9 variables per agents
-        obs_var_count = 9 * self.max_agent_in_vec_obs
+        # 10 shared variables per agents
+        obs_var_count = 10 * self.max_agent_in_vec_obs
+        # 4 ego-specific variables
+        obs_var_count += 4
         if self.enable_waypoints:
-            #  5 for the waypoint (location + active flag
+            # 5 variables for the waypoint (location + active flag)
             obs_var_count += 5
         if self._maps_names != "empty":
             # 4 variables per obstacle (location)
@@ -257,6 +348,7 @@ class GigastepEnv:
         elif obs_type == "rgb_vector":
             self.observation_space = (rgb_obs_spec, vector_obs_spec)
 
+        # --- Set up action spaces --- #
         self.discrete_actions = discrete_actions
         self.action_lut = jnp.array(
             jnp.meshgrid(
@@ -271,6 +363,7 @@ class GigastepEnv:
         else:
             self.action_space = Box(low=-jnp.ones(3), high=jnp.ones(3))
 
+        # --- Set up internal step functions
         self._v_step_agents = jax.vmap(self._step_agents)
         self.v_step = jax.jit(jax.vmap(self.step))
         self.v_reset = jax.jit(jax.vmap(self.reset))
@@ -292,100 +385,365 @@ class GigastepEnv:
 
     @partial(jax.jit, static_argnums=(0,))
     def _step_agents(self, state: dict, action: jax.Array, max_thrust: float) -> dict:
-        """Updates physics model of agent.
-
-        Args:
-            state (dict): Current model state.
-            action (jax.Array): Agent's action.
-            max_thrust (float): Maximum thrust.
-
-        Returns:
-            dict: New model state after action is applied.
         """
-        # --- Gains and limits --- #
-        dt = self.time_delta
-        g = 9.81
-        v_min = 1.3
-        v_max = 12.0
-        v_eps = 0.3
+        Low-fidelity fighter point-mass physics.
 
-        # --- Attitude response --- #
-        k_roll = 2.0  # rad/s per unit aileron (aileron command interpreted as a rate)
-        k_pitch = 1.8  # rad/s per unit elevator (elevator command interpreted as a rate)
-        d_att = (
-            0.6  # attitude "spring/damper" toward 0 if stick is released (like plane leveling out)
+        # 0) Conventions and state:
+
+        ## Positions:
+
+        x, y, z in km; speed v in m/s; angles in radians; timestep dt in s.
+
+        ## Angles:
+
+        Heading psi (yaw around vertical); roll phi (bank); flight-path angle gamma (angle
+        of the velocity vector above the horizon); angle of attack (AoA) alpha (nose above the flight
+        path), body pitch theta (the nose attitude, theta = gamma + alpha).
+
+        Gamma is used for physics, theta is exported as pitch for sensor/FoV calculations.
+
+        ## Load factor:
+
+        Load factor is n = L / (mg); how many g's of lift you're making (vertical if wings are level).
+
+        # 1) Input filters (how raw policy actions become commands):
+
+        ## Delta sticks (aileron & elevator):
+
+        Stick is NOT set instantly, it's moved at a maximum rate.
+        If u = {aileron, elevator}, then u^{t+1}_{cmd} = clip(u^{t}_{cmd} + u_dot_{max} * dt * u^{t}_{raw}, [-1, 1]),
+        in other words, the next aileron/elevator command is the previous aileron/elevator command (u^{t}_{cmd}) modified by
+        a scaled (u_dot_{max}) version of the policy's raw requested change in aileron/elevator (u^{t}_{raw}).
+
+        ## Throttle setpoint with lag:
+
+        Throttle is an absolute target in [0, 1] with a first-order actuator lag.
+        thr^{t+1}_{cmd} = thr^{t}_{cmd} + (1 - e^(-dt/tau))(thr^{t}_{tgt} - thr^{t}_{cmd}), where
+        thr^{t}_{tgt} is the raw throttle command requested by the policy.
+
+        # 2) Attitude & g-command
+
+        ## Roll dynamics
+
+        Aileron stick produces roll rate; we integrate and limit:
+
+        phi_dot = k_{roll_rate} * ail_{cmd}; phi^{t+1} = clip(phi^{t} + dt * phi_dot, [-phi_{max}, +phi_{max}])
+        We also cap abs(phi_dot) to a max roll-rate.
+
+        Intuition: Roll tilts the lift vector sideways; more bank -> more lateral g available to turn.
+
+        ## Elevator -> load factor n (fighter FBW proxy)
+
+        Elevator doesn't set pitch, it asks for a g level (pull):
+
+        n_{cmd} = 1 + k_{n} * ele_{cmd}
+        n_{cmd} = clip(n_{cmd}, [n_{min}, n_{struct}])
+
+        This requested pull is then limited as a function of speed to make high-g pulls impossible if you're too slow.
+        scale_{v} = smoothstep(v; V_{min}, V_{corner}) in [0, 1]; n_{max}(v) = 1 + scale_{v}(n_{struct} - 1)
+        n_{cmd} <- min(n_{cmd}, n_{max}(v))
+
+        Interpretation: If v <= V_{min g} -> scale_{v} ~ 0 -> n_{max} ~ 1 -> n_{cmd} ~ 1, can't pull > 1 g, jet is near stall/AoA limit.
+        If v >= V_{corner} -> scale_{v} ~ 1 -> n_{max} ~ n_{struct} (e.g. 9 g) -> n_{cmd} ~ n_{struct}, full g is available.
+        Between those speeds the available gs ramps up smoothly.
+
+        After requested pull is limited, we apply g-onset (finite g/s) so n doesn't jump to the limit in one step.
+        n = n_{prev} + clip(n_{cmd} - n_{prev}, [-n_dot_{max} * dt, +n_dot_{max} * dt])
+
+        # 3) AoA & body pitch
+        The nose can point above or below the flight path. AoA is related to how hard you're pulling g's,
+        with a small lag so the angle doesn't jump immediately.
+
+        alpha_{cmd} = clip(k_{alpha} * (n - 1), [alpha_{min}, alpha_{max}]),
+        alpha^{t+1} = alpha^{t} + (1 - e^{-dt / tau_{alpha}}) * (alpha_{cmd} - alpha^{t})
+
+        The body pitch is then theta = gamma + alpha.
+
+        Intuition: Pulling more g lifts the nose above the flight path (positive alpha).
+
+        # 4) Speed/energy model
+
+        A simple linear damping model around a nominal speed is used and integrated exactly each step.
+
+        ## Forces along the velocity
+
+        Thrust acceleration is a_{T} = thr_{cmd} * k_{T} * T_{max} * lapse(z, v)
+
+        Lapse(z, v) = (exp(-z/7.5 km) clamped) / (1 + K_{v} max(v/v_{nom} - 1, 0) reduces available thrust with altitude and with very high speed.
+
+        Gravity along the path is a_{g} = g * sin(gamma) (this slows you when climbing, speeds you when descending)
+
+        Net force along V is F = a_{T} - g * sin(gamma)
+
+        ## Speed damping (drag surrogate)
+
+        Baseline damping alpha_{0} = 2 * drag_q_per_m * v_{nom} is for parasite drag near v_{nom},
+        at low speeds this is small damping, and at high speeds there's much higher damping
+
+        Induced drag multiplier + K_{ind} * n^2 makes high-g pulls bleed speed
+
+        Bank multiplier +K_{bank} * sin^2(phi) adds a tiny, bounded extra cost at large bank.
+
+        This gives the overall v_dot = F - alpha * v
+
+        # 5) Heading & flight-path dynamics (point-mass turn)
+
+        ## Heading rate (yaw)
+
+        Lateral (horizontal) acceleration produced by the tilt of the lift: a_{lat} = g * n * sin(phi)
+        The turn rate is "curvature" = lateral acceleration over horizontal speed -> psi_dot = a_{lat} / V_{h} = (g * n * sin(phi)) / (V * cos(gamma))
+
+        Intuition: Roll aims the lift sideways; more bank or more g -> tighter turn; less horizontal speed -> tighter turn for the same g
+
+        ## Flight-path (climb/descent) rate
+
+        Balance vertical forces along the normal:
+        Component of lift keeping you from falling: L * cos(phi) = n * m * g * cos(phi)
+        Component of weight acting normal to path: m * g * cos(gamma)
+        The difference changes your flight-path angle: gamma_dot = (g * (n * cos(phi) - cos(gamma))) / V
+        If n * cos(phi) > cos(gamma) -> path bends upward (climb), otherwise the plane sinks
+
+        Intuition: wings-level (phi = 0), level flight (gamma = 0) requires n = 1. Bank 60 degrees (cos(phi) = 0.5)
+        and keep gamma = 0: you need n = 2 to hold level, if you pull less you'll descend
+
+        # 6) Kinematics (update positions)
+
+        Updated speed and flight-path are used to move in space, where we move along the velocity
+        vector set by v, psi, and gamma.
+        """
+
+        # --- Small helpers ---
+        def wrap_pi(x):  # keep heading ψ in (-π, π]
+            return jnp.fmod(x + jnp.pi, 2.0 * jnp.pi) - jnp.pi
+
+        def smooth_ramp(v, v0, v1):  # 0 at v<=v0, 1 at v>=v1 (S-curve)
+            t = jnp.clip((v - v0) / jnp.maximum(v1 - v0, 1e-6), 0.0, 1.0)
+            return t * t * (3.0 - 2.0 * t)
+
+        def density_scale(z_km):  # very light thrust lapse with altitude
+            return jnp.clip(jnp.exp(-z_km / 7.5), 0.3, 1.0)
+
+        # --- Time step ---
+        dt = getattr(self, "time_delta", 1.0)
+
+        # --- Core physical constants & bounds (SI unless noted) ---
+        g = getattr(self, "g", 9.81)  # gravity [m/s^2]
+        v_min = getattr(self, "v_min", 100.0)  # min speed [m/s]
+        v_max = getattr(self, "v_max", 480.0)  # max speed [m/s]
+        eps_v = getattr(self, "eps_v", 1.0)  # numeric floor [m/s]
+
+        # --- Stick (pilot) input filtering ---
+        # Aileron/Elevator are *delta* controls: the commanded stick moves gradually.
+        aileron_rate = getattr(self, "aileron_rate", 0.2)  # max stick change per second
+        elevator_rate = getattr(self, "elevator_rate", 0.2)
+
+        # Throttle is an absolute setpoint with a small actuator/engine lag.
+        throttle_tau = getattr(self, "throttle_tau", 1.0)  # time constant [s]
+
+        # --- Attitude & angle limits ---
+        # Roll integrates a roll-rate proportional to stick (no self-centering).
+        k_roll_rate = getattr(self, "k_roll_rate", 0.60)  # rad/s per stick unit
+        roll_rate_cap = getattr(self, "roll_rate_cap", jnp.deg2rad(120.0))  # optional cap
+
+        # --- Thrust & drag (speed model) ---
+        # Baseline linearized drag slope around v_nom: alpha0 = 2 * drag_q * v_nom  [1/s]
+        v_nom = getattr(self, "v_nom", 300.0)  # reference speed [m/s]
+        drag_q = getattr(self, "drag_q", 2e-4)  # baseline factor [1/m]
+
+        # Induced drag grows with lift (~ n^2). Bank adds a small extra penalty.
+        induced_k = getattr(self, "induced_drag_k", 0.10)  # induced drag ~ n^2
+        bank_drag_k = getattr(self, "bank_drag_k", 0.10)  # tiny extra with tan^2(roll)
+
+        # Thrust model: scale by throttle setpoint, then lapse with altitude and high speed.
+        k_thrust = getattr(self, "k_thrust", 1.6)  # accel per unit (thr * max_thrust)
+        thrust_speed_k = getattr(
+            self, "thrust_speed_k", 0.6
+        )  # how quickly thrust drops above v_nom
+
+        # --- Load-factor (g) mapping & safety limits ---
+        # Elevator stick → commanded normal load factor n (g’s), with:
+        #   - structural limit (n_struct), min (n_min) to allow “push-over”,
+        #   - speed-based availability (corner-speed),
+        #   - finite g-onset (rate-limit change of n).
+        n_struct = getattr(self, "n_struct", 9.0)  # max g
+        n_min = getattr(self, "n_min", 0.0)  # allow unload (0 g)
+        n_gain = getattr(self, "n_gain", 5.0)  # n_cmd = 1 + n_gain * ele_cmd
+        g_onset = getattr(self, "g_onset", 6.0)  # g per second
+
+        corner_v = getattr(self, "corner_speed", 230.0)  # ~corner speed [m/s]
+        min_g_v = getattr(self, "min_g_speed", 120.0)  # ~stallish region [m/s]
+
+        # --- AoA (alpha) -> body pitch theta = gamma + alpha ---
+        alpha_gain = getattr(self, "alpha_gain", 0.08)  # rad per (g−1)
+        alpha_tau = getattr(self, "alpha_tau", 0.30)  # s
+
+        # --- Unpack current state (per-agent vectors) ---
+        # Positions
+        x = state["x"]  # km
+        y = state["y"]  # km
+        z = state["z"]  # km
+
+        # Speed
+        v = state["v"]  # m/s
+
+        # Angles
+        hdg = state["heading"]  # rad (psi)
+        roll = state["roll"]  # rad (phi)
+        gamma = state["gamma"]  # rad (gamma = flight-path angle)
+        alpha = state["alpha"]  # rad (alpha = angle of attack)
+
+        # Agent status
+        alive = state["alive"]  # 1.0 or 0.0
+
+        # Persistent “commanded” inputs (for delta-stick & throttle lag).
+        ail_cmd = state.get("ail_cmd")  # [-1, 1]
+        ele_cmd = state.get("ele_cmd")  # [-1, 1]
+        thr_cmd = state.get("thr_cmd")  # [0, 1]
+        n_prev = state.get("n")  # last applied g
+
+        # --- Decode actions (supports discrete via LUT or continuous in [-1,1]) ---
+        if getattr(self, "discrete_actions", False):
+            action = self.action_lut[action]  # shape (..., 3)
+        action = jnp.clip(action, -1.0, 1.0)
+        aileron = action[..., 0]  # delta aileron  (move stick left/right)
+        elevator = action[..., 1]  # delta elevator (move stick forward/backward) -> n
+        thr_raw = action[..., 2]  # absolute throttle target in [-1,1]
+
+        # --------------------------------------------------------------
+        # 1) INPUT FILTERS (what the pilot “means” each second)
+        #    - Aileron/Elevator: delta → commanded sticks (rate-limited)
+        #    - Throttle: absolute setpoint with a tiny lag
+        # --------------------------------------------------------------
+        ail_cmd = jnp.clip(ail_cmd + aileron_rate * dt * aileron, -1.0, 1.0)
+        ele_cmd = jnp.clip(ele_cmd + elevator_rate * dt * elevator, -1.0, 1.0)
+
+        thr_target = 0.5 * (thr_raw + 1.0)  # [-1,1] → [0,1]
+        lam_t = 1.0 - jnp.exp(-dt / jnp.maximum(throttle_tau, 1e-6))  # 1 − e^(−dt/τ)
+        thr_cmd = thr_cmd + lam_t * (thr_target - thr_cmd)  # stays in [0,1]
+
+        # ---------------------------------------------------------------------
+        # 2) ATTITUDE & LOAD FACTOR
+        #    - Roll integrates roll-rate from aileron stick (no self-centering)
+        #    - Elevator stick maps to commanded normal load factor n (g’s)
+        #      with structural limit, speed-availability ("corner" gating)
+        #      and finite g-onset (can’t jump to 9g in one step)
+        # ---------------------------------------------------------------------
+        # Roll dynamics
+        roll_rate = jnp.clip(k_roll_rate * ail_cmd, -roll_rate_cap, roll_rate_cap)
+        roll = jnp.clip(roll + dt * roll_rate, self.roll_min, self.roll_max)
+
+        # Elevator → commanded g
+        n_cmd = 1.0 + n_gain * ele_cmd  # raw g command
+        n_cmd = jnp.clip(n_cmd, n_min, n_struct)  # structural clamp
+
+        # Corner-speed availability: at low V you can’t pull full g.
+        scale_v = smooth_ramp(v, min_g_v, corner_v)  # 0..1
+        n_max_v = 1.0 + scale_v * (n_struct - 1.0)
+        n_cmd = jnp.minimum(n_cmd, n_max_v)
+
+        # g-onset: limit how fast g can change per second
+        dn = jnp.clip(n_cmd - n_prev, -g_onset * dt, g_onset * dt)
+        n = n_prev + dn
+
+        # AoA follows (n-1) with tiny lag; body pitch θ = γ + α
+        alpha_cmd = jnp.clip(alpha_gain * (n - 1.0), self.alpha_min, self.alpha_max)
+        lam_a = 1.0 - jnp.exp(-dt / jnp.maximum(alpha_tau, 1e-6))
+        alpha = alpha + lam_a * (alpha_cmd - alpha)
+        theta = jnp.clip(gamma + alpha, self.theta_min, self.theta_max)  # body pitch (nose)
+
+        # ---------------------------------------------------------------
+        # 3) SPEED (ENERGY) MODEL
+        #    dv/dt = F - α v    with a closed-form “exact-discrete” step:
+        #    v_next = e^(−α dt) v + (F/α) (1 − e^(−α dt))
+        #
+        #    F (forward accel) = thrust − gravity_along_path
+        #    α (damping) grows with:
+        #      - baseline drag slope around v_nom
+        #      - induced drag ~ n^2  (pulling harder costs energy)
+        #      - a small bank term (optional)
+        #    Thrust lapses with altitude and gently with high speed.
+        # ---------------------------------------------------------------
+        alpha0 = 2.0 * drag_q * v_nom
+        bank_term = bank_drag_k * jnp.sin(roll) ** 2
+        alpha_damp = alpha0 * (1.0 + induced_k * (jnp.maximum(n, 1.0) ** 2) + bank_term)  # [1/s]
+
+        rho_sf = density_scale(z)  # 0.3..1.0
+        over_nom = jnp.maximum(v / jnp.maximum(v_nom, 1e-6) - 1.0, 0.0)
+        thrust_sf = rho_sf / (1.0 + thrust_speed_k * over_nom)
+        thrust_acc = thr_cmd * k_thrust * max_thrust * thrust_sf  # [m/s^2]
+        force = thrust_acc - g * jnp.sin(gamma)  # [m/s^2]
+
+        exp_a = jnp.exp(-alpha_damp * dt)
+        v_next = jnp.where(
+            alpha_damp > 1e-6, exp_a * v + (force / alpha_damp) * (1.0 - exp_a), v + dt * force
         )
+        v_next = jnp.clip(v_next, v_min, v_max)
 
-        # --- Speed response --- #
-        k_thrust = 1.5  # thrust gain (scales with per-agent max_thrust)
-        drag_q = 0.4  # quadratic drag coefficient
-        k_bank = 0.6  # bank-induced drag coefficient
+        # ------------------------------------------------------------------------------
+        # 4) HEADING & FLIGHT-PATH (point-mass load-factor model)
+        #    ψ̇ = (g n sinφ) / (V cosγ)          ← lateral accel over horizontal speed
+        #    γ̇ = g (n cosφ − cosγ) / V          ← vertical force balance (climb/descent)
+        # ------------------------------------------------------------------------------
+        V_eff = jnp.maximum(v_next, eps_v)  # total speed [m/s]
+        Vh = jnp.maximum(jnp.abs(v_next * jnp.cos(gamma)), eps_v)  # horizontal [m/s]
 
-        # --- Collect agent's action --- #
-        if self.discrete_actions:
-            action = self.action_lut[action].reshape(3).astype(jnp.float32)
-        action = jnp.clip(action, -1, 1)
-        aileron, elevator, throttle = jnp.clip(action, -1.0, 1.0)
-        # x, y, z, v, heading, health, seen, alive, team = state
-        alive = state["alive"]
+        psi_dot = (g * n * jnp.sin(roll)) / Vh
+        gamma_dot = (g * (n * jnp.cos(roll) - jnp.cos(gamma))) / V_eff
 
-        # --- Get current state --- #
-        roll = state["roll"]
-        pitch = state["pitch"]
-        heading = state["heading"]
-        v = state["v"]
+        hdg = wrap_pi(hdg + dt * psi_dot)
+        gamma = jnp.clip(gamma + dt * gamma_dot, self.gamma_min, self.gamma_max)
 
-        # --- Attitude update --- #
-        # First-order response + mild self-centering (d_att term)
-        roll_dot = k_roll * aileron - d_att * roll
-        pitch_dot = k_pitch * elevator - d_att * pitch
-        roll = roll + dt * roll_dot * alive
-        pitch = pitch + dt * pitch_dot * alive
-        # avoid singularities; ±~51.5° is plenty for this toy model
-        pitch = jnp.clip(pitch, -0.9, 0.9)
+        # -------------------------------------------
+        # 5) KINEMATICS (position integration in km)
+        #    Convert m/s → km/s when updating x,y,z.
+        # -------------------------------------------
+        vxy_mps = v_next * jnp.cos(gamma)
+        vx_kms = 0.001 * vxy_mps * jnp.cos(hdg)
+        vy_kms = 0.001 * vxy_mps * jnp.sin(hdg)
+        vz_kms = 0.001 * v_next * jnp.sin(gamma)
 
-        # Coordinated-turn yaw rate: ψ̇ ≈ g * tan(φ) / V (scaled by cos θ to temper at high pitch)
-        turn_rate = g * jnp.tan(roll) / jnp.maximum(v, v_eps) * jnp.cos(pitch)
-        heading = heading + dt * turn_rate * alive
-        heading = jnp.fmod(heading + jnp.pi, 2.0 * jnp.pi) - jnp.pi  # wrap to (-π, π]
+        x = x + dt * vx_kms
+        y = y + dt * vy_kms
+        z = jnp.clip(z + dt * vz_kms, 0.0, self.z_max)  # z_max is in km
 
-        # --- Speed update --- #
-        # Map throttle [-1,1] -> [0,1]
-        thr_frac = 0.5 * (throttle + 1.0)
-        drag_bank = (
-            1.0 + k_bank * jnp.tan(roll) ** 2
-        )  # ~induced drag ~ n^2, n≈1/cos(roll), bleed speed in hard turns
-        dv = (
-            k_thrust * thr_frac * max_thrust - drag_q * drag_bank * v * v - g * jnp.sin(pitch)
-        ) * dt
-        v = jnp.clip(v + dv, v_min, v_max)
+        # --- Alive mask (dead agents freeze) ---
+        x = alive * x + (1.0 - alive) * state["x"]
+        y = alive * y + (1.0 - alive) * state["y"]
+        z = alive * z + (1.0 - alive) * state["z"]
+        v_next = alive * v_next + (1.0 - alive) * state["v"]
+        hdg = alive * hdg + (1.0 - alive) * state["heading"]
+        roll = alive * roll + (1.0 - alive) * state["roll"]
+        gamma = alive * gamma + (1.0 - alive) * state["gamma"]
+        alpha = alive * alpha + (1.0 - alive) * state["alpha"]
+        ail_cmd = alive * ail_cmd + (1.0 - alive) * state["ail_cmd"]
+        ele_cmd = alive * ele_cmd + (1.0 - alive) * state["ele_cmd"]
+        thr_cmd = alive * thr_cmd + (1.0 - alive) * state["thr_cmd"]
+        n = alive * n + (1.0 - alive) * state["n"]
 
-        # --- Translate body velocity to world ---
-        vxy = v * jnp.cos(pitch)
-        vx = vxy * jnp.cos(heading)
-        vy = vxy * jnp.sin(heading)
-        vz = v * jnp.sin(pitch)
-
-        # --- Update state --- #
-        x = state["x"] + dt * vx * alive
-        y = state["y"] + dt * vy * alive
-        z = state["z"] + dt * vz * alive
-        z = jnp.clip(z, 0, self.z_max)  # keep within vertical bounds
-
-        next_state = {
+        # --- Return next state ---
+        return {
+            # Positions in km; speed in m/s
             "x": x,
             "y": y,
             "z": z,
-            "v": v,
-            "heading": heading,
+            "v": v_next,
+            # Angles: export θ as 'pitch' (nose); keep γ and α explicitly
+            "heading": hdg,
             "roll": roll,
-            "pitch": pitch,
+            "pitch": theta,
+            "gamma": gamma,
+            "alpha": alpha,
+            # Game/env passthrough
             "health": state["health"],
             "alive": alive,
             "sprite": state["sprite"],
             "tracked": state["tracked"],
+            # Persisted control states
+            "ail_cmd": ail_cmd,
+            "ele_cmd": ele_cmd,
+            "thr_cmd": thr_cmd,
+            "n": n,
         }
-        return next_state
 
     # @partial(jax.jit, static_argnums=(0,))
     @type_enforced.Enforcer
@@ -455,7 +813,7 @@ class GigastepEnv:
                     new_waypoint_location[1] + self.waypoint_size,
                 ]
             )
-            new_waypoint_time = jax.random.uniform(waypoint_time_key, minval=5, maxval=10)
+            new_waypoint_time = jax.random.uniform(waypoint_time_key, minval=50, maxval=100)
 
             # Refresh with new waypoint location and timer or keep the existing ones
             waypoint_location = (
@@ -498,58 +856,103 @@ class GigastepEnv:
 
         # --- Check which agents are within guaranteed detection range --- #
         # Very close agents are surely detected
-        very_close = jnp.square(dx) + jnp.square(dy) < self.very_close_cone_depth
+        dist_3d = dx * dx + dy * dy + dz * dz
+        very_close = (dist_3d) < self.very_close_cone_depth
 
-        # --- Check what agents see with view cone and damage cone --- #
-        # Agents in cone are detected with probability inversely proportional to distance
-        closeness_score = (jnp.square(dx) + jnp.square(dy)) / (
-            self.cone_depth * self._per_agent_range[None, :]
-        )
-        closeness_score_damage = (jnp.square(dx) + jnp.square(dy)) / (
-            self.damage_cone_depth * self._per_agent_damage_range[None, :]
+        # --- Build body-like frame for observer (forward, right, up) --- #
+        # Observer forward unit vector in world frame coordinates (ignore roll): f = [cos p cos h, cos p sin h, sin p]
+        # Intuition: Pitch tilts the nose up/down (z-component `sin p`); heading spins you around z
+        # This is where the nose of the plane is pointing in 3D space
+        cos_pitch = jnp.cos(agent_states["pitch"])
+        sin_pitch = jnp.sin(agent_states["pitch"])
+        cos_heading = jnp.cos(agent_states["heading"])
+        sin_heading = jnp.sin(agent_states["heading"])
+        observer_forward = jnp.stack(
+            [cos_pitch * cos_heading, cos_pitch * sin_heading, sin_pitch], axis=-1
         )
 
-        # Calculates global bearing with respect to +x axis
-        angles2 = jnp.arctan2(dy, dx)
-        # Subtracting the observer's heading changes reference frame to body, relative bearing
-        angles = (
-            jnp.fmod(
-                angles2 - agent_states["heading"][None, :] + jnp.pi + 2 * jnp.pi,
-                2 * jnp.pi,
-            )
-            - jnp.pi
-        )
-        # Use half-angle for angle check because the absolute value doubles the accepted angle range
-        in_cone = jnp.abs(angles) < (self.cone_angle / 2)
-        in_damage_cone = jnp.abs(angles) < (self.damage_cone_angle / 2)
+        # Build roll-invariant right and up unit vectors, world up is used as reference for "vertical"
+        world_up = jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32)
+        world_up = jnp.broadcast_to(world_up, observer_forward.shape)
 
-        # Add stochasticity to cone detection
+        # Calculate observer right unit vector in world frame coordinates
+        # This is considered horizon-stabilized because we define observer right and observer up
+        # based on world up, rather than using the aircraft's roll to tilt the frame in any way
+        observer_right = jnp.cross(world_up, observer_forward)
+        observer_right_norm = jnp.linalg.norm(observer_right, axis=-1, keepdims=True)
+
+        # Handles degenerate case if the nose of the plane points straight up or down when we'd have a divide-by-zero
+        observer_right = jnp.where(
+            observer_right_norm > 1e-6,
+            observer_right / observer_right_norm,
+            jnp.array([1.0, 0.0, 0.0], dtype=jnp.float32),
+        )
+
+        # Calculate observer up unit vector in world frame coordinates
+        observer_up = jnp.cross(observer_forward, observer_right)
+
+        # [1,N,3] -> broadcast to [N,N,3]
+        observer_forward = observer_forward[None, :, :]
+        observer_right = observer_right[None, :, :]
+        observer_up = observer_up[None, :, :]
+
+        # --- Unit Line of Sight (LOS) from observer -> target ---
+        los = jnp.stack([dx, dy, dz], axis=-1)
+        # Convert the line of sight vector to be unit line of sight by dividing by length
+        los = los / (jnp.sqrt(jnp.maximum(dist_3d, 1e-6))[..., None])
+
+        # Project LOS to observer's body frame coordinates
+        los_x_body = jnp.sum(los * observer_forward, axis=-1)
+        los_y_body = jnp.sum(los * observer_right, axis=-1)
+        los_z_body = jnp.sum(los * observer_up, axis=-1)
+
+        # --- Calculate horizontal (yaw) and vertical (pitch) angular errors --- #
+        # Because LOS from observer to target is in body frame, the angular errors here
+        # tell us how much the observer needs to yaw or pitch to put nose on LOS vector
+        yaw_err = jnp.arctan2(los_y_body, los_x_body)  # ∈ (-π, π]
+        pitch_err = jnp.arctan2(
+            los_z_body,
+            jnp.maximum(
+                jnp.sqrt(jnp.maximum(0.0, los_x_body * los_x_body + los_y_body * los_y_body)), 1e-6
+            ),
+        )  # ∈ (-π/2, π/2]
+
+        # --- Set view and damage ranges ---
+        view_range = (self.cone_depth * self._per_agent_range)[None, :]
+        damage_range = (self.damage_cone_depth * self._per_agent_damage_range)[None, :]
+
+        # --- Check if target is within observer's cones ---
+        in_view_cone = (jnp.abs(yaw_err) <= self.cone_horizontal_angle / 2) & (
+            jnp.abs(pitch_err) <= self.cone_vertical_angle / 2
+        )
+        in_damage_cone = (jnp.abs(yaw_err) <= self.damage_cone_horizontal_angle / 2) & (
+            jnp.abs(pitch_err) <= self.damage_cone_vertical_angle / 2
+        )
+
+        # --- Stochastic detection tied to 3D slant-range ---
+        closeness_score = dist_3d / view_range
+        closeness_score_damage = dist_3d / damage_range
+
         if self.use_stochastic_obs:
-            # If not in cone, set closness_score to 1.1 so that it is always greater than the stochastic detection threshold
-            in_cone_score = jnp.clip(closeness_score, 0, 1) + (1 - in_cone) * 1.1
+            # Outside FOV -> force score > 1 so it never triggers by luck
+            in_cone_score = jnp.clip(closeness_score, 0.0, 1.0) + (~in_view_cone) * 1.1
             key, stochastic_detection_key = jax.random.split(key)
-            stochastic_detection_thres = jax.random.uniform(
-                stochastic_detection_key, shape=in_cone_score.shape
-            )
-            # If target is closer to observer then score is lower which makes it more likely that it will be less
-            # than the stochastic detection threshold (which is sampled between 0 and 1), which means more likely
-            # to detect
-            stochastic_detected = in_cone_score < stochastic_detection_thres
-            # In damage cone, we always detect (but gated by view cone distance, can't fire at what you can't see)
-            stochastic_detected = stochastic_detected | ((closeness_score <= 1) & in_damage_cone)
+            thresh = jax.random.uniform(stochastic_detection_key, shape=in_cone_score.shape)
+            stochastic_detected = in_cone_score < thresh
+            # Inside weapon FOV always qualifies as "seen" once in view-range
+            # This is gated by the view range because you can't fire at what you can't see
+            stochastic_detected = stochastic_detected | ((closeness_score <= 1.0) & in_damage_cone)
         else:
-            stochastic_detected = (closeness_score <= 1) & in_cone
+            stochastic_detected = (closeness_score <= 1.0) & in_view_cone
 
         # --- Deal damage based on view cone and damage cone information --- #
         # Able to shoot if target is within the damage cone and within damage range
-        shoot_target = (closeness_score_damage <= 1) & in_damage_cone
-
+        shoot_target = (closeness_score_damage <= 1.0) & in_damage_cone
         # Check if agents can see each other (not same team and alive)
         can_detect = (
             (teams[:, None] != teams[None, :]) & (alive[:, None] == 1) & (alive[None, :] == 1)
         )
-        # Probabilistic detection
-        has_detected = can_detect & ((very_close == 1) | stochastic_detected)
+        has_detected = can_detect & (very_close | stochastic_detected)
 
         # Determine whether agent can deal damage based on detection status
         deal_damage = can_detect & shoot_target & has_detected
@@ -653,8 +1056,8 @@ class GigastepEnv:
             # Positive reward for detecting other agents
             # Negative reward for being detected (weighted less than detecting to encourage exploration)
             reward_detection = (
-                0.5 * detected_other_agent * self.time_delta * alive
-                - 0.2 * seen * self.time_delta * alive
+                0.05 * detected_other_agent * self.time_delta * alive
+                - 0.02 * seen * self.time_delta * alive
             )
             reward = reward + self.reward_detection * reward_detection
             reward_info["reward_detection"] = self.reward_detection * reward_detection
@@ -664,15 +1067,15 @@ class GigastepEnv:
             # Positive reward for dealing damage to other agents
             # Negative reward for taking damage from other agents
             reward_damage = (
-                damages_other_agent * self.time_delta * alive
-                - 0.5 * takes_damage * self.time_delta * alive
+                0.1 * damages_other_agent * self.time_delta * alive
+                - 0.05 * takes_damage * self.time_delta * alive
             )
             reward = reward + self.reward_damage * reward_damage
             reward_info["reward_damage"] = self.reward_damage * reward_damage
 
         # Negative reward for being idle
         if self.reward_idle > 0:
-            reward_idle = 0.01 * self.time_delta * alive
+            reward_idle = 0.001 * self.time_delta * alive
             reward = reward - self.reward_idle * reward_idle
             reward_info["reward_idle"] = -self.reward_idle * reward_idle
 
@@ -714,17 +1117,27 @@ class GigastepEnv:
         reward = reward * alive_pre  # if agent was already dead, reward is zero
 
         agent_states = {
+            # Positions
             "x": x,
             "y": y,
             "z": z,
             "v": agent_states["v"],
+            # Angles
             "heading": agent_states["heading"],
             "roll": agent_states["roll"],
             "pitch": agent_states["pitch"],
+            "gamma": agent_states["gamma"],
+            "alpha": agent_states["alpha"],
+            # Game/env
             "health": health,
             "alive": alive,
             "sprite": agent_states["sprite"],
             "tracked": tracked,
+            # Controls
+            "ail_cmd": agent_states["ail_cmd"],
+            "ele_cmd": agent_states["ele_cmd"],
+            "thr_cmd": agent_states["thr_cmd"],
+            "n": agent_states["n"],
         }
         if self.debug_reward:
             for k, v in reward_info.items():
@@ -774,6 +1187,7 @@ class GigastepEnv:
             distance = jnp.sqrt(
                 jnp.square(x[agent_id, None] - x[None, :])
                 + jnp.square(y[agent_id, None] - y[None, :])
+                + jnp.square(z[agent_id, None] - z[None, :])
             )
 
             # Scale distance by max communication range, can be greater than 1 which is clipped
@@ -782,19 +1196,27 @@ class GigastepEnv:
 
             # Dead and enemy agents are out of communication range (their distance is always > rand)
             distance = distance + (1 - alive[None, :]) * 2 + (teams[agent_id] != teams[None, :])
-            rand = jax.random.uniform(rng, shape=distance.shape, dtype=self.precision)
+            rand = jax.random.uniform(rng, shape=distance.shape, dtype=jnp.float32)
             communicate = distance <= rand
 
             # Only pass through detections from allies that you can communicate with
-            seen = (
-                has_detected + jnp.eye(has_detected.shape[0], dtype=self.precision)
-            ) * communicate
+            # `has_detected + eye` is saying take all direct detections, and also treat
+            # each observer as if they at least ‘detect themselves’ on their own column
+            # Remember, columns are observers, rows are targets
+            # Multiplying this by `communicate` therefore gives us both direct ally info
+            # and whatever that ally is seeing, if they're within communication range
+            seen = (has_detected + jnp.eye(has_detected.shape[0], dtype=jnp.float32)) * communicate
         else:
             # Only pass through detections from allies that you can communicate with
-            seen = has_detected + jnp.eye(has_detected.shape[0], dtype=self.precision) * (
+            seen = has_detected + jnp.eye(has_detected.shape[0], dtype=jnp.float32) * (
                 teams[agent_id] == teams[None, :]
             ) * (alive[None, :] > 0)
 
+        # This collapses the matrix to "which targets do I know about right now, either
+        # because I saw them myself, or an in-comms ally told me". This is because we sum
+        # over columns, which is the observer axis that's already been filtered by `communicate`,
+        # making sure the sum operation only takes into account comms-range observers and
+        # their visibility status on their targets.
         seen = jnp.sum(seen, axis=1) > 0
 
         # --- RGB observations --- #
@@ -878,51 +1300,106 @@ class GigastepEnv:
 
         # --- Vector observations --- #
         if "vector" in self._obs_type:
-            # sort by distance from ego
-            distance = jnp.sqrt(jnp.square(x[agent_id] - x) + jnp.square(y[agent_id] - y))
-            # agents that are not seen are at the end of the list
-            ranking = jnp.where(seen, distance, jnp.square(self.limits[0] + self.limits[1]) + 1)
-            # For some reason we need to manually set the ego agent to location 0
+            # --- Sort indices so ego is first and nearest visible agents follow --- #
+            # Get distances from current agent to other agents
+            distance = jnp.sqrt(
+                jnp.square(x[agent_id] - x)
+                + jnp.square(y[agent_id] - y)
+                + jnp.square(z[agent_id] - z)
+            )
+            # Use the "seen" status to set unseen agents' distances as infinite so they get placed last after sorting
+            ranking = jnp.where(
+                seen, distance, jnp.square(self.limits[0] + self.limits[1] + self.limits[2]) + 1
+            )
+            # Ensure that the current ego agent gets placed first after sorting
             ranking = jnp.where(jnp.arange(num_agents) == agent_id, -1, ranking)
-
+            # Sort agent rankings; order is ego -> seen agents by order of distance -> unseen agents
             sorted_indices = jnp.argsort(ranking).flatten()
+
+            # --- Build relative features (then overwrite ego row with absolutes) --- #
+            # Create same-team flag relative to ego agent
             relative_team = (teams == teams[agent_id]).astype(jnp.float32)
+            # Get positions of other agents relative to ego agent
             relative_x = agent_states["x"] - agent_states["x"][agent_id]
             relative_y = agent_states["y"] - agent_states["y"][agent_id]
             relative_z = agent_states["z"] - agent_states["z"][agent_id]
+            # Get headings of other agents relative to ego agent, wrapped from (-pi, pi]
             relative_heading = agent_states["heading"] - agent_states["heading"][agent_id]
-            relative_v = agent_states["v"] - agent_states["v"][agent_id]
             relative_heading = jnp.fmod(relative_heading + jnp.pi, 2 * jnp.pi) - jnp.pi
+            # Get speeds of other agents relative to ego agent
+            relative_v = agent_states["v"] - agent_states["v"][agent_id]
 
-            # Overwrite the first element with the absolute value of the ego agent
+            # Overwrite ego row with absolutes (since its relative values to itself are 0)
             relative_x = relative_x.at[agent_id].set(agent_states["x"][agent_id])
             relative_y = relative_y.at[agent_id].set(agent_states["y"][agent_id])
             relative_z = relative_z.at[agent_id].set(agent_states["z"][agent_id])
             relative_heading = relative_heading.at[agent_id].set(agent_states["heading"][agent_id])
             relative_v = relative_v.at[agent_id].set(agent_states["v"][agent_id])
 
-            vector_obs = jnp.stack(
+            # --- Build feature blocks in sorted order --- #
+            # Build "common" observations: observations ego agent sees of itself, AND it sees of other agents
+            # Order is ego -> seen agents by order of distance -> unseen agents
+            vector_obs = jnp.concatenate(
                 [
-                    # ego obs
-                    seen[sorted_indices][: self.max_agent_in_vec_obs],
-                    (seen * relative_team)[sorted_indices][: self.max_agent_in_vec_obs],
-                    (seen * relative_x)[sorted_indices][: self.max_agent_in_vec_obs]
+                    # Seen status, [0, 1]
+                    seen[sorted_indices][: self.max_agent_in_vec_obs][..., None],
+                    # Relative teams, [0, 1]
+                    (seen * relative_team)[sorted_indices][: self.max_agent_in_vec_obs][..., None],
+                    # Relative x positions, normalized to [0, 1]
+                    (seen * relative_x)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
                     / self.limits[0],
-                    (seen * relative_y)[sorted_indices][: self.max_agent_in_vec_obs]
+                    # Relative y positions, normalized to [0, 1]
+                    (seen * relative_y)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
                     / self.limits[1],
-                    (seen * relative_z)[sorted_indices][: self.max_agent_in_vec_obs] / self.z_max,
-                    (seen * relative_heading)[sorted_indices][: self.max_agent_in_vec_obs],
-                    (seen * relative_v)[sorted_indices][: self.max_agent_in_vec_obs]
-                    / jnp.sqrt(jnp.square(self.limits[0]) + jnp.square(self.limits[1])),
-                    # normalize by diagonal of the map
-                    (seen * agent_states["health"])[sorted_indices][: self.max_agent_in_vec_obs],
-                    (seen * agent_states["sprite"])[sorted_indices][
-                        : self.max_agent_in_vec_obs
-                    ],  # type of agent
+                    # Relative z positions, normalized to [0, 1]
+                    (seen * relative_z)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
+                    / self.limits[2],
+                    # Relative headings, (-1, 1]
+                    (seen * relative_heading)[sorted_indices][: self.max_agent_in_vec_obs][
+                        ..., None
+                    ]
+                    / jnp.pi,
+                    # Relative speeds, normalized to [0, 1]
+                    (
+                        (seen * relative_v)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
+                        - self.v_min
+                    )
+                    / (self.v_max - self.v_min),
+                    # Health levels, normalized to [0, 1]
+                    (seen * agent_states["health"])[sorted_indices][: self.max_agent_in_vec_obs][
+                        ..., None
+                    ]
+                    / self._per_agent_max_health[sorted_indices][: self.max_agent_in_vec_obs][
+                        ..., None
+                    ],
+                    # Sprite/agent type, one-hot encoded so [0, 1]
+                    (
+                        seen[..., None]
+                        * jax.nn.one_hot(
+                            agent_states["sprite"] - 1, num_classes=self._num_agent_types
+                        )
+                    )[sorted_indices][: self.max_agent_in_vec_obs],
                 ],
-                axis=1,  # stack along the second dimension
+                axis=1,  # Stack along the second dimension so we get num_agents x 10 matrix
             )
+
+            # This makes a long vector of [ego absolute obs, what ego sees of nearest agents, unseen agents have zero data at the end]
             vector_obs = vector_obs.flatten()
+
+            # Build "ego-specific" observations that only the ego agent has (i.e. it can't see this data on other agents)
+            ego_specific_obs = jnp.array(
+                [
+                    (agent_states["alpha"][agent_id] - self.alpha_min)
+                    / (self.alpha_max - self.alpha_min),  # Angle of attack, normalized to [0, 1]
+                    (agent_states["gamma"][agent_id] - self.gamma_min)
+                    / (self.gamma_max - self.gamma_min),  # Flight-path angle, normalized to [0, 1]
+                    (agent_states["pitch"][agent_id] - self.theta_min)
+                    / (self.theta_max - self.theta_min),  # Pitch, normalized to [0, 1]
+                    (agent_states["roll"][agent_id] - self.roll_min)
+                    / (self.roll_max - self.roll_min),  # Roll, normalized to [0, 1]
+                ]
+            )
+            vector_obs = jnp.concatenate([vector_obs, ego_specific_obs])
 
             additional_obs = []
             if self.enable_waypoints:
@@ -967,8 +1444,6 @@ class GigastepEnv:
             if len(additional_obs) > 0:
                 vector_obs = jnp.concatenate([vector_obs] + additional_obs)
                 # append obstacles and waypoints to the end of the vector
-            # now obs of ego is at the beginning of the vector
-            # obs other agents are consecutive and sorted by distance from ego
 
         if self._obs_type == "rgb":
             return rgb_obs
@@ -1047,12 +1522,12 @@ class GigastepEnv:
         # --- View cone overlay (not damage cone) --- #
         if self.enable_view_cone_overlay:
             # Pixel grid (X first dimension = height, Y second = width)
-            gx = jnp.arange(self.resolution[0], dtype=self.precision)[None, :, None]  # [1, H, 1]
-            gy = jnp.arange(self.resolution[1], dtype=self.precision)[None, None, :]  # [1, 1, W]
+            gx = jnp.arange(self.resolution[0], dtype=jnp.float32)[None, :, None]  # [1, H, 1]
+            gy = jnp.arange(self.resolution[1], dtype=jnp.float32)[None, None, :]  # [1, 1, W]
 
             # Agents broadcast
-            xi = x_pix.astype(self.precision)[:, None, None]  # [N, 1, 1]
-            yi = y_pix.astype(self.precision)[:, None, None]  # [N, 1, 1]
+            xi = x_pix.astype(jnp.float32)[:, None, None]  # [N, 1, 1]
+            yi = y_pix.astype(jnp.float32)[:, None, None]  # [N, 1, 1]
             hi = heading[:, None, None]  # [N, 1, 1]
             alive_mask = alive[:, None, None] > 0  # [N, 1, 1]
             team1_mask = teams_u8[:, None, None]  # [N, 1, 1]
@@ -1079,8 +1554,8 @@ class GigastepEnv:
 
             # Angle check via cosine threshold (use HALF-FOV)
             half = (
-                0.5 * self.cone_angle
-            )  # radians; if using degrees, do: 0.5 * jnp.deg2rad(self.cone_angle)
+                0.5 * self.cone_horizontal_angle
+            )  # radians; if using degrees, do: 0.5 * jnp.deg2rad(self.cone_horizontal_angle)
             cosang = dot / jnp.sqrt(jnp.maximum(dist2, 1e-6))
             cos_thresh = jnp.cos(half)
             ang_ok = cosang >= cos_thresh
@@ -1091,7 +1566,7 @@ class GigastepEnv:
 
             # Per-agent range in ENV units
             # cone_depth is squared; effective range^2 = cone_depth * per_agent_range
-            range2_env = (self.cone_depth * self._per_agent_range).astype(self.precision)[
+            range2_env = (self.cone_depth * self._per_agent_range).astype(jnp.float32)[
                 :, None, None
             ]
             in_range = dist2 <= range2_env
@@ -1113,6 +1588,41 @@ class GigastepEnv:
 
         # Always return the image (even if overlay disabled)
         return obs
+
+    @partial(jax.jit, static_argnums=(0,))
+    @type_enforced.Enforcer
+    def get_render_data(self, states: tuple[dict, dict]):
+        """Lightweight, JIT-safe snapshot of per-agent state for plotting.
+
+        Returns (pytree of arrays):
+        {
+            'agent_id': (N,) int32
+            'team':     (N,) uint8          # 0 = blue, 1 = red
+            'alive':    (N,) uint8
+            'x':        (N,) float32        # world coords
+            'y':        (N,) float32
+            'z':        (N,) float32
+            'heading':  (N,) float32        # radians
+        }
+        """
+        agent_states, _ = states
+        x = agent_states["x"]
+        y = agent_states["y"]
+        z = agent_states["z"]
+        alive = agent_states["alive"]
+        heading = agent_states["heading"]
+        teams = self._per_agent_team  # assumed constant per agent
+
+        meta = {
+            "agent_id": jnp.arange(x.shape[0], dtype=jnp.int32),
+            "team": teams.astype(jnp.uint8),
+            "alive": alive.astype(jnp.uint8),
+            "x": x.astype(jnp.float32),
+            "y": y.astype(jnp.float32),
+            "z": z.astype(jnp.float32),
+            "heading": heading.astype(jnp.float32),
+        }
+        return meta
 
     @partial(jax.jit, static_argnums=(0,))
     @type_enforced.Enforcer
@@ -1140,50 +1650,56 @@ class GigastepEnv:
             shape=(self.n_agents,),
             minval=self._maps["start_pos_team_a"][map_idx][0],
             maxval=self._maps["start_pos_team_a"][map_idx][2],
-            dtype=self.precision,
+            dtype=jnp.float32,
         ) + (1 - self._per_agent_team) * jax.random.uniform(
             rng[0],
             shape=(self.n_agents,),
             minval=self._maps["start_pos_team_b"][map_idx][0],
             maxval=self._maps["start_pos_team_b"][map_idx][2],
-            dtype=self.precision,
+            dtype=jnp.float32,
         )
         y = self._per_agent_team * jax.random.uniform(
             rng[1],
             shape=(self.n_agents,),
             minval=self._maps["start_pos_team_a"][map_idx][1],
             maxval=self._maps["start_pos_team_a"][map_idx][3],
-            dtype=self.precision,
+            dtype=jnp.float32,
         ) + (1 - self._per_agent_team) * jax.random.uniform(
             rng[1],
             shape=(self.n_agents,),
             minval=self._maps["start_pos_team_b"][map_idx][1],
             maxval=self._maps["start_pos_team_b"][map_idx][3],
-            dtype=self.precision,
+            dtype=jnp.float32,
         )
         z = jax.random.uniform(
             rng[2],
             shape=(self.n_agents,),
             minval=self._maps["start_height"][map_idx][0],
             maxval=self._maps["start_height"][map_idx][1],
-            dtype=self.precision,
+            dtype=jnp.float32,
         )
-        v = jnp.ones(self.n_agents, dtype=self.precision)
+        v = jnp.ones(self.n_agents, dtype=jnp.float32)
         heading = self._per_agent_team * jax.random.uniform(
             rng[4],
             shape=(self.n_agents,),
             minval=self._maps["start_heading_a"][map_idx][0],
             maxval=self._maps["start_heading_a"][map_idx][1],
-            dtype=self.precision,
+            dtype=jnp.float32,
         ) + (1 - self._per_agent_team) * jax.random.uniform(
             rng[4],
             shape=(self.n_agents,),
             minval=self._maps["start_heading_b"][map_idx][0],
             maxval=self._maps["start_heading_b"][map_idx][1],
-            dtype=self.precision,
+            dtype=jnp.float32,
         )
-        roll = jnp.zeros(self.n_agents, dtype=self.precision)
-        pitch = jnp.zeros(self.n_agents, dtype=self.precision)
+        roll = jnp.zeros(self.n_agents, dtype=jnp.float32)
+        pitch = jnp.zeros(self.n_agents, dtype=jnp.float32)
+        gamma = jnp.zeros(self.n_agents, dtype=jnp.float32)
+        alpha = jnp.zeros(self.n_agents, dtype=jnp.float32)
+        ail_cmd = jnp.zeros(self.n_agents, dtype=jnp.float32)
+        ele_cmd = jnp.zeros(self.n_agents, dtype=jnp.float32)
+        thr_cmd = 0.5 * jnp.ones(self.n_agents, dtype=jnp.float32)
+        n = jnp.ones(self.n_agents, dtype=jnp.float32)
 
         # To avoid collisions in the reset step, we resample agents that are too close to each other or to boxes
         # up to 3 times
@@ -1215,33 +1731,33 @@ class GigastepEnv:
                 shape=(self.n_agents,),
                 minval=self._maps["start_pos_team_a"][map_idx][0],
                 maxval=self._maps["start_pos_team_a"][map_idx][2],
-                dtype=self.precision,
+                dtype=jnp.float32,
             ) + (1 - self._per_agent_team) * jax.random.uniform(
                 rng[0],
                 shape=(self.n_agents,),
                 minval=self._maps["start_pos_team_b"][map_idx][0],
                 maxval=self._maps["start_pos_team_b"][map_idx][2],
-                dtype=self.precision,
+                dtype=jnp.float32,
             )
             y_new = self._per_agent_team * jax.random.uniform(
                 rng[1],
                 shape=(self.n_agents,),
                 minval=self._maps["start_pos_team_a"][map_idx][1],
                 maxval=self._maps["start_pos_team_a"][map_idx][3],
-                dtype=self.precision,
+                dtype=jnp.float32,
             ) + (1 - self._per_agent_team) * jax.random.uniform(
                 rng[1],
                 shape=(self.n_agents,),
                 minval=self._maps["start_pos_team_b"][map_idx][1],
                 maxval=self._maps["start_pos_team_b"][map_idx][3],
-                dtype=self.precision,
+                dtype=jnp.float32,
             )
             z_new = jax.random.uniform(
                 rng[2],
                 shape=(self.n_agents,),
                 minval=self._maps["start_height"][map_idx][0],
                 maxval=self._maps["start_height"][map_idx][1],
-                dtype=self.precision,
+                dtype=jnp.float32,
             )
             x = jnp.where(need_to_resample, x_new, x)
             y = jnp.where(need_to_resample, y_new, y)
@@ -1251,33 +1767,42 @@ class GigastepEnv:
         alive = jnp.ones((self.n_agents,), dtype=jnp.float32)
         tracked = jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32)
         # TODO: Some values are static, and does not need to be in the state
+
         agent_state = {
+            # Positions
             "x": x,
             "y": y,
             "z": z,
             "v": v,
+            # Angles
             "heading": heading,
             "roll": roll,
             "pitch": pitch,
+            "gamma": gamma,
+            "alpha": alpha,
+            # Controls
+            "ail_cmd": ail_cmd,
+            "ele_cmd": ele_cmd,
+            "thr_cmd": thr_cmd,
+            "n": n,
+            # Game/env
             "health": health,
             "alive": alive,
             "sprite": self._per_agent_sprites,
             "tracked": tracked,
         }
         if self.debug_reward:
-            agent_state["reward_game_won"] = jnp.zeros((self.n_agents,), dtype=self.precision)
+            agent_state["reward_game_won"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
             agent_state["reward_defeat_one_opponent"] = jnp.zeros(
-                (self.n_agents,), dtype=self.precision
+                (self.n_agents,), dtype=jnp.float32
             )
-            agent_state["reward_detection"] = jnp.zeros((self.n_agents,), dtype=self.precision)
-            agent_state["reward_damage"] = jnp.zeros((self.n_agents,), dtype=self.precision)
-            agent_state["reward_idle"] = jnp.zeros((self.n_agents,), dtype=self.precision)
-            agent_state["reward_agent_disabled"] = jnp.zeros((self.n_agents,), dtype=self.precision)
-            agent_state["reward_collision_agent"] = jnp.zeros(
-                (self.n_agents,), dtype=self.precision
-            )
+            agent_state["reward_detection"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
+            agent_state["reward_damage"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
+            agent_state["reward_idle"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
+            agent_state["reward_agent_disabled"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
+            agent_state["reward_collision_agent"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
             agent_state["reward_collision_obstacle"] = jnp.zeros(
-                (self.n_agents,), dtype=self.precision
+                (self.n_agents,), dtype=jnp.float32
             )
 
         state = (agent_state, map_state)
@@ -1286,8 +1811,8 @@ class GigastepEnv:
         rng = jax.random.split(rng[-1], x.shape[0])
         obs = v_get_observation(
             state,
-            jnp.zeros((self.n_agents, self.n_agents), dtype=self.precision),
-            jnp.zeros(self.n_agents, dtype=self.precision),
+            jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32),
+            jnp.zeros(self.n_agents, dtype=jnp.float32),
             rng,
             jnp.arange(x.shape[0]),
         )
@@ -1322,33 +1847,6 @@ class GigastepEnv:
             obs1 = jnp.where(ep_dones.reshape(batch_size, 1, 1), new_obs[1], obs[1])
             obs = (obs0, obs1)
         return obs, reset_states
-
-    @classmethod
-    def get_initial_state(
-        cls,
-        x=0,
-        y=0,
-        z=0,
-        v=1,
-        heading=0,
-        health=1,
-        alive=1,
-        sprite=1,
-    ):
-        return {
-            "x": x,
-            "y": y,
-            "z": z,
-            "v": v,
-            "heading": heading,
-            "health": health,
-            "alive": alive,
-            "sprite": sprite,
-        }
-
-    @classmethod
-    def action(cls, heading=0, dive=0, speed=0):
-        return jnp.array([heading, dive, speed])
 
 
 class EnvFrameStack:
