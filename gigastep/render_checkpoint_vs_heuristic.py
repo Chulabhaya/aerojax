@@ -1,11 +1,10 @@
 import hydra
 import jax
 import jax.numpy as jnp
-import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
 import numpy as np
 from jax import tree
-from matplotlib import animation
+from matplotlib.animation import FFMpegWriter, FuncAnimation, PillowWriter
 from mava.networks import RecurrentActor as Actor
 from mava.networks import RecurrentValueNet as Critic
 from mava.networks import ScannedRNN
@@ -31,80 +30,114 @@ def _to_uint8(frames: np.ndarray) -> np.ndarray:
     return np.clip(frames, 0, 255).astype(np.uint8)
 
 
-def save_animation(
-    frames: np.ndarray,
-    path: str = "episode.gif",  # ".mp4" also works
-    fps: int = 30,
-    start_t: int = 0,  # used only if dones=None
-    dpi: int = 100,
-    dones: np.ndarray | None = None,  # <-- add this
-):
-    frames = _to_uint8(frames)
-    T, H, W, C = frames.shape
-    assert C == 3
+def animate_topdown_and_altitude(render_seq, env_limits, fps=30, out_path="episode.mp4"):
+    # --- Unpack time-varying arrays (T, N) ---
+    x = np.asarray(render_seq["x"])  # (T, N)
+    y = np.asarray(render_seq["y"])  # (T, N)
+    z = np.asarray(render_seq["z"])  # (T, N)
+    alive = np.asarray(render_seq["alive"]) > 0  # (T, N) bool
 
-    # Build per-frame labels
-    if dones is None:
-        labels = np.arange(start_t, start_t + T, dtype=int)
-    else:
-        dones = np.asarray(dones, dtype=bool)
-        assert dones.shape == (T,), f"`dones` must be shape ({T},), got {dones.shape}"
-        labels = np.empty(T, dtype=int)
-        counter = 0
-        for i in range(T):
-            # show 0 on frames where done[i] is True; otherwise keep counting
-            labels[i] = 0 if dones[i] else counter
-            counter = 0 if dones[i] else (counter + 1)
+    # --- Collapse time for constant arrays ---
+    team = np.asarray(render_seq["team"])  # (T, N) or (N,)
+    agent_id = np.asarray(render_seq["agent_id"])  # (T, N) or (N,)
 
-    # Figure exactly sized to the frame, no padding/margins
-    fig = plt.figure(figsize=(W / dpi, H / dpi), dpi=dpi, frameon=False)
-    ax = fig.add_axes([0, 0, 1, 1])  # fill entire figure
-    ax.set_axis_off()
-    im = ax.imshow(frames[0], animated=True, interpolation="nearest", aspect="equal")
+    if team.ndim > 1:
+        team = team[0]  # -> (N,)
+    if agent_id.ndim > 1:
+        agent_id = agent_id[0]  # -> (N,)
 
-    # readable timestep label with black outline
-    txt = ax.text(
-        0.02,
-        0.98,
-        f"t={labels[0]:04d}",
-        transform=ax.transAxes,
-        ha="left",
-        va="top",
-        color="white",
-        fontsize=10,
-        path_effects=[pe.withStroke(linewidth=2, foreground="black")],
-    )
+    T, N = x.shape
+    t_vals = np.arange(T)
+    x_max, y_max = env_limits[0], env_limits[1]
 
+    # Mask dead agents in altitude so lines break at death
+    z_plot = z.astype(float).copy()
+    z_plot[~alive] = np.nan
+
+    # Team masks (constant across time)
+    blue_mask = team == 0
+    red_mask = team == 1
+
+    # Figure & axes
+    fig = plt.figure(figsize=(10, 5), dpi=140)
+    ax_top = fig.add_subplot(1, 2, 1)
+    ax_alt = fig.add_subplot(1, 2, 2)
+
+    # --- Top-down setup ---
+    ax_top.set_title("Top-down (X–Y)")
+    ax_top.set_xlim(0, x_max)
+    ax_top.set_ylim(0, y_max)
+    ax_top.set_aspect("equal", adjustable="box")
+    ax_top.set_xlabel("X")
+    ax_top.set_ylabel("Y")
+
+    scat_blue = ax_top.scatter([], [], s=20, label="Blue", alpha=0.9)
+    scat_red = ax_top.scatter([], [], s=20, label="Red", alpha=0.9, marker="s")
+    ax_top.legend(loc="upper right", fontsize=8)
+
+    # --- Altitude setup ---
+    ax_alt.set_title("Altitudes")
+    ax_alt.set_xlim(0, T - 1)
+    z_min = np.nanmin(z_plot) if np.isfinite(z_plot).any() else 0.0
+    z_max = np.nanmax(z_plot) if np.isfinite(z_plot).any() else 1.0
+    pad = 0.05 * (z_max - z_min if z_max > z_min else 1.0)
+    ax_alt.set_ylim(z_min - pad, z_max + pad)
+    ax_alt.set_xlabel("timestep")
+    ax_alt.set_ylabel("altitude")
+
+    # Labels need scalars — now safe after collapsing
+    labels = [f"{'B' if int(team[j]) == 0 else 'R'}{int(agent_id[j])}" for j in range(N)]
+
+    lines = []
+    for j in range(N):
+        (ln,) = ax_alt.plot(t_vals, z_plot[:, j], linewidth=1.2, label=labels[j])
+        lines.append(ln)
+
+    (cursor,) = ax_alt.plot([0, 0], [ax_alt.get_ylim()[0], ax_alt.get_ylim()[1]], linestyle="--")
+    ax_alt.legend(ncol=2, fontsize=7, frameon=True)
+
+    # --- Animation funcs ---
     def init():
-        im.set_data(frames[0])
-        txt.set_text(f"t={labels[0]:04d}")
-        return im, txt
+        b0 = alive[0, blue_mask]
+        r0 = alive[0, red_mask]
+        scat_blue.set_offsets(
+            np.column_stack([x[0, blue_mask][b0], y[0, blue_mask][b0]])
+            if b0.any()
+            else np.empty((0, 2))
+        )
+        scat_red.set_offsets(
+            np.column_stack([x[0, red_mask][r0], y[0, red_mask][r0]])
+            if r0.any()
+            else np.empty((0, 2))
+        )
+        yl = ax_alt.get_ylim()
+        cursor.set_data([0, 0], yl)
+        return scat_blue, scat_red, cursor
 
     def update(i):
-        im.set_data(frames[i])
-        txt.set_text(f"t={labels[i]:04d}")
-        return im, txt
-
-    anim = animation.FuncAnimation(
-        fig, update, init_func=init, frames=T, interval=1000 / fps, blit=True
-    )
-
-    # choose writer based on extension; also ensure no extra padding on save
-    ext = path.split(".")[-1].lower()
-    if ext in {"mp4", "m4v", "mov"}:
-        writer = animation.FFMpegWriter(
-            fps=fps, bitrate=2000, extra_args=["-vcodec", "libx264", "-pix_fmt", "yuv420p"]
+        bb = alive[i, blue_mask]
+        rr = alive[i, red_mask]
+        scat_blue.set_offsets(
+            np.column_stack([x[i, blue_mask][bb], y[i, blue_mask][bb]])
+            if bb.any()
+            else np.empty((0, 2))
         )
-        anim.save(path, writer=writer, dpi=dpi, savefig_kwargs={"pad_inches": 0})
-    elif ext == "gif":
-        writer = animation.PillowWriter(fps=fps)
-        anim.save(path, writer=writer, dpi=dpi, savefig_kwargs={"pad_inches": 0})
-    else:
-        plt.close(fig)
-        raise ValueError(f"Unsupported extension: .{ext}")
+        scat_red.set_offsets(
+            np.column_stack([x[i, red_mask][rr], y[i, red_mask][rr]])
+            if rr.any()
+            else np.empty((0, 2))
+        )
+        yl = ax_alt.get_ylim()
+        cursor.set_data([i, i], yl)
+        return scat_blue, scat_red, cursor
 
+    ani = FuncAnimation(fig, update, frames=T, init_func=init, interval=1000 / fps, blit=False)
+    if out_path.lower().endswith(".gif"):
+        ani.save(out_path, writer=PillowWriter(fps=fps))
+    else:
+        ani.save(out_path, writer=FFMpegWriter(fps=fps))
     plt.close(fig)
-    return path
+    return out_path
 
 
 def render(config: DictConfig):
@@ -171,7 +204,7 @@ def render(config: DictConfig):
     loaded_checkpoint = Checkpointer(
         model_name=config.logger.system_name,
         rel_dir="checkpoints",
-        checkpoint_uid="mappo_new_dynamics_gigastep_heuristic_5v5_seed_46",
+        checkpoint_uid="mappo_3d_combat_8",
     )
     # Restore the learner state from the checkpoint
     restored_params, _ = loaded_checkpoint.restore_params(
@@ -184,7 +217,7 @@ def render(config: DictConfig):
     env_states, timesteps = jax.vmap(env.reset, in_axes=(0))(
         env_key[jnp.newaxis, :],
     )
-    init_frame = jax.vmap(env.get_global_observation, in_axes=(0))(env_states.state)
+    init_frame = jax.vmap(env.get_render_data, in_axes=(0))(env_states.state)
     init_done = jnp.zeros((1, num_agents), dtype=bool)
     learner_state = (
         actor_params,
@@ -218,7 +251,7 @@ def render(config: DictConfig):
 
         # Step the environment.
         env_state, timestep = jax.vmap(env.step, in_axes=(0, 0))(env_state, action)
-        frame = jax.vmap(env.get_global_observation, in_axes=(0))(env_state.state)
+        frame = jax.vmap(env.get_render_data, in_axes=(0))(env_state.state)
 
         done = timestep.last().repeat(env.num_agents).reshape(1, -1)
         hstates = policy_hidden_state
@@ -232,11 +265,16 @@ def render(config: DictConfig):
 
     run_episode_jit = jax.jit(_run_episode)
     frames, dones = run_episode_jit(learner_state)
-    frames = np.asarray(frames.squeeze(1))  # Get rid of fake batch dimension
+    frames = jax.tree.map(
+        lambda a: np.asarray(a).squeeze(1), frames
+    )  # Get rid of fake batch dimension
     dones = np.asarray(dones.squeeze(1))[
         :, 0
     ]  # Get done of just single agent since there's a shared environment done
-    _ = save_animation(frames, "episode.gif", fps=30, dpi=100, dones=dones)
+    x_max, y_max = float(env.limits[0]), float(env.limits[1])
+    _ = animate_topdown_and_altitude(
+        frames, env_limits=(x_max, y_max, float(env.z_max)), fps=30, out_path="episode.gif"
+    )
 
 
 @hydra.main(
