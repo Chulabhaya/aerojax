@@ -139,6 +139,7 @@ class GigastepEnv:
         max_agent_in_vec_obs: int = 15,
         max_episode_length: int = 500,
         episode_ends_one_team_dead: bool = True,
+        heuristic_model_team1: bool = False,
         jit: bool = True,
         debug_reward: bool = False,
         enable_view_cone_overlay: bool = False,
@@ -193,6 +194,7 @@ class GigastepEnv:
             max_agent_in_vec_obs (int, optional): Limit the number of agents that can appear in observation. Defaults to 15.
             max_episode_length (int, optional): Maximum episode length. Defaults to 500.
             episode_ends_one_team_dead (bool, optional): Specify whether episode ends if a team is dead. Defaults to True.
+            heuristic_model_team1 (bool, optional): Whether opponents (always team1) uses a simpler physics model intended for heuristic agents. Defaults to False.
             jit (bool, optional): Whether to jit compile. Defaults to True.
             debug_reward (bool, optional): Whether to enable reward debug data. Defaults to False.
             enable_view_cone_overlay (bool, optional): Whether to enable view cone overlay in 2D image renderings. Defaults to False.
@@ -223,6 +225,7 @@ class GigastepEnv:
         self.max_agent_in_vec_obs = min(self.n_agents, max_agent_in_vec_obs)
         self.max_episode_length = max_episode_length
         self.episode_ends_one_team_dead = episode_ends_one_team_dead
+        self.heuristic_model_team1 = heuristic_model_team1
         self.reward_game_won = reward_game_won
         self.reward_defeat_one_opponent = reward_defeat_one_opponent
         self.reward_detection = reward_detection
@@ -284,8 +287,11 @@ class GigastepEnv:
             else:
                 n_opponents += 1
         self.n_teams = [n_ego_agents, n_opponents]
-        self.n_agents_team1 = n_ego_agents
-        self.n_agents_team2 = n_opponents
+        self.n_agents_team0 = n_ego_agents
+        self.n_agents_team1 = n_opponents
+
+        # Build mask for selecting team1/opponent agents in case heuristic model is being used
+        self._team1_mask = self._per_agent_team == 1
 
         # --- Setup maps --- #
         self.limits = (limit_x, limit_y, limit_z)  # km
@@ -320,8 +326,11 @@ class GigastepEnv:
             low=jnp.zeros([self.resolution[0], self.resolution[1], 3], dtype=jnp.uint8),
             high=255 * jnp.ones([self.resolution[0], self.resolution[1], 3], dtype=jnp.uint8),
         )
-        # 10 shared variables per agents
-        obs_var_count = 10 * self.max_agent_in_vec_obs
+        # 8 shared variables per agents + shared one-hot agent type (so +1 if only one agent type,
+        # +2 if there's two unique agent types in the scenario, etc.)
+        obs_var_count = (
+            8 * self.max_agent_in_vec_obs + self._num_agent_types * self.max_agent_in_vec_obs
+        )
         # 4 ego-specific variables
         obs_var_count += 4
         if self.enable_waypoints:
@@ -384,6 +393,186 @@ class GigastepEnv:
         if not self.discrete_actions:
             raise ValueError("n_actions is only defined for discrete actions")
         return self.action_space.n
+
+    @partial(jax.jit, static_argnums=(0,))
+    def _heuristic_step_agents(self, state: dict, action: jax.Array, max_thrust: float) -> dict:
+        """
+        Simple, stable, wall-aware 3D kinematics for heuristic (non-learned) agents.
+
+        Action u = [turn, climb, speed] in [-1, 1]^3:
+        - turn  : desired heading rate proxy (rad/s scale)
+        - climb : desired vertical speed proxy (km/s scale)
+        - speed : throttle-like target in [0,1] (after remap), used in a light dv/dt model
+
+        Notes:
+        * Units: x,y,z in km; v in m/s; dt in s (matches the rest of the env).
+        * We compute roll and normal-load n from kinematics so your observation
+            normalizations remain consistent (theta = gamma + alpha).
+        """
+
+        # --- helpers ---
+        def wrap_pi(a):  # keep heading ψ in (-π, π]
+            return (a + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
+
+        # --- pull env constants you already define ---
+        dt = getattr(self, "time_delta", 1.0)  # [s]  (your env uses seconds)
+        g = getattr(self, "g", 9.81)  # [m/s^2]
+        v_min = getattr(self, "v_min", 100.0)  # [m/s]
+        v_max = getattr(self, "v_max", 480.0)  # [m/s]
+        z_max = getattr(self, "z_max", 15.0)  # [km] (hard clamp matches rest of env)
+        limx, limy, _ = self.limits  # map bounds in km  :contentReference[oaicite:4]{index=4}
+
+        # --- unpack current per-agent state ---
+        x = state["x"]  # km
+        y = state["y"]  # km
+        z = state["z"]  # km
+        v = state["v"]  # m/s
+        hdg = state["heading"]
+        gamma = state.get("gamma", jnp.zeros_like(x))
+        alpha = state.get("alpha", jnp.zeros_like(x))
+        alive = state["alive"]
+
+        # --- decode heuristic actions and basic scales ---
+        u = jnp.clip(action, -1.0, 1.0)
+        u_turn, u_climb, u_speed = u[..., 0], u[..., 1], u[..., 2]
+
+        # Heading-rate scale (wide, smooth circles without needing big banks)
+        # Choose a gentle value so orbits are stable at cruise speeds:
+        k_turn = jnp.asarray(0.6)  # rad/s at u_turn=1
+
+        # Vertical speed scale (km/s). 0.06 km/s = 60 m/s climb/desc limit.
+        w_max_kms = jnp.asarray(0.06)  # km/s
+
+        # Map speed control into a throttle-like setpoint with a tiny lag
+        thr_tgt = 0.5 * (u_speed + 1.0)  # [-1,1] -> [0,1]
+        thr_cmd_prev = state.get("thr_cmd", jnp.full_like(x, 0.5))
+        tau_thr = jnp.asarray(0.8)  # s
+        lam_thr = 1.0 - jnp.exp(-dt / jnp.maximum(tau_thr, 1e-6))
+        thr_cmd = jnp.clip(thr_cmd_prev + lam_thr * (thr_tgt - thr_cmd_prev), 0.0, 1.0)
+
+        # --- boundary avoidance (steer to center near walls) ---
+        margin = jnp.asarray(0.8)  # km
+        cx, cy = 0.5 * limx, 0.5 * limy
+        near_wall = (x < margin) | (x > limx - margin) | (y < margin) | (y > limy - margin)
+
+        center_ang = jnp.arctan2(cy - y, cx - x)
+        psi_bias = jnp.where(near_wall, wrap_pi(center_ang - hdg), 0.0)
+
+        # desired heading rate (add small center bias near walls)
+        psi_dot_des = k_turn * jnp.clip(u_turn + 0.8 * (psi_bias / jnp.pi), -1.0, 1.0)
+
+        # --- altitude guard bands (strong push off floor/ceiling) ---
+        band = jnp.asarray(0.30)  # km
+        u_climb = jnp.where(z < band, jnp.maximum(u_climb, 0.9), u_climb)
+        u_climb = jnp.where(z > z_max - band, jnp.minimum(u_climb, -0.9), u_climb)
+
+        # desired vertical speed (km/s) -> desired flight-path angle
+        w_des_kms = w_max_kms * u_climb
+        # convert to desired gamma using current v (avoid div by 0)
+        v_h = jnp.maximum(v, 1.0)  # m/s
+        # gamma_des ~= atan( (w_des [km/s] * 1000) / v )
+        gamma_des = jnp.arctan2(1000.0 * w_des_kms, v_h)
+        # relax gamma toward gamma_des
+        tau_gam = jnp.asarray(0.8)  # s
+        lam_gam = 1.0 - jnp.exp(-dt / jnp.maximum(tau_gam, 1e-6))
+        gamma = jnp.clip(gamma + lam_gam * (gamma_des - gamma), self.gamma_min, self.gamma_max)
+
+        # --- speed/energy: simple thrust v. drag + gravity along path (exact discrete) ---
+        # very light altitude lapse and gentle extra drag:
+        def density_scale(z_km):
+            return jnp.clip(jnp.exp(-z_km / 7.5), 0.3, 1.0)
+
+        rho_sf = density_scale(z)
+        k_accel = jnp.asarray(1.4)  # m/s^2 per (thr * max_thrust * rho_sf)
+        thrust = thr_cmd * k_accel * max_thrust * rho_sf
+
+        # small linear damping around a nominal; add a tiny cost when turning/climbing
+        v_nom = jnp.asarray(280.0)  # nominal speed (m/s)
+        alpha_base = jnp.asarray(1.0 / 120.0)  # 1/s
+        alpha_extra = 0.06 * (u_climb**2 + u_turn**2)
+
+        speed_err = (jnp.maximum(v, 1.0) - v_nom) / v_nom  # use *current* v, not v_next
+        alpha_damp = alpha_base * (1.0 + alpha_extra + 0.8 * speed_err**2)
+
+        grav_along = g * jnp.sin(gamma)
+        F = thrust - grav_along
+
+        exp_a = jnp.exp(-alpha_damp * dt)
+        v_next = jnp.where(
+            alpha_damp > 1e-6, exp_a * v + (F / alpha_damp) * (1.0 - exp_a), v + dt * F
+        )
+        v_next = jnp.clip(v_next, v_min, v_max)
+
+        # --- infer n and roll from the turn/climb for consistency with sensors/obs ---
+        Veff = jnp.maximum(v_next, 1.0)
+        Vh = jnp.maximum(v_next * jnp.cos(gamma), 1.0)
+
+        # vertical balance gives gamma_dot ≈ g (n cosφ − cosγ) / V
+        # For a simple proxy, estimate gamma_dot by the discrete change we just made:
+        gamma_dot = (lam_gam * (gamma_des - (gamma - lam_gam * (gamma_des - gamma)))) / jnp.maximum(
+            dt, 1e-6
+        )
+
+        # assume moderate bank so cosφ ~ 1 when estimating n, then refine roll:
+        n_est = jnp.clip(jnp.cos(gamma) + (Veff / g) * gamma_dot, 0.1, 12.0)
+
+        # turn kinematics: ψ̇ = (g n sinφ)/(V cosγ)  -> sinφ = ψ̇ V cosγ / (g n)
+        sin_phi = jnp.clip((psi_dot_des * Vh) / (g * n_est), -1.0, 1.0)
+        roll = jnp.arcsin(sin_phi)
+
+        # finalize n with cosφ:
+        n = jnp.clip(jnp.cos(roll) * (jnp.cos(gamma) + (Veff / g) * gamma_dot), 0.1, 12.0)
+
+        # simple AoA proxy and body pitch θ = γ + α
+        alpha_gain = jnp.asarray(0.08)  # rad per (g−1)
+        alpha = jnp.clip(alpha_gain * (n - 1.0), self.alpha_min, self.alpha_max)
+        theta = jnp.clip(gamma + alpha, self.theta_min, self.theta_max)
+
+        # --- integrate heading and positions (convert m/s → km/s) ---
+        hdg = wrap_pi(hdg + dt * psi_dot_des)
+        vxy_mps = v_next * jnp.cos(gamma)
+        vx_kms = 0.001 * vxy_mps * jnp.cos(hdg)
+        vy_kms = 0.001 * vxy_mps * jnp.sin(hdg)
+        vz_kms = 0.001 * v_next * jnp.sin(gamma)
+
+        x = x + dt * vx_kms
+        y = y + dt * vy_kms
+        z = jnp.clip(z + dt * vz_kms, 0.0, z_max)
+
+        # --- freeze dead agents (same pattern as your main step) ---
+        x = alive * x + (1.0 - alive) * state["x"]
+        y = alive * y + (1.0 - alive) * state["y"]
+        z = alive * z + (1.0 - alive) * state["z"]
+        v_next = alive * v_next + (1.0 - alive) * state["v"]
+        hdg = alive * hdg + (1.0 - alive) * state["heading"]
+        roll = alive * roll + (1.0 - alive) * state["roll"]
+        gamma = alive * gamma + (1.0 - alive) * state["gamma"]
+        alpha = alive * alpha + (1.0 - alive) * state["alpha"]
+
+        # Populate controller-like fields for compatibility (not actually used by this model).
+        # Map back to "stick" ideas so downstream code expecting these keys isn't broken.
+        ail_cmd = jnp.clip(roll / jnp.deg2rad(60.0), -1.0, 1.0)
+        ele_cmd = jnp.clip((n - 1.0) / 5.0, -1.0, 1.0)
+
+        return {
+            "x": x,
+            "y": y,
+            "z": z,
+            "v": v_next,
+            "heading": hdg,
+            "roll": roll,
+            "pitch": theta,
+            "gamma": gamma,
+            "alpha": alpha,
+            "health": state["health"],
+            "alive": alive,
+            "sprite": state["sprite"],
+            "tracked": state["tracked"],
+            "ail_cmd": ail_cmd,
+            "ele_cmd": ele_cmd,
+            "thr_cmd": thr_cmd,
+            "n": n,
+        }
 
     @partial(jax.jit, static_argnums=(0,))
     def _step_agents(self, state: dict, action: jax.Array, max_thrust: float) -> dict:
@@ -751,10 +940,25 @@ class GigastepEnv:
     @type_enforced.Enforcer
     def step(self, states: tuple[dict, dict], actions: jax.Array | int, key: chex.PRNGKey):
         """returns obs, next_states, reward, dones, episode_done"""
+        # --- Pre-process actions --- #
+        if self.discrete_actions:
+            actions = self.action_lut[actions]
+        actions = jnp.clip(actions, -1.0, 1.0)
+
         # --- Step through individual agent physics models --- #
-        v_step = jax.vmap(self._step_agents)
+        def _step_agent_models(
+            agent_state: dict, action: jax.Array, per_agent_thrust: float, is_team1: bool
+        ):
+            return jax.lax.cond(
+                self.heuristic_model_team1 & is_team1,
+                lambda _: self._heuristic_step_agents(agent_state, action, per_agent_thrust),
+                lambda _: self._step_agents(agent_state, action, per_agent_thrust),
+                operand=None,
+            )
+
+        v_step = jax.vmap(_step_agent_models, in_axes=(0, 0, 0, 0))
         agent_states, map_state = states
-        agent_states = v_step(agent_states, actions, self._per_agent_thrust)
+        agent_states = v_step(agent_states, actions, self._per_agent_thrust, self._team1_mask)
 
         # --- Get current agent states --- #
         # x, y, z, v, heading, health, seen, alive, teams = next_states.T
