@@ -5,85 +5,8 @@ import jax
 import jax.numpy as jnp
 import type_enforced
 
-from gigastep.builtin_maps import get_builtin_maps, prerender_maps
+from gigastep.builtin_maps import get_builtin_maps
 from gigastep.jax_utils import Box, Discrete
-
-
-def stack_agents(*args):
-    """Stack agents along the first axis."""
-    num_agents = len(args)
-    agents = []
-    for agent in args:
-        agent = dict(agent)
-        agent["tracked"] = jnp.zeros((num_agents,), dtype=jnp.float32)
-        agents.append(agent)
-    agents = jax.tree_map(lambda *xs: jnp.stack(xs, axis=0), *agents)
-
-    map_state = {
-        "map_idx": jnp.int32(0),
-        "waypoint_location": jnp.zeros(4),
-        "waypoint_enabled": jnp.float32(0),
-        "aux_rewards_factor": jnp.float32(1),
-        "episode_length": jnp.int32(0),
-    }
-    return (agents, map_state)
-
-
-def draw_all_agents(obs, x, y, z, teams, alive, sprite):
-    """Used for the global observation"""
-    team1 = (teams == 1) * 255 * alive
-    team2 = (teams == 0) * 255 * alive
-    r = team1
-    b = team2
-    g = (z * alive).astype(jnp.uint8)  # // 2
-    color = jnp.stack([r, g, b], axis=-1)
-    sprite1_color = color * ((sprite & 1)[:, None] > 0)
-    sprite2_color = color * ((sprite & 2)[:, None] > 0)
-    sprite3_color = color * ((sprite & 4)[:, None] > 0)
-    # Draw agents with different sprite
-    obs = obs.at[x, y].max(sprite1_color, mode="drop")
-    obs = obs.at[x + 1, y].max(sprite2_color, mode="drop")
-    obs = obs.at[x - 1, y].max(sprite2_color, mode="drop")
-    obs = obs.at[x, y + 1].max(sprite2_color, mode="drop")
-    obs = obs.at[x, y - 1].max(sprite2_color, mode="drop")
-    obs = obs.at[x + 1, y + 1].max(sprite3_color, mode="drop")
-    obs = obs.at[x + 1, y - 1].max(sprite3_color, mode="drop")
-    obs = obs.at[x - 1, y + 1].max(sprite3_color, mode="drop")
-    obs = obs.at[x - 1, y - 1].max(sprite3_color, mode="drop")
-
-    return obs
-
-
-def draw_agents_from_ego(obs, x, y, z, teams, seen, agent_id, sprite):
-    """Draws the agents from the perspective of the agent with id agent_id."""
-    team1 = (teams != teams[agent_id]) * 255 * seen
-    team2 = (teams == teams[agent_id]) * 255 * seen
-    seen_or_same_team = (seen > 0) | (teams == teams[agent_id])
-
-    is_ego = jnp.arange(x.shape[0]) == agent_id
-    r = team1 + is_ego * (255 - z)
-    b = team2 * (1 - is_ego) + is_ego * (255 - z)
-    g = z * seen * seen_or_same_team * (1 - is_ego) + 255 * is_ego
-    color = jnp.stack([r, g, b], axis=-1)
-    sprite1_color = color * ((sprite & 1)[:, None] > 0)
-    sprite2_color = color * ((sprite & 2)[:, None] > 0)
-    sprite3_color = color * ((sprite & 4)[:, None] > 0)
-
-    # reset color at center of ego
-    obs = obs.at[x[agent_id], y[agent_id], :].set(jnp.zeros(3, dtype=jnp.uint8))
-
-    # Draw agents with different sprite
-    obs = obs.at[x, y].max(sprite1_color, mode="drop")
-    obs = obs.at[x + 1, y].max(sprite2_color, mode="drop")
-    obs = obs.at[x - 1, y].max(sprite2_color, mode="drop")
-    obs = obs.at[x, y + 1].max(sprite2_color, mode="drop")
-    obs = obs.at[x, y - 1].max(sprite2_color, mode="drop")
-    obs = obs.at[x + 1, y + 1].max(sprite3_color, mode="drop")
-    obs = obs.at[x + 1, y - 1].max(sprite3_color, mode="drop")
-    obs = obs.at[x - 1, y + 1].max(sprite3_color, mode="drop")
-    obs = obs.at[x - 1, y - 1].max(sprite3_color, mode="drop")
-
-    return obs
 
 
 class GigastepEnv:
@@ -112,11 +35,9 @@ class GigastepEnv:
         limit_y: float = 20,
         limit_z: float = 15,
         waypoint_size: float = 1.2,
-        resolution_x: int = 84,
-        resolution_y: int = 84,
         n_agents: int = 10,
         maps: str = "empty",
-        per_agent_sprites: jax.Array = None,
+        per_agent_type: jax.Array = None,
         per_agent_thrust: jax.Array = None,
         per_agent_max_health: jax.Array = None,
         per_agent_range: jax.Array = None,
@@ -135,14 +56,12 @@ class GigastepEnv:
         reward_hit_waypoint: float = 0,
         divide_reward_by_team_size: bool = True,
         discrete_actions: bool = False,
-        obs_type: str = "vector",
         max_agent_in_vec_obs: int = 15,
         max_episode_length: int = 500,
         episode_ends_one_team_dead: bool = True,
         heuristic_model_team1: bool = False,
         jit: bool = True,
         debug_reward: bool = False,
-        enable_view_cone_overlay: bool = False,
     ):
         """_summary_
 
@@ -168,11 +87,9 @@ class GigastepEnv:
             limit_y (float, optional): Maximum size of y dimension in maps, in km. Defaults to 20.
             limit_z (float, optional): Maximum size of z dimension in maps, in km. Defaults to 15.
             waypoint_size (float, optional): Size of side of waypoint square, in km. Defaults to 0.6.
-            resolution_x (int, optional): Size of x dimension in pixel renderings, in pixels. Defaults to 84.
-            resolution_y (int, optional): Size of y dimension in pixel renderings, in pixels. Defaults to 84.
             n_agents (int, optional): Number of agents. Defaults to 10.
             maps (str, optional): What kind of maps to use. Defaults to "empty".
-            per_agent_sprites (jax.Array, optional): Sprites of each agent. Defaults to None.
+            per_agent_type (jax.Array, optional): Type of each agent. Defaults to None.
             per_agent_thrust (jax.Array, optional): Thrust of each agent. Defaults to None.
             per_agent_max_health (jax.Array, optional): Max health of each agent. Defaults to None.
             per_agent_range (jax.Array, optional): Range of each agent. Defaults to None.
@@ -190,14 +107,12 @@ class GigastepEnv:
             reward_hit_waypoint (float, optional): Reward for hitting a waypoint. Defaults to 0.
             divide_reward_by_team_size (bool, optional): Normalize rewards by team size. Defaults to True.
             discrete_actions (bool, optional): Discrete actions if true, continuous actions otherwise. Defaults to False.
-            obs_type (str, optional): Specify vector observations or RGB image observations. Defaults to "vector".
             max_agent_in_vec_obs (int, optional): Limit the number of agents that can appear in observation. Defaults to 15.
             max_episode_length (int, optional): Maximum episode length. Defaults to 500.
             episode_ends_one_team_dead (bool, optional): Specify whether episode ends if a team is dead. Defaults to True.
             heuristic_model_team1 (bool, optional): Whether opponents (always team1) uses a simpler physics model intended for heuristic agents. Defaults to False.
             jit (bool, optional): Whether to jit compile. Defaults to True.
             debug_reward (bool, optional): Whether to enable reward debug data. Defaults to False.
-            enable_view_cone_overlay (bool, optional): Whether to enable view cone overlay in 2D image renderings. Defaults to False.
 
         Raises:
             ValueError: If unknown type of observation format is specified.
@@ -237,13 +152,10 @@ class GigastepEnv:
         self.reward_hit_waypoint = reward_hit_waypoint
         self.divide_reward_by_team_size = divide_reward_by_team_size
 
-        # --- Used for visualization ---
-        self.enable_view_cone_overlay = enable_view_cone_overlay
-
         # --- Set up heterogeneous agents --- #
-        if per_agent_sprites is None:
-            per_agent_sprites = jnp.ones(n_agents, dtype=jnp.int32)
-        self._per_agent_sprites = per_agent_sprites
+        if per_agent_type is None:
+            per_agent_type = jnp.ones(n_agents, dtype=jnp.int32)
+        self._per_agent_type = per_agent_type
         if per_agent_thrust is None:
             per_agent_thrust = jnp.ones(n_agents, dtype=jnp.float32)
         self._per_agent_thrust = per_agent_thrust
@@ -263,11 +175,6 @@ class GigastepEnv:
             # By default assume there's only one agent type in the scenario
             num_agent_types = 1
         self._num_agent_types = num_agent_types
-
-        # --- Set observation type --- #
-        if obs_type not in ("rgb", "vector", "rgb_vector"):
-            raise ValueError(f"Unknown obs_type {obs_type} (options: rgb, vector, rgb_vector)")
-        self._obs_type = obs_type
 
         # --- Set teams --- #
         # For RGB obs/rendering, team 0 is mapped to blue, team 1 is mapped to red;
@@ -293,16 +200,14 @@ class GigastepEnv:
         # Build mask for selecting team1/opponent agents in case heuristic model is being used
         self._team1_mask = self._per_agent_team == 1
 
+        # --- Set time scale --- #
+        self.time_delta = 1.0  # seconds
+
         # --- Setup maps --- #
         self.limits = (limit_x, limit_y, limit_z)  # km
         self.z_max = 15  # km
-        self.resolution = (resolution_x, resolution_y)  # pixels
-        self.time_delta = 1.0  # seconds
-
         self._maps_names = maps
         self._maps = get_builtin_maps(maps, self.limits)
-        # maps need to be prerendered because range indexing is not supported in jax.jit
-        self._prerendered_maps = prerender_maps(self._maps["boxes"], self.resolution, self.limits)
 
         # --- Set up learned agent physics model parameters --- #
         self.v_max = 480  # m/s
@@ -321,11 +226,6 @@ class GigastepEnv:
         )  # limit on min pitch, rad
 
         # --- Set up observation spaces --- #
-        # How many variables we need to represent the map
-        rgb_obs_spec = Box(
-            low=jnp.zeros([self.resolution[0], self.resolution[1], 3], dtype=jnp.uint8),
-            high=255 * jnp.ones([self.resolution[0], self.resolution[1], 3], dtype=jnp.uint8),
-        )
         # 8 shared variables per agents + shared one-hot agent type (so +1 if only one agent type,
         # +2 if there's two unique agent types in the scenario, etc.)
         obs_var_count = (
@@ -340,7 +240,7 @@ class GigastepEnv:
             # 4 variables per obstacle (location)
             obs_var_count += self._maps["boxes"][0].shape[0] * 4
 
-        vector_obs_spec = Box(
+        obs_spec = Box(
             low=-jnp.inf
             * jnp.ones(
                 obs_var_count,
@@ -352,12 +252,7 @@ class GigastepEnv:
                 dtype=jnp.float32,
             ),
         )
-        if obs_type == "rgb":
-            self.observation_space = rgb_obs_spec
-        elif obs_type == "vector":
-            self.observation_space = vector_obs_spec
-        elif obs_type == "rgb_vector":
-            self.observation_space = (rgb_obs_spec, vector_obs_spec)
+        self.observation_space = obs_spec
 
         # --- Set up action spaces --- #
         self.discrete_actions = discrete_actions
@@ -393,6 +288,15 @@ class GigastepEnv:
         if not self.discrete_actions:
             raise ValueError("n_actions is only defined for discrete actions")
         return self.action_space.n
+
+    def set_heuristic_model_team1(self, enabled: bool = True) -> None:
+        """Allows external wrappers to enable base environment using heuristic
+        agent physics model.
+
+        Args:
+            enabled (bool, optional): Whether to enable the heuristic agent physics model or not. Defaults to True.
+        """
+        self.heuristic_model_team1 = enabled
 
     @partial(jax.jit, static_argnums=(0,))
     def _heuristic_step_agents(self, state: dict, action: jax.Array, max_thrust: float) -> dict:
@@ -1370,14 +1274,6 @@ class GigastepEnv:
     # @partial(jax.jit, static_argnums=(0,))
     @type_enforced.Enforcer
     def get_observation(self, states: tuple[dict, dict], has_detected, took_damage, rng, agent_id):
-        """
-        if self._obs_type == "rgb":
-            return rgb_obs
-        elif self._obs_type == "vector":
-            return vector_obs
-        elif self._obs_type == "rgb_vector":
-            return rgb_obs, vector_obs
-        """
         agent_states, map_state = states
         num_agents = agent_states["x"].shape[0]
         x = agent_states["x"]
@@ -1385,7 +1281,6 @@ class GigastepEnv:
         z = agent_states["z"]
         alive = agent_states["alive"]
         teams = self._per_agent_team
-        heading = agent_states["heading"]
 
         # --- Determine comms --- #
         if self.use_stochastic_comm:
@@ -1425,375 +1320,146 @@ class GigastepEnv:
         # their visibility status on their targets.
         seen = jnp.sum(seen, axis=1) > 0
 
-        # --- RGB observations --- #
-        rgb_obs, vector_obs = None, None
-        if "rgb" in self._obs_type:
-            x = jnp.round(x * self.resolution[0] / self.limits[0]).astype(jnp.int32)
-            y = jnp.round(y * self.resolution[1] / self.limits[1]).astype(jnp.int32)
-            z = jnp.round(z * 255 / self.z_max).astype(jnp.uint8)
-            # alive = alive.astype(jnp.uint8)
-            teams = teams.astype(jnp.uint8)
-            rgb_obs = self._prerendered_maps[map_state["map_idx"]]
+        # --- Sort indices so ego is first and nearest visible agents follow --- #
+        # Get distances from current agent to other agents
+        distance = jnp.sqrt(
+            jnp.square(x[agent_id] - x) + jnp.square(y[agent_id] - y) + jnp.square(z[agent_id] - z)
+        )
+        # Use the "seen" status to set unseen agents' distances as infinite so they get placed last after sorting
+        ranking = jnp.where(
+            seen, distance, jnp.square(self.limits[0] + self.limits[1] + self.limits[2]) + 1
+        )
+        # Ensure that the current ego agent gets placed first after sorting
+        ranking = jnp.where(jnp.arange(num_agents) == agent_id, -1, ranking)
+        # Sort agent rankings; order is ego -> seen agents by order of distance -> unseen agents
+        sorted_indices = jnp.argsort(ranking).flatten()
 
-            # Border is red
-            rgb_obs = rgb_obs.at[:, 0, 0].max(255)
-            rgb_obs = rgb_obs.at[0, :, 0].max(255)
-            rgb_obs = rgb_obs.at[self.resolution[0] - 1, :, 0].max(255)
-            # Border is white if agent is not taken damage
-            not_taken_damage = (1 - took_damage[agent_id]).astype(jnp.uint8)
-            rgb_obs = rgb_obs.at[:, 0, :].max(255 * not_taken_damage)
-            rgb_obs = rgb_obs.at[0, :, :].max(255 * not_taken_damage)
-            rgb_obs = rgb_obs.at[self.resolution[0] - 1, :, :].max(255 * not_taken_damage)
+        # --- Build relative features (then overwrite ego row with absolutes) --- #
+        # Create same-team flag relative to ego agent
+        relative_team = (teams == teams[agent_id]).astype(jnp.float32)
+        # Get positions of other agents relative to ego agent
+        relative_x = agent_states["x"] - agent_states["x"][agent_id]
+        relative_y = agent_states["y"] - agent_states["y"][agent_id]
+        relative_z = agent_states["z"] - agent_states["z"][agent_id]
+        # Get headings of other agents relative to ego agent, wrapped from (-pi, pi]
+        relative_heading = agent_states["heading"] - agent_states["heading"][agent_id]
+        relative_heading = jnp.fmod(relative_heading + jnp.pi, 2 * jnp.pi) - jnp.pi
+        # Get speeds of other agents relative to ego agent
+        relative_v = agent_states["v"] - agent_states["v"][agent_id]
 
-            if self.enable_waypoints:
-                waypoint_num_pixels_x = max(
-                    int(self.waypoint_size * self.resolution[0] / self.limits[0]), 1
+        # Overwrite ego row with absolutes (since its relative values to itself are 0)
+        relative_x = relative_x.at[agent_id].set(agent_states["x"][agent_id])
+        relative_y = relative_y.at[agent_id].set(agent_states["y"][agent_id])
+        relative_z = relative_z.at[agent_id].set(agent_states["z"][agent_id])
+        relative_heading = relative_heading.at[agent_id].set(agent_states["heading"][agent_id])
+        relative_v = relative_v.at[agent_id].set(agent_states["v"][agent_id])
+
+        # --- Build feature blocks in sorted order --- #
+        # Build "common" observations: observations ego agent sees of itself, AND it sees of other agents
+        # Order is ego -> seen agents by order of distance -> unseen agents
+        vector_obs = jnp.concatenate(
+            [
+                # Seen status, [0, 1]
+                seen[sorted_indices][: self.max_agent_in_vec_obs][..., None],
+                # Relative teams, [0, 1]
+                (seen * relative_team)[sorted_indices][: self.max_agent_in_vec_obs][..., None],
+                # Relative x positions, normalized to [0, 1]
+                (seen * relative_x)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
+                / self.limits[0],
+                # Relative y positions, normalized to [0, 1]
+                (seen * relative_y)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
+                / self.limits[1],
+                # Relative z positions, normalized to [0, 1]
+                (seen * relative_z)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
+                / self.limits[2],
+                # Relative headings, (-1, 1]
+                (seen * relative_heading)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
+                / jnp.pi,
+                # Relative speeds, normalized to [0, 1]
+                (
+                    (seen * relative_v)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
+                    - self.v_min
                 )
-                waypoint_num_pixels_y = max(
-                    int(self.waypoint_size * self.resolution[1] / self.limits[1]), 1
-                )
-                waypoint_start_x = jnp.round(
-                    map_state["waypoint_location"][0] * self.resolution[0] / self.limits[0]
-                ).astype(jnp.int32)
-                waypoint_start_y = jnp.round(
-                    map_state["waypoint_location"][1] * self.resolution[1] / self.limits[1]
-                ).astype(jnp.int32)
-                waypoint_color = (
-                    (map_state["waypoint_enabled"] > 0) * jnp.array([127, 0, 127])
-                ).astype(jnp.uint8)
-                for ix in range(waypoint_num_pixels_x):
-                    for iy in range(waypoint_num_pixels_y):
-                        rgb_obs = rgb_obs.at[waypoint_start_x + ix, waypoint_start_y + iy].set(
-                            waypoint_color
-                        )
-
-            # Health bar is green
-            rgb_obs = rgb_obs.at[:, self.resolution[1] - 1, 1].max(255)
-            health_cutoff = jnp.int32(
-                self.resolution[1]
-                * agent_states["health"][agent_id]
-                / self._per_agent_max_health[agent_id]
-            )
-            rb_channel = jnp.where(jnp.arange(self.resolution[1]) < health_cutoff, 0, 255)
-            rgb_obs = rgb_obs.at[:, self.resolution[1] - 1, 0].set(rb_channel)
-            rgb_obs = rgb_obs.at[:, self.resolution[1] - 1, 2].set(rb_channel)
-            # rgb_obs = rgb_obs.at[:, self.resolution[1] - 1, 0].max(255)
-
-            tail_length = 5
-            own_team = (teams == teams[agent_id]).astype(jnp.uint8)
-
-            # Draw tails first
-            for i in range(1, tail_length):
-                intensity = jnp.uint8(255 - 255 * i / tail_length)
-                xi = x - i * jnp.cos(heading)
-                yi = y - i * jnp.sin(heading)
-                xi = jnp.clip(xi, 0, self.resolution[0] - 1).astype(jnp.int32)
-                yi = jnp.clip(yi, 0, self.resolution[1] - 1).astype(jnp.int32)
-                # Own team tail is blue
-                rgb_obs = rgb_obs.at[xi, yi, 2].add(intensity * own_team * seen, mode="drop")
-                # Other team tail is red
-                rgb_obs = rgb_obs.at[xi, yi, 0].add(intensity * (1 - own_team) * seen, mode="drop")
-                # Ego tail is white
-                rgb_obs = rgb_obs.at[xi[agent_id], yi[agent_id], :].max(intensity)
-
-            # Draw agents
-            rgb_obs = draw_agents_from_ego(
-                rgb_obs, x, y, z, teams, seen, agent_id, agent_states["sprite"]
-            )
-            # rgb_obs = jnp.maximum(
-            #     rgb_obs, 255 * (1 - alive[agent_id].astype(jnp.uint8))
-            # )
-
-        # --- Vector observations --- #
-        if "vector" in self._obs_type:
-            # --- Sort indices so ego is first and nearest visible agents follow --- #
-            # Get distances from current agent to other agents
-            distance = jnp.sqrt(
-                jnp.square(x[agent_id] - x)
-                + jnp.square(y[agent_id] - y)
-                + jnp.square(z[agent_id] - z)
-            )
-            # Use the "seen" status to set unseen agents' distances as infinite so they get placed last after sorting
-            ranking = jnp.where(
-                seen, distance, jnp.square(self.limits[0] + self.limits[1] + self.limits[2]) + 1
-            )
-            # Ensure that the current ego agent gets placed first after sorting
-            ranking = jnp.where(jnp.arange(num_agents) == agent_id, -1, ranking)
-            # Sort agent rankings; order is ego -> seen agents by order of distance -> unseen agents
-            sorted_indices = jnp.argsort(ranking).flatten()
-
-            # --- Build relative features (then overwrite ego row with absolutes) --- #
-            # Create same-team flag relative to ego agent
-            relative_team = (teams == teams[agent_id]).astype(jnp.float32)
-            # Get positions of other agents relative to ego agent
-            relative_x = agent_states["x"] - agent_states["x"][agent_id]
-            relative_y = agent_states["y"] - agent_states["y"][agent_id]
-            relative_z = agent_states["z"] - agent_states["z"][agent_id]
-            # Get headings of other agents relative to ego agent, wrapped from (-pi, pi]
-            relative_heading = agent_states["heading"] - agent_states["heading"][agent_id]
-            relative_heading = jnp.fmod(relative_heading + jnp.pi, 2 * jnp.pi) - jnp.pi
-            # Get speeds of other agents relative to ego agent
-            relative_v = agent_states["v"] - agent_states["v"][agent_id]
-
-            # Overwrite ego row with absolutes (since its relative values to itself are 0)
-            relative_x = relative_x.at[agent_id].set(agent_states["x"][agent_id])
-            relative_y = relative_y.at[agent_id].set(agent_states["y"][agent_id])
-            relative_z = relative_z.at[agent_id].set(agent_states["z"][agent_id])
-            relative_heading = relative_heading.at[agent_id].set(agent_states["heading"][agent_id])
-            relative_v = relative_v.at[agent_id].set(agent_states["v"][agent_id])
-
-            # --- Build feature blocks in sorted order --- #
-            # Build "common" observations: observations ego agent sees of itself, AND it sees of other agents
-            # Order is ego -> seen agents by order of distance -> unseen agents
-            vector_obs = jnp.concatenate(
-                [
-                    # Seen status, [0, 1]
-                    seen[sorted_indices][: self.max_agent_in_vec_obs][..., None],
-                    # Relative teams, [0, 1]
-                    (seen * relative_team)[sorted_indices][: self.max_agent_in_vec_obs][..., None],
-                    # Relative x positions, normalized to [0, 1]
-                    (seen * relative_x)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
-                    / self.limits[0],
-                    # Relative y positions, normalized to [0, 1]
-                    (seen * relative_y)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
-                    / self.limits[1],
-                    # Relative z positions, normalized to [0, 1]
-                    (seen * relative_z)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
-                    / self.limits[2],
-                    # Relative headings, (-1, 1]
-                    (seen * relative_heading)[sorted_indices][: self.max_agent_in_vec_obs][
-                        ..., None
-                    ]
-                    / jnp.pi,
-                    # Relative speeds, normalized to [0, 1]
-                    (
-                        (seen * relative_v)[sorted_indices][: self.max_agent_in_vec_obs][..., None]
-                        - self.v_min
-                    )
-                    / (self.v_max - self.v_min),
-                    # Health levels, normalized to [0, 1]
-                    (seen * agent_states["health"])[sorted_indices][: self.max_agent_in_vec_obs][
-                        ..., None
-                    ]
-                    / self._per_agent_max_health[sorted_indices][: self.max_agent_in_vec_obs][
-                        ..., None
-                    ],
-                    # Sprite/agent type, one-hot encoded so [0, 1]
-                    (
-                        seen[..., None]
-                        * jax.nn.one_hot(
-                            agent_states["sprite"] - 1, num_classes=self._num_agent_types
-                        )
-                    )[sorted_indices][: self.max_agent_in_vec_obs],
+                / (self.v_max - self.v_min),
+                # Health levels, normalized to [0, 1]
+                (seen * agent_states["health"])[sorted_indices][: self.max_agent_in_vec_obs][
+                    ..., None
+                ]
+                / self._per_agent_max_health[sorted_indices][: self.max_agent_in_vec_obs][
+                    ..., None
                 ],
-                axis=1,  # Stack along the second dimension so we get num_agents x 10 matrix
-            )
+                # Sprite/agent type, one-hot encoded so [0, 1]
+                (
+                    seen[..., None]
+                    * jax.nn.one_hot(agent_states["sprite"] - 1, num_classes=self._num_agent_types)
+                )[sorted_indices][: self.max_agent_in_vec_obs],
+            ],
+            axis=1,  # Stack along the second dimension so we get num_agents x 10 matrix
+        )
 
-            # This makes a long vector of [ego absolute obs, what ego sees of nearest agents, unseen agents have zero data at the end]
-            vector_obs = vector_obs.flatten()
+        # This makes a long vector of [ego absolute obs, what ego sees of nearest agents, unseen agents have zero data at the end]
+        vector_obs = vector_obs.flatten()
 
-            # Build "ego-specific" observations that only the ego agent has (i.e. it can't see this data on other agents)
-            ego_specific_obs = jnp.array(
+        # Build "ego-specific" observations that only the ego agent has (i.e. it can't see this data on other agents)
+        ego_specific_obs = jnp.array(
+            [
+                (agent_states["alpha"][agent_id] - self.alpha_min)
+                / (self.alpha_max - self.alpha_min),  # Angle of attack, normalized to [0, 1]
+                (agent_states["gamma"][agent_id] - self.gamma_min)
+                / (self.gamma_max - self.gamma_min),  # Flight-path angle, normalized to [0, 1]
+                (agent_states["pitch"][agent_id] - self.theta_min)
+                / (self.theta_max - self.theta_min),  # Pitch, normalized to [0, 1]
+                (agent_states["roll"][agent_id] - self.roll_min)
+                / (self.roll_max - self.roll_min),  # Roll, normalized to [0, 1]
+            ]
+        )
+        vector_obs = jnp.concatenate([vector_obs, ego_specific_obs])
+
+        additional_obs = []
+        if self.enable_waypoints:
+            # normalize
+            wp_normalizer_sub = jnp.array(
                 [
-                    (agent_states["alpha"][agent_id] - self.alpha_min)
-                    / (self.alpha_max - self.alpha_min),  # Angle of attack, normalized to [0, 1]
-                    (agent_states["gamma"][agent_id] - self.gamma_min)
-                    / (self.gamma_max - self.gamma_min),  # Flight-path angle, normalized to [0, 1]
-                    (agent_states["pitch"][agent_id] - self.theta_min)
-                    / (self.theta_max - self.theta_min),  # Pitch, normalized to [0, 1]
-                    (agent_states["roll"][agent_id] - self.roll_min)
-                    / (self.roll_max - self.roll_min),  # Roll, normalized to [0, 1]
+                    agent_states["x"][agent_id],
+                    agent_states["y"][agent_id],
+                    agent_states["x"][agent_id],
+                    agent_states["y"][agent_id],
                 ]
             )
-            vector_obs = jnp.concatenate([vector_obs, ego_specific_obs])
+            wp_normalizer_div = jnp.array(
+                [
+                    self.limits[0],
+                    self.limits[1],
+                    self.limits[0],
+                    self.limits[1],
+                ]
+            )
 
-            additional_obs = []
-            if self.enable_waypoints:
-                # normalize
-                wp_normalizer_sub = jnp.array(
-                    [
-                        agent_states["x"][agent_id],
-                        agent_states["y"][agent_id],
-                        agent_states["x"][agent_id],
-                        agent_states["y"][agent_id],
-                    ]
-                )
-                wp_normalizer_div = jnp.array(
+            relative_waypoint_loc = (
+                map_state["waypoint_location"] - wp_normalizer_sub
+            ) / wp_normalizer_div
+
+            additional_obs.append(relative_waypoint_loc.flatten())
+            additional_obs.append(jnp.array([map_state["waypoint_enabled"]]))
+        if self._maps_names != "empty":
+            boxes = self._maps["boxes"][map_state["map_idx"]]
+            box_normalizer_div = jnp.array(
+                [
                     [
                         self.limits[0],
                         self.limits[1],
                         self.limits[0],
                         self.limits[1],
                     ]
-                )
-
-                relative_waypoint_loc = (
-                    map_state["waypoint_location"] - wp_normalizer_sub
-                ) / wp_normalizer_div
-
-                additional_obs.append(relative_waypoint_loc.flatten())
-                additional_obs.append(jnp.array([map_state["waypoint_enabled"]]))
-            if self._maps_names != "empty":
-                boxes = self._maps["boxes"][map_state["map_idx"]]
-                box_normalizer_div = jnp.array(
-                    [
-                        [
-                            self.limits[0],
-                            self.limits[1],
-                            self.limits[0],
-                            self.limits[1],
-                        ]
-                    ]
-                )
-                boxes = boxes / jnp.expand_dims(box_normalizer_div, axis=0)
-                additional_obs.append(boxes.flatten())
-            if len(additional_obs) > 0:
-                vector_obs = jnp.concatenate([vector_obs] + additional_obs)
-                # append obstacles and waypoints to the end of the vector
-
-        if self._obs_type == "rgb":
-            return rgb_obs
-        elif self._obs_type == "vector":
-            return vector_obs
-        elif self._obs_type == "rgb_vector":
-            return rgb_obs, vector_obs
-        else:
-            raise ValueError(
-                f"Unknown observation type {self._obs_type}! This code should not be reached"
+                ]
             )
+            boxes = boxes / jnp.expand_dims(box_normalizer_div, axis=0)
+            additional_obs.append(boxes.flatten())
+        if len(additional_obs) > 0:
+            vector_obs = jnp.concatenate([vector_obs] + additional_obs)
+            # append obstacles and waypoints to the end of the vector
 
-    @partial(jax.jit, static_argnums=(0,))
-    @type_enforced.Enforcer
-    def get_global_observation(self, states: tuple[dict, dict]):
-        """return obs with FOV cones overlaid by team color"""
-        agent_states, map_state = states
-        x = agent_states["x"]
-        y = agent_states["y"]
-        z = agent_states["z"]
-        alive = agent_states["alive"]
-        teams = self._per_agent_team
-        heading = agent_states["heading"]
-
-        # --- Convert to pixel-space for drawing ---
-        x_pix = jnp.round(x * self.resolution[0] / self.limits[0]).astype(jnp.int32)
-        y_pix = jnp.round(y * self.resolution[1] / self.limits[1]).astype(jnp.int32)
-        z_u8 = jnp.round(z * 255 / self.z_max).astype(jnp.uint8)
-        alive_u8 = alive.astype(jnp.uint8)
-        teams_u8 = teams.astype(jnp.uint8)
-        obs = self._prerendered_maps[map_state["map_idx"]]
-
-        # --- Draw borders --- #
-        obs = obs.at[:, 0, :].max(255)
-        obs = obs.at[:, self.resolution[1] - 1, :].max(255)
-        obs = obs.at[0, :, :].max(255)
-        obs = obs.at[self.resolution[0] - 1, :, :].max(255)
-
-        # --- Draw waypoints --- #
-        if self.enable_waypoints:
-            waypoint_num_pixels_x = max(
-                int(self.waypoint_size * self.resolution[0] / self.limits[0]), 1
-            )
-            waypoint_num_pixels_y = max(
-                int(self.waypoint_size * self.resolution[1] / self.limits[1]), 1
-            )
-            waypoint_start_x = jnp.round(
-                map_state["waypoint_location"][0] * self.resolution[0] / self.limits[0]
-            ).astype(jnp.int32)
-            waypoint_start_y = jnp.round(
-                map_state["waypoint_location"][1] * self.resolution[1] / self.limits[1]
-            ).astype(jnp.int32)
-            waypoint_color = (
-                (map_state["waypoint_enabled"] > 0) * jnp.array([127, 0, 127])
-            ).astype(jnp.uint8)
-            for ix in range(waypoint_num_pixels_x):
-                for iy in range(waypoint_num_pixels_y):
-                    obs = obs.at[waypoint_start_x + ix, waypoint_start_y + iy].set(waypoint_color)
-
-        # --- Draw tails --- #
-        team1 = teams_u8
-        team2 = 1 - teams_u8
-        tail_length = 5
-        for i in range(1, tail_length):
-            intensity = jnp.uint8(255 - 255 * i / tail_length)
-            xi = x_pix - i * jnp.cos(heading)
-            yi = y_pix - i * jnp.sin(heading)
-            xi = jnp.clip(xi, 0, self.resolution[0] - 1).astype(jnp.int32)
-            yi = jnp.clip(yi, 0, self.resolution[1] - 1).astype(jnp.int32)
-            obs = obs.at[xi, yi, 0].add(intensity * team1 * alive_u8, mode="drop")
-            obs = obs.at[xi, yi, 2].add(intensity * team2 * alive_u8, mode="drop")
-
-        # --- Draw agents --- #
-        obs = draw_all_agents(obs, x_pix, y_pix, z_u8, teams_u8, alive_u8, agent_states["sprite"])
-
-        # --- View cone overlay (not damage cone) --- #
-        if self.enable_view_cone_overlay:
-            # Pixel grid (X first dimension = height, Y second = width)
-            gx = jnp.arange(self.resolution[0], dtype=jnp.float32)[None, :, None]  # [1, H, 1]
-            gy = jnp.arange(self.resolution[1], dtype=jnp.float32)[None, None, :]  # [1, 1, W]
-
-            # Agents broadcast
-            xi = x_pix.astype(jnp.float32)[:, None, None]  # [N, 1, 1]
-            yi = y_pix.astype(jnp.float32)[:, None, None]  # [N, 1, 1]
-            hi = heading[:, None, None]  # [N, 1, 1]
-            alive_mask = alive[:, None, None] > 0  # [N, 1, 1]
-            team1_mask = teams_u8[:, None, None]  # [N, 1, 1]
-            team2_mask = (1 - teams_u8)[:, None, None]  # [N, 1, 1]
-
-            # Pixel deltas in PIXELS -> broadcast to [N, H, W]
-            dx_pix = jnp.broadcast_to(
-                gx - xi, (x_pix.shape[0], self.resolution[0], self.resolution[1])
-            )
-            dy_pix = jnp.broadcast_to(
-                gy - yi, (y_pix.shape[0], self.resolution[0], self.resolution[1])
-            )
-
-            # Convert to ENV units before distance/angle checks (preserves cone size)
-            sx = self.limits[0] / self.resolution[0]
-            sy = self.limits[1] / self.resolution[1]
-            dx_env = dx_pix * sx
-            dy_env = dy_pix * sy
-
-            dist2 = dx_env * dx_env + dy_env * dy_env
-            dirx = jnp.cos(hi)
-            diry = jnp.sin(hi)
-            dot = dx_env * dirx + dy_env * diry
-
-            # Angle check via cosine threshold (use HALF-FOV)
-            half = (
-                0.5 * self.cone_horizontal_angle
-            )  # radians; if using degrees, do: 0.5 * jnp.deg2rad(self.cone_horizontal_angle)
-            cosang = dot / jnp.sqrt(jnp.maximum(dist2, 1e-6))
-            cos_thresh = jnp.cos(half)
-            ang_ok = cosang >= cos_thresh
-
-            # Front-gate only when FoV <= 180° (half <= 90°)
-            # Equivalent to: front_ok = jnp.where(half <= jnp.pi/2, dot > 0, True)
-            front_ok = (dot > 0) | (half > (jnp.pi / 2))
-
-            # Per-agent range in ENV units
-            # cone_depth is squared; effective range^2 = cone_depth * per_agent_range
-            range2_env = (self.cone_depth * self._per_agent_range).astype(jnp.float32)[
-                :, None, None
-            ]
-            in_range = dist2 <= range2_env
-
-            fov_mask = (ang_ok & front_ok & in_range & alive_mask).astype(jnp.uint16)  # [N, H, W]
-
-            # Accumulate by team and overlay with modest opacity
-            opacity = jnp.uint16(64)  # tweak 32..96 for lighter/darker cones
-            r_overlay = jnp.clip(
-                jnp.sum(fov_mask * team1_mask.astype(jnp.uint16), axis=0) * opacity, 0, 255
-            ).astype(jnp.uint8)
-            b_overlay = jnp.clip(
-                jnp.sum(fov_mask * team2_mask.astype(jnp.uint16), axis=0) * opacity, 0, 255
-            ).astype(jnp.uint8)
-
-            # Blend by taking the max so cones are visible but don't remove existing features
-            obs = obs.at[:, :, 0].max(r_overlay)
-            obs = obs.at[:, :, 2].max(b_overlay)
-
-        # Always return the image (even if overlay disabled)
-        return obs
+        return vector_obs
 
     @partial(jax.jit, static_argnums=(0,))
     @type_enforced.Enforcer
@@ -2053,77 +1719,3 @@ class GigastepEnv:
             obs1 = jnp.where(ep_dones.reshape(batch_size, 1, 1), new_obs[1], obs[1])
             obs = (obs0, obs1)
         return obs, reset_states
-
-
-class EnvFrameStack:
-    """
-    Stack the observation frames along the height
-    Only support RGB observation, since the vector observations have speed information
-    """
-
-    def __init__(self, env, nstack):
-        self.env = env
-        self.nstack = nstack
-
-        obs_space = env.observation_space  # wrapped ob space
-        self.shape_dim_last = obs_space.shape[0]
-        if len(obs_space.shape) == 3:
-            low = jnp.repeat(obs_space.low, self.nstack, axis=0)
-            high = jnp.repeat(obs_space.high, self.nstack, axis=0)
-        else:
-            raise NotImplementedError("Stack env only support RGB observation")
-
-        self.stacked_obs = None
-
-        self.observation_space = Box(low=low, high=high)
-
-    def v_step(self, states, actions, key):
-        """return self.stacked_obs, states, r, d, ep_dones"""
-        obs, states, r, d, ep_dones = self.env.v_step(states, actions, key)
-
-        if self.stacked_obs is None:
-            self.stacked_obs = jnp.zeros(
-                (
-                    obs.shape[0],
-                    obs.shape[1],
-                    self.nstack * obs.shape[2],
-                    *obs.shape[3:],
-                ),
-                dtype=obs.dtype,
-            )
-
-        self.stacked_obs = self.stacked_obs.at[:, :, : -self.shape_dim_last, :, :].set(
-            self.stacked_obs[:, :, self.shape_dim_last :, :, :]
-        )
-
-        self.obs = obs
-
-        self.stacked_obs = self.stacked_obs.at[:, :, -self.shape_dim_last :, :, :].set(obs)
-
-        return self.stacked_obs, states, r, d, ep_dones
-
-    @type_enforced.Enforcer
-    def reset_done_episodes(self, obs, states: tuple[dict, dict], ep_dones, key):
-        """return self.stacked_obs, states"""
-        _, states = self.env.reset_done_episodes(self.obs, states, ep_dones, key)
-        batch_size = self.stacked_obs.shape[0]
-        new_obs = jnp.zeros_like(self.stacked_obs)
-        self.stacked_obs = jnp.where(
-            ep_dones.reshape(batch_size, 1, 1, 1, 1), new_obs, self.stacked_obs
-        )
-
-        return self.stacked_obs, states
-
-    def v_reset(self, key):
-        """return obs, states"""
-        obs, states = self.env.v_reset(key)
-        self.obs = obs
-
-        return obs, states
-
-    def reset(self):
-        """return self.stacked_obs"""
-        obs = self.env.reset()
-        self.stacked_obs[:, -self.shape_dim_last :] = obs
-        self.obs = obs
-        return self.stacked_obs

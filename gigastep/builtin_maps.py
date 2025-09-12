@@ -1,5 +1,4 @@
 import jax.numpy as jnp
-import numpy as onp
 
 # TODO:
 # Starting pos for each team: box or list of boxes for each agent?
@@ -148,25 +147,6 @@ _builtin_maps["center_block_flipped"] = flip_start_pos(_builtin_maps["center_blo
 #
 
 
-def _onp_draw_boxes(obs, boxes, resolution, limits):
-    if boxes.shape[0] == 0:
-        return obs
-    x1, y1, x2, y2 = onp.split(boxes, 4, axis=-1)
-    x1 = x1 * resolution[0] / limits[0]
-    x2 = x2 * resolution[0] / limits[0]
-    y1 = y1 * resolution[1] / limits[1]
-    y2 = y2 * resolution[1] / limits[1]
-    x1 = onp.clip(onp.int32(x1), 0, resolution[0] - 1)
-    x2 = onp.clip(onp.int32(x2), 0, resolution[0] - 1)
-    y1 = onp.clip(onp.int32(y1), 0, resolution[1] - 1)
-    y2 = onp.clip(onp.int32(y2), 0, resolution[1] - 1)
-    boxes = onp.concatenate([x1, y1, x2, y2], axis=-1)
-    for i in range(boxes.shape[0]):
-        x1, y1, x2, y2 = boxes[i]
-        obs[x1:x2, y1:y2] = 127
-    return obs
-
-
 def get_builtin_maps(maps, limits):
     # Make sure all maps have the same size (for vmap)
 
@@ -224,14 +204,3 @@ def get_builtin_maps(maps, limits):
         "start_heading_a": maps_heading_a,
         "start_heading_b": maps_heading_b,
     }
-
-
-def prerender_maps(maps, resolution, limits):
-    rendered_maps = []
-    for map in maps:
-        obs = onp.zeros([resolution[0], resolution[1], 3], dtype=jnp.uint8)
-
-        # Draw map
-        obs = _onp_draw_boxes(obs, map, resolution, limits)
-        rendered_maps.append(obs)
-    return jnp.array(onp.stack(rendered_maps))
