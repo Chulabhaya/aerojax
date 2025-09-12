@@ -470,7 +470,7 @@ class GigastepEnv:
             "alpha": alpha,
             "health": state["health"],
             "alive": alive,
-            "sprite": state["sprite"],
+            "type": state["type"],
             "tracked": state["tracked"],
             "ail_cmd": ail_cmd,
             "ele_cmd": ele_cmd,
@@ -831,7 +831,7 @@ class GigastepEnv:
             # Game/env passthrough
             "health": state["health"],
             "alive": alive,
-            "sprite": state["sprite"],
+            "type": state["type"],
             "tracked": state["tracked"],
             # Persisted control states
             "ail_cmd": ail_cmd,
@@ -1241,7 +1241,7 @@ class GigastepEnv:
             # Game/env
             "health": health,
             "alive": alive,
-            "sprite": agent_states["sprite"],
+            "type": agent_states["type"],
             "tracked": tracked,
             # Controls
             "ail_cmd": agent_states["ail_cmd"],
@@ -1388,10 +1388,10 @@ class GigastepEnv:
                 / self._per_agent_max_health[sorted_indices][: self.max_agent_in_vec_obs][
                     ..., None
                 ],
-                # Sprite/agent type, one-hot encoded so [0, 1]
+                # Agent type, one-hot encoded so [0, 1]
                 (
                     seen[..., None]
-                    * jax.nn.one_hot(agent_states["sprite"] - 1, num_classes=self._num_agent_types)
+                    * jax.nn.one_hot(agent_states["type"] - 1, num_classes=self._num_agent_types)
                 )[sorted_indices][: self.max_agent_in_vec_obs],
             ],
             axis=1,  # Stack along the second dimension so we get num_agents x 10 matrix
@@ -1660,7 +1660,7 @@ class GigastepEnv:
             # Game/env
             "health": health,
             "alive": alive,
-            "sprite": self._per_agent_sprites,
+            "type": self._per_agent_type,
             "tracked": tracked,
         }
         if self.debug_reward:
