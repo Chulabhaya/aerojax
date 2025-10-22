@@ -1,3 +1,5 @@
+# In-progress custom version of Gigastep, originally based on https://github.com/mlech26l/gigastep
+
 # Gigastep - 1 billion steps per second multi-agent RL
 
 ![ci_badge](https://github.com/mlech26l/gigastep/actions/workflows/python-app.yml/badge.svg) 
