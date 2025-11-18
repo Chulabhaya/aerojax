@@ -1607,12 +1607,18 @@ class GigastepEnv:
             maxval=self._maps["start_pos_team_b"][map_idx][3],
             dtype=jnp.float32,
         )
-        key, z_key = jax.random.split(key, 2)
-        z = jax.random.uniform(
-            z_key,
+        key, z_key_team_a, z_key_team_b = jax.random.split(key, 3)
+        z = self._per_agent_team * jax.random.uniform(
+            z_key_team_a,
             shape=(self.n_agents,),
-            minval=self._maps["start_height"][map_idx][0],
-            maxval=self._maps["start_height"][map_idx][1],
+            minval=self._maps["start_height_team_a"][map_idx][0],
+            maxval=self._maps["start_height_team_a"][map_idx][1],
+            dtype=jnp.float32,
+        ) + (1 - self._per_agent_team) * jax.random.uniform(
+            z_key_team_b,
+            shape=(self.n_agents,),
+            minval=self._maps["start_height_team_b"][map_idx][0],
+            maxval=self._maps["start_height_team_b"][map_idx][1],
             dtype=jnp.float32,
         )
 
@@ -1737,14 +1743,21 @@ class GigastepEnv:
             )
 
             # Resample z coordinate
-            key, z_new_key = jax.random.split(key, 2)
-            z_new = jax.random.uniform(
-                z_new_key,
+            key, z_new_key_team_a, z_new_key_team_b = jax.random.split(key, 3)
+            z_new = self._per_agent_team * jax.random.uniform(
+                z_new_key_team_a,
                 shape=(self.n_agents,),
-                minval=self._maps["start_height"][map_idx][0],
-                maxval=self._maps["start_height"][map_idx][1],
+                minval=self._maps["start_height_team_a"][map_idx][0],
+                maxval=self._maps["start_height_team_a"][map_idx][1],
+                dtype=jnp.float32,
+            ) + (1 - self._per_agent_team) * jax.random.uniform(
+                z_new_key_team_b,
+                shape=(self.n_agents,),
+                minval=self._maps["start_height_team_b"][map_idx][0],
+                maxval=self._maps["start_height_team_b"][map_idx][1],
                 dtype=jnp.float32,
             )
+
             x = jnp.where(need_to_resample, x_new, x)
             y = jnp.where(need_to_resample, y_new, y)
             z = jnp.where(need_to_resample, z_new, z)

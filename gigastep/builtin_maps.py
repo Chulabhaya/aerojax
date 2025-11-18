@@ -24,7 +24,8 @@ _builtin_maps["empty"] = {
     "boxes": jnp.zeros((0, 4), dtype=jnp.float32),
     "start_pos_team_a": jnp.array([1, 1, 4, 9], dtype=jnp.float32),
     "start_pos_team_b": jnp.array([6, 1, 9, 9], dtype=jnp.float32),
-    "start_height": jnp.array([7.5, 7.5], dtype=jnp.float32),
+    "start_height_team_a": jnp.array([5.0, 10.0], dtype=jnp.float32),
+    "start_height_team_b": jnp.array([5.0, 10.0], dtype=jnp.float32),
     "start_heading_team_a": jnp.array([0, 0], dtype=jnp.float32),
     "start_heading_team_b": jnp.array([jnp.pi, jnp.pi], dtype=jnp.float32),
 }
@@ -39,7 +40,8 @@ _builtin_maps["two_rooms1"] = {
     ),
     "start_pos_team_a": jnp.array([1, 1, 9, 3], dtype=jnp.float32),
     "start_pos_team_b": jnp.array([1, 7, 9, 9], dtype=jnp.float32),
-    "start_height": jnp.array([7.5, 7.5], dtype=jnp.float32),
+    "start_height_team_a": jnp.array([5.0, 10.0], dtype=jnp.float32),
+    "start_height_team_b": jnp.array([5.0, 10.0], dtype=jnp.float32),
     "start_heading_team_a": jnp.array([0, 0], dtype=jnp.float32),
     "start_heading_team_b": jnp.array([jnp.pi, jnp.pi], dtype=jnp.float32),
 }
@@ -56,7 +58,8 @@ _builtin_maps["four_rooms"] = {
     ),
     "start_pos_team_a": jnp.array([1, 1, 9, 3], dtype=jnp.float32),
     "start_pos_team_b": jnp.array([1, 7, 9, 9], dtype=jnp.float32),
-    "start_height": jnp.array([7.5, 7.5], dtype=jnp.float32),
+    "start_height_team_a": jnp.array([5.0, 10.0], dtype=jnp.float32),
+    "start_height_team_b": jnp.array([5.0, 10.0], dtype=jnp.float32),
     "start_heading_team_a": jnp.array([0, 0], dtype=jnp.float32),
     "start_heading_team_b": jnp.array([jnp.pi, jnp.pi], dtype=jnp.float32),
 }
@@ -70,7 +73,8 @@ _builtin_maps["center_block"] = {
     ),
     "start_pos_team_a": jnp.array([1, 1, 9, 3], dtype=jnp.float32),
     "start_pos_team_b": jnp.array([1, 7, 9, 9], dtype=jnp.float32),
-    "start_height": jnp.array([7.5, 7.5], dtype=jnp.float32),
+    "start_height_team_a": jnp.array([5.0, 10.0], dtype=jnp.float32),
+    "start_height_team_b": jnp.array([5.0, 10.0], dtype=jnp.float32),
     "start_heading_team_a": jnp.array([0, 0], dtype=jnp.float32),
     "start_heading_team_b": jnp.array([jnp.pi, jnp.pi], dtype=jnp.float32),
 }
@@ -166,7 +170,8 @@ def get_builtin_maps(maps, limits):
     maps_boxes = []
     maps_start_pos_a = []
     maps_start_pos_b = []
-    maps_start_height = []
+    maps_start_height_a = []
+    maps_start_height_b = []
     maps_heading_a = []
     maps_heading_b = []
     for k, v in list_of_maps.items():
@@ -175,14 +180,16 @@ def get_builtin_maps(maps, limits):
         maps_start_pos_b.append(v["start_pos_team_b"])
         maps_heading_a.append(v["start_heading_team_a"])
         maps_heading_b.append(v["start_heading_team_b"])
-        maps_start_height.append(v["start_height"])
+        maps_start_height_a.append(v["start_height_team_a"])
+        maps_start_height_b.append(v["start_height_team_b"])
 
     maps_boxes = jnp.stack(maps_boxes, axis=0)
     maps_start_pos_a = jnp.stack(maps_start_pos_a, axis=0)
     maps_start_pos_b = jnp.stack(maps_start_pos_b, axis=0)
     maps_heading_a = jnp.stack(maps_heading_a, axis=0)
     maps_heading_b = jnp.stack(maps_heading_b, axis=0)
-    maps_start_height = jnp.stack(maps_start_height, axis=0)
+    maps_start_height_a = jnp.stack(maps_start_height_a, axis=0)
+    maps_start_height_b = jnp.stack(maps_start_height_b, axis=0)
 
     # maps are defined in [0,10]x[0,10] but we want to render them in [0,limits[0]]x[0,limits[1]]
     normalizer = jnp.array([[[10, 10, 10, 10]]])
@@ -200,7 +207,8 @@ def get_builtin_maps(maps, limits):
         "boxes": maps_boxes,
         "start_pos_team_a": maps_start_pos_a,
         "start_pos_team_b": maps_start_pos_b,
-        "start_height": maps_start_height,
+        "start_height_team_a": maps_start_height_a,
+        "start_height_team_b": maps_start_height_b,
         "start_heading_a": maps_heading_a,
         "start_heading_b": maps_heading_b,
     }
