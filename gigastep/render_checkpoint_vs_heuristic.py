@@ -20,16 +20,6 @@ from omegaconf import DictConfig, OmegaConf
 from gigastep import ScenarioBuilder
 
 
-def _to_uint8(frames: np.ndarray) -> np.ndarray:
-    frames = np.asarray(frames)
-    if frames.dtype == np.uint8:
-        return frames
-    if np.issubdtype(frames.dtype, np.floating):
-        frames = np.clip(frames, 0.0, 1.0)
-        return (frames * 255.0 + 0.5).astype(np.uint8)
-    return np.clip(frames, 0, 255).astype(np.uint8)
-
-
 def animate_topdown_and_altitude(render_seq, env_limits, fps=30, out_path="episode.mp4"):
     # --- Unpack time-varying arrays (T, N) ---
     x = np.asarray(render_seq["x"])  # (T, N)
@@ -204,7 +194,7 @@ def render(config: DictConfig):
     loaded_checkpoint = Checkpointer(
         model_name=config.logger.system_name,
         rel_dir="checkpoints",
-        checkpoint_uid="mappo_3d_combat_8",
+        checkpoint_uid="3debug-checkpoint",
     )
     # Restore the learner state from the checkpoint
     restored_params, _ = loaded_checkpoint.restore_params(
@@ -260,7 +250,9 @@ def render(config: DictConfig):
         return learner_state, metrics
 
     def _run_episode(learner_state):
-        learner_state, metrics = jax.lax.scan(_env_step, learner_state, None, 500)
+        learner_state, metrics = jax.lax.scan(
+            _env_step, learner_state, None, env.max_episode_length
+        )
         return metrics
 
     run_episode_jit = jax.jit(_run_episode)
@@ -271,6 +263,14 @@ def render(config: DictConfig):
     dones = np.asarray(dones.squeeze(1))[
         :, 0
     ]  # Get done of just single agent since there's a shared environment done
+
+    # Find first terminal step; if none, use full T
+    done_idxs = np.flatnonzero(dones)
+    ep_T = int(done_idxs[0]) if done_idxs.size > 0 else len(dones)
+
+    # Slice every per-step array to the first episode only
+    frames = {k: v[:ep_T] for k, v in frames.items()}
+
     x_max, y_max = float(env.limits[0]), float(env.limits[1])
     _ = animate_topdown_and_altitude(
         frames, env_limits=(x_max, y_max, float(env.z_max)), fps=30, out_path="episode.gif"
@@ -278,7 +278,7 @@ def render(config: DictConfig):
 
 
 @hydra.main(
-    config_path="/Mava/mava/configs/default",
+    config_path="/is12/air/staff/cwa0423/phd/code/Mava/mava/configs/default",
     config_name="rec_mappo.yaml",
     version_base="1.2",
 )

@@ -12,16 +12,6 @@ from gigastep import ScenarioBuilder
 # jax.config.update("jax_disable_jit", True)
 
 
-def _to_uint8(frames: np.ndarray) -> np.ndarray:
-    frames = np.asarray(frames)
-    if frames.dtype == np.uint8:
-        return frames
-    if np.issubdtype(frames.dtype, np.floating):
-        frames = np.clip(frames, 0.0, 1.0)
-        return (frames * 255.0 + 0.5).astype(np.uint8)
-    return np.clip(frames, 0, 255).astype(np.uint8)
-
-
 def animate_topdown_and_altitude(render_seq, env_limits, fps=30, out_path="episode.mp4"):
     # --- Unpack time-varying arrays (T, N) ---
     x = np.asarray(render_seq["x"])  # (T, N)
@@ -192,7 +182,7 @@ def render(config: DictConfig):
 
 
 @hydra.main(
-    config_path="/Mava/mava/configs/default",
+    config_path="/is12/air/staff/cwa0423/phd/code/Mava/mava/configs/default",
     config_name="rec_mappo.yaml",
     version_base="1.2",
 )

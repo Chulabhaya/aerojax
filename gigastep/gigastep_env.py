@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import type_enforced
 
 from gigastep.builtin_maps import get_builtin_maps
-from gigastep.jax_utils import Box, Discrete
+from gigastep.jax_utils import Box
 
 
 class GigastepEnv:
@@ -16,8 +16,8 @@ class GigastepEnv:
         self,
         very_close_cone_depth: float = 1.0,
         cone_depth: float = 8.0,
-        cone_horizontal_angle: float = jnp.deg2rad(60.0),
-        cone_vertical_angle: float = jnp.deg2rad(30.0),
+        cone_horizontal_angle: float = jnp.deg2rad(135.0),
+        cone_vertical_angle: float = jnp.deg2rad(60.0),
         damage_cone_depth: float = 4.0,
         damage_cone_horizontal_angle: float = jnp.deg2rad(60.0),
         damage_cone_vertical_angle: float = jnp.deg2rad(30.0),
@@ -55,7 +55,6 @@ class GigastepEnv:
         reward_collision_obstacle: float = 0,
         reward_hit_waypoint: float = 0,
         divide_reward_by_team_size: bool = True,
-        discrete_actions: bool = False,
         max_agent_in_vec_obs: int = 15,
         max_episode_length: int = 500,
         episode_ends_one_team_dead: bool = True,
@@ -107,7 +106,6 @@ class GigastepEnv:
             reward_collision_obstacle (float, optional): Reward for colliding with an obstacle. Defaults to 0.
             reward_hit_waypoint (float, optional): Reward for hitting a waypoint. Defaults to 0.
             divide_reward_by_team_size (bool, optional): Normalize rewards by team size. Defaults to True.
-            discrete_actions (bool, optional): Discrete actions if true, continuous actions otherwise. Defaults to False.
             max_agent_in_vec_obs (int, optional): Limit the number of agents that can appear in observation. Defaults to 15.
             max_episode_length (int, optional): Maximum episode length. Defaults to 500.
             episode_ends_one_team_dead (bool, optional): Specify whether episode ends if a team is dead. Defaults to True.
@@ -215,20 +213,99 @@ class GigastepEnv:
         self._maps = get_builtin_maps(maps, self.limits)
 
         # --- Set up learned agent physics model parameters --- #
-        self.v_max = 480  # m/s
-        self.v_min = 100  # m/s
-        self.roll_max = jnp.deg2rad(180.0)  # rad
-        self.roll_min = jnp.deg2rad(-180.0)  # rad
-        self.gamma_max = jnp.deg2rad(60.0)  # limit on max flight-path angle, rad
-        self.gamma_min = jnp.deg2rad(-60.0)  # limit on min flight-path angle, rad
-        self.alpha_max = jnp.deg2rad(25.0)  # limit on max angle of attack, rad
-        self.alpha_min = jnp.deg2rad(-10.0)  # limit on min angle of attack, rad
-        self.theta_max = jnp.minimum(
-            self.gamma_max + self.alpha_max, jnp.deg2rad(90.0) - 1e-3
-        )  # limit on max pitch, rad
-        self.theta_min = jnp.maximum(
-            self.gamma_min + self.alpha_min, -jnp.deg2rad(90.0) + 1e-3
-        )  # limit on min pitch, rad
+        # Gravity
+        self.g = 9.81
+
+        # Top speed cap, prevents runaway speeds.
+        # Higher: allows faster top-end. Lower: clamps the speed ceiling.
+        self.v_max = 480
+
+        # Minimum speed floor, avoids unrealistically slow/stalled states.
+        # Higher: safer but less low-speed maneuvering. Lower: more low-speed behavior (risk of instability).
+        self.v_min = 100
+
+        # Bank angle bounds, keeps within physical-ish limits.
+        # Wider: allows extreme banks. Narrower: restricts how far you can tip the wings.
+        self.roll_max = jnp.deg2rad(180.0)
+        self.roll_min = jnp.deg2rad(-180.0)
+
+        # Climb/dive angle limits (flight-path angle), stops vertical motion from becoming extreme.
+        # Wider: steeper climbs/dives possible. Narrower: more conservative vertical motion.
+        self.gamma_max = jnp.deg2rad(60.0)
+        self.gamma_min = jnp.deg2rad(-60.0)
+
+        # AoA bounds (nose relative to path), prevents impossible nose-high/low attitudes that would imply deep stall or inverted lift in this model.
+        # Wider: more nose-up/down authority (and potential drag). Narrower: safer, less extreme AoA.
+        self.alpha_max = jnp.deg2rad(25.0)
+        self.alpha_min = jnp.deg2rad(-12.0)
+
+        # Pitch limits derived from flight-path angle and AoA so we never exceed straight-up/straight-down.
+        self.theta_max = jnp.minimum(self.gamma_max + self.alpha_max, jnp.deg2rad(90.0) - 1e-3)
+        self.theta_min = jnp.maximum(self.gamma_min + self.alpha_min, -jnp.deg2rad(90.0) + 1e-3)
+
+        # How quickly bank angle changes when you move the stick.
+        # Higher: rolls into turns faster. Lower: rolls more gently.
+        self.k_roll_rate = 2.3
+
+        # The maximum speed you’re allowed to roll.
+        # Higher: allows very quick roll changes. Lower: keeps roll changes restrained.
+        self.roll_rate_cap = jnp.deg2rad(200.0)
+
+        # The “reference” speed where drag and thrust shaping is centered.
+        # Higher: favors performance at higher speeds. Lower: favors lower-speed handling.
+        self.v_nom = 300.0
+
+        # Baseline drag level.
+        # Higher: you slow down more easily. Lower: you keep speed more easily.
+        self.drag_q = 2.6e-5
+
+        # Extra drag when pulling g (turning hard).
+        # Higher: turns cost more speed. Lower: you can sustain turns better.
+        self.induced_drag_k = 0.08
+
+        # Extra drag from being banked.
+        # Higher: banking costs a bit more speed. Lower: small penalty for bank.
+        self.bank_drag_k = 0.02
+
+        # How much acceleration you get per unit of throttle.
+        # Higher: stronger push when you add throttle. Lower: softer response to throttle.
+        self.k_thrust = 10.0
+
+        # How fast thrust falls off at high speed.
+        # Higher: engine “runs out of push” sooner as you go fast. Lower: keeps more push at high speeds.
+        self.thrust_speed_k = 0.3
+
+        # Maximum g allowed.
+        # Higher: tighter turns possible. Lower: gentler limit on turning.
+        self.n_struct = 9.0
+
+        # Minimum g (can be negative).
+        # More negative: allows pushing the nose down hard. Closer to 0: restricts negative-g moves.
+        self.n_min = -1.5
+
+        # How much g you get per elevator stick.
+        # Higher: small stick → big g (twitchier). Lower: smoother, more forgiving pulls.
+        self.n_gain = 8.0
+
+        # How quickly g ramps up (g per second).
+        # Higher: g builds quickly. Lower: g builds gradually.
+        self.g_onset = 8.0
+
+        # Speed where full g becomes available.
+        # Higher: need more speed to pull max g. Lower: can hit max g at lower speeds.
+        self.corner_speed = 240.0
+
+        # Below this, g is strongly limited.
+        # Higher: stricter low-speed safety. Lower: allows more g when slow (riskier).
+        self.min_g_speed = 140.0
+
+        # How much AoA rises for each extra g.
+        # Higher: nose rises more for the same pull (more lift and drag). Lower: nose stays flatter.
+        self.alpha_gain = 0.06
+
+        # How quickly AoA reacts.
+        # Lower: snappier pitch response. Higher: smoother/slower response.
+        self.alpha_tau = 0.25
 
         # --- Set up observation spaces --- #
         # 8 shared variables per agents + shared one-hot agent type (so +1 if only one agent type,
@@ -270,19 +347,7 @@ class GigastepEnv:
         self.observation_space = obs_spec
 
         # --- Set up action spaces --- #
-        self.discrete_actions = discrete_actions
-        self.action_lut = jnp.array(
-            jnp.meshgrid(
-                jnp.array([-1.0, 0.0, 1.0]),
-                jnp.array([-1.0, 0.0, 1.0]),
-                jnp.array([-1.0, 0.0, 1.0]),
-            )
-        ).T.reshape(-1, 3)
-        if self.discrete_actions:
-            # 3x3x3 = 27 actions {+1, 0, -1}^3
-            self.action_space = Discrete(3**3)
-        else:
-            self.action_space = Box(low=-jnp.ones(3), high=jnp.ones(3))
+        self.action_space = Box(low=-jnp.ones(3), high=jnp.ones(3))
 
         # --- Set up internal step functions
         self._v_step_agents = jax.vmap(self._step_agents)
@@ -296,12 +361,6 @@ class GigastepEnv:
     @property
     def teams(self):
         return self._per_agent_team
-
-    @property
-    def n_actions(self):
-        if not self.discrete_actions:
-            raise ValueError("n_actions is only defined for discrete actions")
-        return self.action_space.n
 
     def set_heuristic_model_team0(self, enabled: bool = True) -> None:
         """Allows external wrappers to enable base environment using heuristic
@@ -484,7 +543,7 @@ class GigastepEnv:
 
         Intuition: Roll tilts the lift vector sideways; more bank -> more lateral g available to turn.
 
-        ## Elevator -> load factor n (fighter FBW proxy)
+        ## Elevator -> load factor n (fighter jet FBW proxy)
 
         Elevator doesn't set pitch, it asks for a g level (pull):
 
@@ -594,22 +653,22 @@ class GigastepEnv:
 
         # --- Attitude & angle limits ---
         # Roll integrates a roll-rate proportional to stick (no self-centering).
-        k_roll_rate = getattr(self, "k_roll_rate", 0.60)  # rad/s per stick unit
-        roll_rate_cap = getattr(self, "roll_rate_cap", jnp.deg2rad(120.0))  # optional cap
+        k_roll_rate = getattr(self, "k_roll_rate", 2.3)  # rad/s per stick unit
+        roll_rate_cap = getattr(self, "roll_rate_cap", jnp.deg2rad(200.0))  # optional cap
 
         # --- Thrust & drag (speed model) ---
         # Baseline linearized drag slope around v_nom: alpha0 = 2 * drag_q * v_nom  [1/s]
         v_nom = getattr(self, "v_nom", 300.0)  # reference speed [m/s]
-        drag_q = getattr(self, "drag_q", 2e-4)  # baseline factor [1/m]
+        drag_q = getattr(self, "drag_q", 2.6e-5)  # baseline factor [1/m]
 
         # Induced drag grows with lift (~ n^2). Bank adds a small extra penalty.
-        induced_k = getattr(self, "induced_drag_k", 0.10)  # induced drag ~ n^2
-        bank_drag_k = getattr(self, "bank_drag_k", 0.10)  # tiny extra with tan^2(roll)
+        induced_drag_k = getattr(self, "induced_drag_k", 0.08)  # induced drag ~ n^2
+        bank_drag_k = getattr(self, "bank_drag_k", 0.02)  # tiny extra with tan^2(roll)
 
         # Thrust model: scale by throttle setpoint, then lapse with altitude and high speed.
-        k_thrust = getattr(self, "k_thrust", 1.6)  # accel per unit (thr * max_thrust)
+        k_thrust = getattr(self, "k_thrust", 10.0)  # accel per unit (thr * max_thrust)
         thrust_speed_k = getattr(
-            self, "thrust_speed_k", 0.6
+            self, "thrust_speed_k", 0.3
         )  # how quickly thrust drops above v_nom
 
         # --- Load-factor (g) mapping & safety limits ---
@@ -619,15 +678,15 @@ class GigastepEnv:
         #   - finite g-onset (rate-limit change of n).
         n_struct = getattr(self, "n_struct", 9.0)  # max g
         n_min = getattr(self, "n_min", 0.0)  # allow unload (0 g)
-        n_gain = getattr(self, "n_gain", 5.0)  # n_cmd = 1 + n_gain * ele_cmd
-        g_onset = getattr(self, "g_onset", 6.0)  # g per second
+        n_gain = getattr(self, "n_gain", 8.0)  # n_cmd = 1 + n_gain * ele_cmd
+        g_onset = getattr(self, "g_onset", 8.0)  # g per second
 
-        corner_v = getattr(self, "corner_speed", 230.0)  # ~corner speed [m/s]
-        min_g_v = getattr(self, "min_g_speed", 120.0)  # ~stallish region [m/s]
+        corner_speed = getattr(self, "corner_speed", 240.0)  # ~corner speed [m/s]
+        min_g_speed = getattr(self, "min_g_speed", 140.0)  # ~stallish region [m/s]
 
         # --- AoA (alpha) -> body pitch theta = gamma + alpha ---
-        alpha_gain = getattr(self, "alpha_gain", 0.08)  # rad per (g−1)
-        alpha_tau = getattr(self, "alpha_tau", 0.30)  # s
+        alpha_gain = getattr(self, "alpha_gain", 0.06)  # rad per (g−1)
+        alpha_tau = getattr(self, "alpha_tau", 0.25)  # s
 
         # --- Unpack current state (per-agent vectors) ---
         # Positions
@@ -653,9 +712,7 @@ class GigastepEnv:
         thr_cmd = state.get("thr_cmd")  # [0, 1]
         n_prev = state.get("n")  # last applied g
 
-        # --- Decode actions (supports discrete via LUT or continuous in [-1,1]) ---
-        if getattr(self, "discrete_actions", False):
-            action = self.action_lut[action]  # shape (..., 3)
+        # --- Decode actions (continuous in [-1,1]) ---
         action = jnp.clip(action, -1.0, 1.0)
         aileron = action[..., 0]  # delta aileron  (move stick left/right)
         elevator = action[..., 1]  # delta elevator (move stick forward/backward) -> n
@@ -689,7 +746,7 @@ class GigastepEnv:
         n_cmd = jnp.clip(n_cmd, n_min, n_struct)  # structural clamp
 
         # Corner-speed availability: at low V you can’t pull full g.
-        scale_v = smooth_ramp(v, min_g_v, corner_v)  # 0..1
+        scale_v = smooth_ramp(v, min_g_speed, corner_speed)
         n_max_v = 1.0 + scale_v * (n_struct - 1.0)
         n_cmd = jnp.minimum(n_cmd, n_max_v)
 
@@ -717,7 +774,9 @@ class GigastepEnv:
         # ---------------------------------------------------------------
         alpha0 = 2.0 * drag_q * v_nom
         bank_term = bank_drag_k * jnp.sin(roll) ** 2
-        alpha_damp = alpha0 * (1.0 + induced_k * (jnp.maximum(n, 1.0) ** 2) + bank_term)  # [1/s]
+        alpha_damp = alpha0 * (
+            1.0 + induced_drag_k * (jnp.maximum(n, 1.0) ** 2) + bank_term
+        )  # [1/s]
 
         rho_sf = density_scale(z)  # 0.3..1.0
         over_nom = jnp.maximum(v / jnp.maximum(v_nom, 1e-6) - 1.0, 0.0)
@@ -802,8 +861,6 @@ class GigastepEnv:
     def step(self, states: tuple[dict, dict], actions: jax.Array | int, key: chex.PRNGKey):
         """returns obs, next_states, reward, dones, episode_done"""
         # --- Pre-process actions --- #
-        if self.discrete_actions:
-            actions = self.action_lut[actions]
         actions = jnp.clip(actions, -1.0, 1.0)
 
         # --- Step through individual agent physics models --- #
@@ -1580,14 +1637,14 @@ class GigastepEnv:
         speed = self._per_agent_team * jax.random.uniform(
             speed_key_team_a,
             shape=(self.n_agents,),
-            minval=300,
-            maxval=300,
+            minval=280,
+            maxval=320,
             dtype=jnp.float32,
         ) + (1 - self._per_agent_team) * jax.random.uniform(
             speed_key_team_b,
             shape=(self.n_agents,),
-            minval=300,
-            maxval=300,
+            minval=280,
+            maxval=320,
             dtype=jnp.float32,
         )
 
@@ -1604,6 +1661,22 @@ class GigastepEnv:
         ail_cmd = jnp.zeros(self.n_agents, dtype=jnp.float32)
         ele_cmd = jnp.zeros(self.n_agents, dtype=jnp.float32)
         thr_cmd = 0.5 * jnp.ones(self.n_agents, dtype=jnp.float32)
+
+        alpha0 = 2.0 * self.drag_q * self.v_nom
+        alpha_damp = alpha0 * (
+            1.0
+            + self.induced_drag_k * (jnp.maximum(n, 1.0) ** 2)
+            + self.bank_drag_k * jnp.sin(roll) ** 2
+        )
+        rho_sf = jnp.clip(jnp.exp(-z / 7.5), 0.3, 1.0)
+        over_nom = jnp.maximum(speed / jnp.maximum(self.v_nom, 1e-6) - 1.0, 0.0)
+        thrust_sf = rho_sf / (1.0 + self.thrust_speed_k * over_nom)
+        force_fwd = alpha_damp * speed + self.g * jnp.sin(gamma)  # want thrust ≈ this
+        per_thr = (
+            self._per_agent_thrust if hasattr(self, "_per_agent_thrust") else jnp.ones_like(speed)
+        )
+        thr_eq = force_fwd / jnp.maximum(self.k_thrust * per_thr * thrust_sf, 1e-6)
+        thr_cmd = jnp.clip(thr_eq, 0.40, 0.92)  # initialize throttle near equilibrium
 
         # --- Anti-collision re-sampling --- #
         # To avoid collisions in the reset step, we resample agents that are too close to each other or to boxes

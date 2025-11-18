@@ -321,18 +321,12 @@ _builtin_base_scenarios = {
 }
 
 
-def _make_cont_and_discrete_action_space(scenarios):
+def _make_action_space(scenarios):
     modified_scenarios = {}
     for name, scenario in scenarios.items():
         cont_name = name + "_cont"
         cont_scenario = copy.deepcopy(scenario)
-        cont_scenario["kwargs"]["discrete_actions"] = False
         modified_scenarios[cont_name] = cont_scenario
-
-        discrete_name = name + "_disc"
-        discrete_scenario = copy.deepcopy(scenario)
-        discrete_scenario["kwargs"]["discrete_actions"] = True
-        modified_scenarios[discrete_name] = discrete_scenario
 
     return modified_scenarios
 
@@ -353,17 +347,11 @@ def _make_with_and_without_maps(scenarios):
     return modified_scenarios
 
 
-def _make_rgb_and_vec_obs(scenarios):
+def _make_obs(scenarios):
     modified_scenarios = {}
     for name, scenario in scenarios.items():
-        rgb_name = name + "_rgb"
-        rgb_scenario = copy.deepcopy(scenario)
-        rgb_scenario["kwargs"]["obs_type"] = "rgb"
-        modified_scenarios[rgb_name] = rgb_scenario
-
         vec_name = name + "_vec"
         vec_scenario = copy.deepcopy(scenario)
-        vec_scenario["kwargs"]["obs_type"] = "vector"
         modified_scenarios[vec_name] = vec_scenario
 
     return modified_scenarios
@@ -399,9 +387,9 @@ def _merge_with_base_scenarios(scenarios):
     return scenarios
 
 
-_builtin_scenarios = _make_cont_and_discrete_action_space(
+_builtin_scenarios = _make_action_space(
     _make_with_and_without_maps(
-        _make_rgb_and_vec_obs(_make_partially_and_fully_observable(_builtin_base_scenarios))
+        _make_obs(_make_partially_and_fully_observable(_builtin_base_scenarios))
     )
 )
 
