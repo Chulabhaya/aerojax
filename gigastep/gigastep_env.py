@@ -3,7 +3,6 @@ from functools import partial
 import chex
 import jax
 import jax.numpy as jnp
-import type_enforced
 
 from gigastep.builtin_maps import get_builtin_maps
 from gigastep.jax_utils import Box
@@ -857,7 +856,6 @@ class GigastepEnv:
         }
 
     # @partial(jax.jit, static_argnums=(0,))
-    @type_enforced.Enforcer
     def step(self, states: tuple[dict, dict], actions: jax.Array | int, key: chex.PRNGKey):
         """returns obs, next_states, reward, dones, episode_done"""
         # --- Pre-process actions --- #
@@ -1292,7 +1290,6 @@ class GigastepEnv:
         return states[0]["alive"]
 
     # @partial(jax.jit, static_argnums=(0,))
-    @type_enforced.Enforcer
     def get_observation(self, states: tuple[dict, dict], has_detected, took_damage, rng, agent_id):
         agent_states, map_state = states
         num_agents = agent_states["x"].shape[0]
@@ -1515,7 +1512,6 @@ class GigastepEnv:
         return vector_obs
 
     @partial(jax.jit, static_argnums=(0,))
-    @type_enforced.Enforcer
     def get_render_data(self, states: tuple[dict, dict]):
         """Lightweight, JIT-safe snapshot of per-agent state for plotting.
 
@@ -1550,7 +1546,6 @@ class GigastepEnv:
         return meta
 
     @partial(jax.jit, static_argnums=(0,))
-    @type_enforced.Enforcer
     def set_aux_reward_factor(self, state: tuple[dict, dict], aux_rewards_factor):
         agent_states, map_states = state
         map_states["aux_rewards_factor"] = aux_rewards_factor
@@ -1821,7 +1816,6 @@ class GigastepEnv:
         return obs, state
 
     @partial(jax.jit, static_argnums=(0,))
-    @type_enforced.Enforcer
     def reset_done_episodes(self, obs, states: tuple[dict, dict], ep_dones, rng_key):
         """return obs, reset_states"""
         batch_size = ep_dones.shape[0]
