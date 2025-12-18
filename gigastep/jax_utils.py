@@ -8,9 +8,8 @@ from typing import Tuple
 
 import jax
 import jax.numpy as jnp
-from jax import Array
 from chex import PRNGKey
-
+from jax import Array
 
 # ============================================================================ #
 # --- Space Classes --- #

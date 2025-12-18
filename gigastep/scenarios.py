@@ -12,7 +12,6 @@ import jax.numpy as jnp
 
 from gigastep import GigastepEnv
 
-
 # ============================================================================ #
 # --- Scenario Builder Class --- #
 # ============================================================================ #
@@ -593,10 +592,7 @@ def make_scenario(name: str, **kwargs) -> GigastepEnv:
         >>> env = make_scenario("identical_2_vs_2_cont_void_vec_pobs")
         >>> obs, state = env.reset(rng_key)
     """
-    if (
-        name not in _builtin_scenarios.keys()
-        and name not in _builtin_base_scenarios.keys()
-    ):
+    if name not in _builtin_scenarios.keys() and name not in _builtin_base_scenarios.keys():
         raise ValueError(f"Scenario {name} not found.")
 
     if name in _builtin_scenarios.keys():

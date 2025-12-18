@@ -14,7 +14,6 @@ import jax.numpy as jnp
 from gigastep.builtin_maps import get_builtin_maps
 from gigastep.jax_utils import Box
 
-
 # ============================================================================ #
 # --- Main Environment Class --- #
 # ============================================================================ #
@@ -275,12 +274,8 @@ class GigastepEnv:
         self.alpha_min = jnp.deg2rad(-12.0)  # rad - minimum AoA
 
         # Derived pitch angle limits (gamma + alpha, clamped to avoid singularities)
-        self.theta_max = jnp.minimum(
-            self.gamma_max + self.alpha_max, jnp.deg2rad(90.0) - 1e-3
-        )
-        self.theta_min = jnp.maximum(
-            self.gamma_min + self.alpha_min, -jnp.deg2rad(90.0) + 1e-3
-        )
+        self.theta_max = jnp.minimum(self.gamma_max + self.alpha_max, jnp.deg2rad(90.0) - 1e-3)
+        self.theta_min = jnp.maximum(self.gamma_min + self.alpha_min, -jnp.deg2rad(90.0) + 1e-3)
 
         # Control response parameters
         self.max_roll_rate = jnp.deg2rad(180.0)  # rad/s - roll rate at full stick
