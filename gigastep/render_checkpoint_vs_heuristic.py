@@ -193,8 +193,8 @@ def render(config: DictConfig):
     # Need to provide specific checkpoint UID to load from
     loaded_checkpoint = Checkpointer(
         model_name=config.logger.system_name,
-        rel_dir="checkpoints",
-        checkpoint_uid="3debug-checkpoint",
+        rel_dir="/is12/air/staff/cwa0423/maniacs_home/mava/gigastep_checkpoints/",
+        checkpoint_uid="20251215211115",
     )
     # Restore the learner state from the checkpoint
     restored_params, _ = loaded_checkpoint.restore_params(
@@ -278,7 +278,7 @@ def render(config: DictConfig):
 
 
 @hydra.main(
-    config_path="/is12/air/staff/cwa0423/phd/code/Mava/mava/configs/default",
+    config_path="/is12/air/staff/cwa0423/maniacs_home/mava/mava/configs/default",
     config_name="rec_mappo.yaml",
     version_base="1.2",
 )
