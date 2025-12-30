@@ -49,11 +49,11 @@ class GigastepEnv:
         damage_cone_depth: float = 4.0,
         damage_cone_horizontal_angle: float = jnp.deg2rad(60.0),
         damage_cone_vertical_angle: float = jnp.deg2rad(30.0),
-        damage_per_second: float = 0.1,
-        min_tracking_time: float = 3,
-        max_tracking_time: float = 10,
+        damage_per_second: float = 1.0,
+        min_tracking_time: float = 0.3,
+        max_tracking_time: float = 1.0,
         communication_range: float = 8,
-        healing_per_second: float = 0.01,
+        healing_per_second: float = 0.1,
         use_stochastic_obs: bool = True,
         use_stochastic_comm: bool = True,
         enable_waypoints: bool = False,
@@ -73,18 +73,16 @@ class GigastepEnv:
         per_agent_team: jax.Array = None,
         per_agent_idle_reward: jax.Array = None,
         num_agent_types: int = None,
-        reward_game_won: float = 100,
-        reward_defeat_one_opponent: float = 10,
-        reward_detection: float = 0.01,
-        reward_damage: float = 0.01,
-        reward_idle: float = 0.001,
-        reward_agent_disabled: float = 5,
-        reward_collision_agent: float = 1,
-        reward_collision_obstacle: float = 1,
-        reward_hit_waypoint: float = 0,
-        reward_altitude_limit_proximity: float = 0.005,
-        altitude_limit_danger_zone: float = 2.0,
-        divide_reward_by_team_size: bool = True,
+        reward_game_won=10,
+        reward_defeat_one_opponent=100,
+        reward_detection=0,
+        reward_damage=0,
+        reward_idle=0,
+        reward_agent_disabled=0,
+        reward_collision_agent=0,
+        reward_collision_obstacle=0,
+        reward_hit_waypoint=0,
+        divide_reward_by_team_size=True,
         max_agent_in_vec_obs: int = 15,
         max_episode_length: int = 1000,
         episode_ends_one_team_dead: bool = True,
@@ -146,7 +144,8 @@ class GigastepEnv:
                 like 0.001-0.1 to accumulate 0.05-5 total over episode. Defaults to 0.005.
             altitude_limit_danger_zone: Distance in km from altitude limits where proximity penalty
                 begins. Defaults to 2.0 km.
-            divide_reward_by_team_size: Normalize rewards by total agent count. Defaults to True.
+            divide_reward_by_team_size: Normalize rewards by team size (not total agent count).
+                This ensures proper reward scaling across different team sizes. Defaults to True.
             max_agent_in_vec_obs: Maximum agents in observation vector. Defaults to 15.
             max_episode_length: Maximum timesteps per episode. Defaults to 500.
             episode_ends_one_team_dead: End episode when one team eliminated. Defaults to True.
@@ -204,8 +203,6 @@ class GigastepEnv:
         self.reward_collision_agent = reward_collision_agent
         self.reward_collision_obstacle = reward_collision_obstacle
         self.reward_hit_waypoint = reward_hit_waypoint
-        self.reward_altitude_limit_proximity = reward_altitude_limit_proximity
-        self.altitude_limit_danger_zone = altitude_limit_danger_zone
         self.divide_reward_by_team_size = divide_reward_by_team_size
 
         # --- Heterogeneous Agent Configuration --- #
@@ -1493,32 +1490,6 @@ class GigastepEnv:
         if self.max_episode_length is not None:
             episode_done = episode_done | (map_state["episode_length"] >= self.max_episode_length)
 
-        # --- Rewards --- #
-        # Reward scaling philosophy:
-        #   All rewards are divided by num_agents at the end (if divide_by_team_size=True).
-        #   To maintain consistent ratios across scenario sizes, we use two approaches:
-        #     - Team-level rewards (kills, detection, damage): naturally scale with counts, then divide
-        #     - Individual rewards (dying, collisions, idle, altitude): multiply by num_agents first
-        #
-        # Expected episode totals for 10v10 (20 agents), perfect win:
-        #   1. Win game: 100/20 = 5 per agent (TOP PRIORITY)
-        #   2. Kill all 10 enemies: (10*10)/20 = 5 per agent
-        #   3. Total sparse: ~10 per agent
-        #   4. Dense rewards (if enabled with scaling 0.01-0.1): ~0.5-5 per agent over episode
-        #
-        # This scaling maintains consistent ratios regardless of scenario size (5v5, 10v10, 20v20).
-        #
-        # Team cooperation incentives:
-        #   - All alive teammates share kill rewards (encourages coordination)
-        #   - All alive teammates share ally death penalties (discourages reckless play)
-        #   - Detection/damage rewards scale with team situational awareness
-        #
-        # Design goals:
-        #   ✓ Winning with all agents alive >> Winning with few agents alive
-        #   ✓ Winning >> Trading kills evenly
-        #   ✓ Survival >> Risky solo plays
-        #   ✓ Dense rewards guide without dominating sparse rewards
-        #   ✓ Consistent scaling across 5v5, 10v10, 20v20, etc.
         reward_info = {
             "reward_game_won": jnp.zeros((num_agents,)),
             "reward_defeat_one_opponent": jnp.zeros((num_agents,)),
@@ -1528,7 +1499,6 @@ class GigastepEnv:
             "reward_agent_disabled": jnp.zeros((num_agents,)),
             "reward_collision_agent": jnp.zeros((num_agents,)),
             "reward_collision_obstacle": jnp.zeros((num_agents,)),
-            "reward_altitude_limit_proximity": jnp.zeros((num_agents,)),
         }
 
         if self.reward_hit_waypoint > 0:
@@ -1539,14 +1509,17 @@ class GigastepEnv:
         reward = reward + self._per_agent_idle_reward
 
         if self.reward_defeat_one_opponent > 0:
-            # Reward for eliminating enemies, penalty for losing allies
-            # Team 0: +1 for each enemy (team 1) eliminated, -1 for each ally lost
-            # Team 1: +1 for each enemy (team 0) eliminated, -1 for each ally lost
             reward_defeat_one_opponent = (
-                (alive_team0 - alive_team0_pre) * (teams == 0) * alive
-                - (alive_team1 - alive_team1_pre) * (teams == 0) * alive
-                - (alive_team0 - alive_team0_pre) * (teams == 1) * alive
-                + (alive_team1 - alive_team1_pre) * (teams == 1) * alive
+                (alive_team0 - alive_team0_pre)  #  * 0.5
+                * (teams == 0)
+                * alive
+                / (alive_team0 + 1)
+                - (alive_team1 - alive_team1_pre) * (teams == 0) * alive / (alive_team0 + 1)
+                - (alive_team0 - alive_team0_pre) * (teams == 1) * alive / (alive_team1 + 1)
+                + (alive_team1 - alive_team1_pre)  #  * 0.5
+                * (teams == 1)
+                * alive
+                / (alive_team1 + 1)
             )
             reward = reward + self.reward_defeat_one_opponent * reward_defeat_one_opponent
             reward_info["reward_defeat_one_opponent"] = (
@@ -1554,22 +1527,19 @@ class GigastepEnv:
             )
 
         if self.reward_detection > 0:
-            # Dense reward for maintaining sensor contact on enemies
-            # Positive: detecting enemies, Negative: being detected by enemies
-            # The count naturally scales with scenario size, normalized by final division
-            # Use small values like 0.1-1.0 to keep this as shaping, not dominance
+            # Positive reward for detecting other agents
+            # Negative reward for being detected (weighted less than detecting to encourage exploration)
             reward_detection = (
-                enemies_detected_count * self.time_delta * alive
-                - 0.5 * detected_by_count * self.time_delta * alive
+                0.5 * enemies_detected_count * self.time_delta * alive
+                - 0.2 * detected_by_count * self.time_delta * alive
             )
             reward = reward + self.reward_detection * reward_detection
             reward_info["reward_detection"] = self.reward_detection * reward_detection
 
         if self.reward_damage > 0:
-            # Dense reward for weapon effectiveness
-            # Positive: damaging enemies, Negative: taking damage from enemies
-            # Naturally scales with scenario size, normalized by final division
-            # Use small values like 0.1-1.0 to keep this as shaping, not dominance
+            # Positive reward for dealing damage to other agents
+
+            # Negative reward for taking damage from other agents
             reward_damage = (
                 damage_dealt_to_enemies * self.time_delta * alive
                 - 0.5 * damage_received_per_agent * self.time_delta * alive
@@ -1577,72 +1547,49 @@ class GigastepEnv:
             reward = reward + self.reward_damage * reward_damage
             reward_info["reward_damage"] = self.reward_damage * reward_damage
 
+        # Negative reward for being idle
         if self.reward_idle > 0:
-            # Individual behavior penalty. Multiply by num_agents so the per-agent penalty
-            # stays consistent across scenario sizes after final division.
-            reward_idle = self.time_delta * alive * num_agents
+            reward_idle = 0.01 * self.time_delta * alive
             reward = reward - self.reward_idle * reward_idle
             reward_info["reward_idle"] = -self.reward_idle * reward_idle
 
+        # Negative reward for collisions, going out of bounds and hitting boxes
+        # Negative reward for dying (health drops to 0)
+
         if self.reward_collision_agent > 0:
-            # Individual penalty. Multiply by num_agents so the per-agent penalty
-            # stays consistent across scenario sizes after final division.
-            reward_collision_agent = collided * num_agents
+            reward_collision_agent = collided
             reward = reward - self.reward_collision_agent * reward_collision_agent
             reward_info["reward_collision_agent"] = (
                 -self.reward_collision_agent * reward_collision_agent
             )
 
         if self.reward_collision_obstacle > 0:
-            # Individual penalty. Multiply by num_agents so the per-agent penalty
-            # stays consistent across scenario sizes after final division.
-            reward_collision_obstacle = (out_of_bounds + hit_box) * alive_pre * num_agents
+            reward_collision_obstacle = (out_of_bounds + hit_box) * alive
             reward = reward - self.reward_collision_obstacle * reward_collision_obstacle
             reward_info["reward_collision_obstacle"] = (
                 -self.reward_collision_obstacle * reward_collision_obstacle
             )
 
         if self.reward_agent_disabled > 0:
-            # Individual penalty. Multiply by num_agents so the per-agent penalty
-            # stays consistent across scenario sizes after final division.
-            reward_agent_disabled = (1 - alive) * alive_pre * num_agents
+            reward_agent_disabled = (1 - alive) * alive_pre
             reward = reward - self.reward_agent_disabled * reward_agent_disabled
             reward_info["reward_agent_disabled"] = (
                 -self.reward_agent_disabled * reward_agent_disabled
             )
 
-        if self.reward_altitude_limit_proximity > 0:
-            # Individual safety penalty. Scale by num_agents for consistency across scenarios.
-            # Calculate distance from upper and lower altitude limits
-            dist_from_lower = z  # Distance from z=0
-            dist_from_upper = self.limits[2] - z  # Distance from z_max
-
-            # Find the minimum distance to either limit
-            dist_to_nearest_limit = jnp.minimum(dist_from_lower, dist_from_upper)
-
-            # Calculate penalty: 0 when far, increases quadratically as approaching limit
-            # Penalty is 1.0 at the limit, 0.0 beyond danger_zone distance
-            proximity_factor = jnp.clip(
-                1.0 - (dist_to_nearest_limit / self.altitude_limit_danger_zone), 0.0, 1.0
-            )
-            # Quadratic ramp for smoother gradient, scaled by num_agents for consistency
-            reward_altitude_proximity = (
-                proximity_factor * proximity_factor * self.time_delta * alive * num_agents
-            )
-            reward = reward - self.reward_altitude_limit_proximity * reward_altitude_proximity
-            reward_info["reward_altitude_limit_proximity"] = (
-                -self.reward_altitude_limit_proximity * reward_altitude_proximity
-            )
-
+        # Positive reward for winning the game (weighted by number of agents alive)
         game_won_reward = (alive_team1 == 0) * (teams == 0) * alive + (alive_team0 == 0) * (
             teams == 1
         ) * alive
+        # Enable curriculum learning by scaling the auxiliary reward
+        # if aux factor is set to zero only the end of the winning of the game will give a reward
         reward = map_state["aux_rewards_factor"] * reward + self.reward_game_won * game_won_reward
         reward_info["reward_game_won"] = self.reward_game_won * game_won_reward
 
+        # normalize reward to number of agents. Make the reward in a similar level for different number of agents
         if self.divide_reward_by_team_size:
             reward = reward / num_agents
-        reward = reward * alive_pre
+        reward = reward * alive_pre  # if agent was already dead, reward is zero
 
         agent_states = {
             "x": x,

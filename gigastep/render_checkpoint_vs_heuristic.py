@@ -193,8 +193,8 @@ def render(config: DictConfig):
     # Need to provide specific checkpoint UID to load from
     loaded_checkpoint = Checkpointer(
         model_name=config.logger.system_name,
-        rel_dir="/is12/air/staff/cwa0423/maniacs_home/mava/gigastep_checkpoints/",
-        checkpoint_uid="20251217200539",
+        rel_dir="/is12/air/staff/cwa0423/phd/code/gigastep/gigastep_debug_checkpoints",
+        checkpoint_uid="20251229214422",
     )
     # Restore the learner state from the checkpoint
     restored_params, _ = loaded_checkpoint.restore_params(
