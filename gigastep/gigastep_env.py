@@ -5,8 +5,6 @@ combat scenarios with multiple agents, sensor modeling, damage mechanics, and
 heterogeneous agent capabilities.
 """
 
-from functools import partial
-
 import chex
 import jax
 import jax.numpy as jnp
@@ -57,8 +55,8 @@ class GigastepEnv:
         use_stochastic_obs: bool = True,
         use_stochastic_comm: bool = True,
         enable_waypoints: bool = False,
-        collision_range: float = 0.8,
-        collision_altitude: float = 0.4,
+        collision_range: float = 0.2,
+        collision_altitude: float = 0.1,
         limit_x: float = 20,
         limit_y: float = 20,
         limit_z: float = 15,
@@ -88,7 +86,6 @@ class GigastepEnv:
         episode_ends_one_team_dead: bool = True,
         heuristic_model_team0: bool = False,
         heuristic_model_team1: bool = False,
-        jit: bool = True,
         debug_reward: bool = False,
     ):
         """Initialize the Gigastep environment with specified parameters.
@@ -125,25 +122,15 @@ class GigastepEnv:
             per_agent_team: Array of team assignments (0 or 1). Defaults to split evenly.
             per_agent_idle_reward: Array of per-timestep idle rewards. Defaults to all 0.0.
             num_agent_types: Number of unique agent types for observation encoding. Auto-detected if None.
-            reward_game_won: Reward for eliminating enemy team. Defaults to 100.
-            reward_defeat_one_opponent: Reward for destroying enemy agent. Defaults to 10.
-            reward_detection: Dense reward for detecting enemies. Scales to ~0.01-0.1 for balanced impact.
-                Detects naturally scale with team size, normalized by division. Defaults to 0.01.
-            reward_damage: Dense reward for dealing damage. Scales to ~0.01-0.1 for balanced impact.
-                Damage naturally scales with team size, normalized by division. Defaults to 0.01.
-            reward_idle: Dense penalty per timestep for idle behavior. Use small values like 0.0001-0.001
-                to accumulate 0.05-0.5 total over episode. Defaults to 0.001.
-            reward_agent_disabled: Sparse penalty when agent is destroyed. Scaled by num_agents
-                for consistency across team sizes. Defaults to 5 (→ 5 per agent after scaling/division).
-            reward_collision_agent: Sparse penalty for agent collisions. Scaled by num_agents
-                for consistency across team sizes. Defaults to 1 (→ 1 per agent after scaling/division).
-            reward_collision_obstacle: Sparse penalty for obstacle/boundary collisions. Scaled by num_agents
-                for consistency across team sizes. Defaults to 1 (→ 1 per agent after scaling/division).
-            reward_hit_waypoint: Sparse reward for reaching waypoints. Defaults to 0 (disabled).
-            reward_altitude_limit_proximity: Dense penalty for proximity to altitude limits. Use values
-                like 0.001-0.1 to accumulate 0.05-5 total over episode. Defaults to 0.005.
-            altitude_limit_danger_zone: Distance in km from altitude limits where proximity penalty
-                begins. Defaults to 2.0 km.
+            reward_game_won: Reward for eliminating enemy team. Defaults to 10.
+            reward_defeat_one_opponent: Reward for destroying enemy agent. Defaults to 100.
+            reward_detection: Dense reward for detecting enemies. Defaults to 0.0.
+            reward_damage: Dense reward for dealing damage. Defaults to 0.0.
+            reward_idle: Dense penalty per timestep for idle behavior. Defaults to 0.0.
+            reward_agent_disabled: Sparse penalty when agent is destroyed. Defaults to 0.0.
+            reward_collision_agent: Sparse penalty for agent collisions. Defaults to 0.0.
+            reward_collision_obstacle: Sparse penalty for obstacle/boundary collisions. Defaults to 0.0.
+            reward_hit_waypoint: Sparse reward for reaching waypoints. Defaults to 0.0.
             divide_reward_by_team_size: Normalize rewards by team size (not total agent count).
                 This ensures proper reward scaling across different team sizes. Defaults to True.
             max_agent_in_vec_obs: Maximum agents in observation vector. Defaults to 15.
@@ -161,15 +148,41 @@ class GigastepEnv:
         self.episode_ends_one_team_dead = episode_ends_one_team_dead
         self.debug_reward = debug_reward
 
+        # --- Heterogeneous Agent Configuration --- #
+        if per_agent_type is None:
+            per_agent_type = jnp.ones(n_agents, dtype=jnp.int32)
+        self._per_agent_type = per_agent_type
+        if per_agent_thrust is None:
+            per_agent_thrust = jnp.ones(n_agents, dtype=jnp.float32)
+        self._per_agent_thrust = per_agent_thrust
+        if per_agent_max_health is None:
+            per_agent_max_health = jnp.ones(n_agents, dtype=jnp.float32)
+        self._per_agent_max_health = per_agent_max_health
+        if per_agent_range is None:
+            per_agent_range = jnp.ones(n_agents, dtype=jnp.float32)
+        self._per_agent_range = per_agent_range
+        if per_agent_damage_range is None:
+            per_agent_damage_range = jnp.ones(n_agents, dtype=jnp.float32)
+        self._per_agent_damage_range = per_agent_damage_range
+        if per_agent_idle_reward is None:
+            per_agent_idle_reward = jnp.zeros(n_agents, dtype=jnp.float32)
+        self._per_agent_idle_reward = per_agent_idle_reward
+        if num_agent_types is None:
+            # By default assume there's only one agent type in the scenario
+            num_agent_types = 1
+        self._num_agent_types = num_agent_types
+
         # --- Sensor and Detection Parameters --- #
         self.very_close_cone_depth = jnp.square(very_close_cone_depth)
         self.cone_depth = jnp.square(cone_depth)
+        self.view_range_sq = (self.cone_depth * (self._per_agent_range**2))[None, :]
         self.cone_horizontal_angle = jnp.clip(cone_horizontal_angle, 0.0, jnp.pi)
         self.cone_vertical_angle = jnp.clip(cone_vertical_angle, 0.0, 0.5 * jnp.pi)
         self.use_stochastic_obs = use_stochastic_obs
 
         # --- Weapon and Damage Parameters --- #
         self.damage_cone_depth = jnp.square(damage_cone_depth)
+        self.damage_range_sq = (self.damage_cone_depth * (self._per_agent_damage_range**2))[None, :]
         self.damage_cone_horizontal_angle = jnp.clip(damage_cone_horizontal_angle, 0.0, jnp.pi)
         self.damage_cone_vertical_angle = jnp.clip(damage_cone_vertical_angle, 0.0, 0.5 * jnp.pi)
         self.damage_per_second = damage_per_second
@@ -204,30 +217,6 @@ class GigastepEnv:
         self.reward_collision_obstacle = reward_collision_obstacle
         self.reward_hit_waypoint = reward_hit_waypoint
         self.divide_reward_by_team_size = divide_reward_by_team_size
-
-        # --- Heterogeneous Agent Configuration --- #
-        if per_agent_type is None:
-            per_agent_type = jnp.ones(n_agents, dtype=jnp.int32)
-        self._per_agent_type = per_agent_type
-        if per_agent_thrust is None:
-            per_agent_thrust = jnp.ones(n_agents, dtype=jnp.float32)
-        self._per_agent_thrust = per_agent_thrust
-        if per_agent_max_health is None:
-            per_agent_max_health = jnp.ones(n_agents, dtype=jnp.float32)
-        self._per_agent_max_health = per_agent_max_health
-        if per_agent_range is None:
-            per_agent_range = jnp.ones(n_agents, dtype=jnp.float32)
-        self._per_agent_range = per_agent_range
-        if per_agent_damage_range is None:
-            per_agent_damage_range = jnp.ones(n_agents, dtype=jnp.float32)
-        self._per_agent_damage_range = per_agent_damage_range
-        if per_agent_idle_reward is None:
-            per_agent_idle_reward = jnp.zeros(n_agents, dtype=jnp.float32)
-        self._per_agent_idle_reward = per_agent_idle_reward
-        if num_agent_types is None:
-            # By default assume there's only one agent type in the scenario
-            num_agent_types = 1
-        self._num_agent_types = num_agent_types
 
         # --- Team Configuration --- #
         if per_agent_team is None:
@@ -388,14 +377,12 @@ class GigastepEnv:
         # --- Action Space Configuration --- #
         self.action_space = Box(low=-jnp.ones(3), high=jnp.ones(3))
 
-        # --- Initialize Vectorized and JIT-Compiled Functions --- #
-        self._v_step_agents = jax.vmap(self._step_agents)
-        self.v_step = jax.jit(jax.vmap(self.step))
-        self.v_reset = jax.jit(jax.vmap(self.reset))
+        # --- Initialize vectorized helper functions --- #
+        self.v_step = jax.vmap(self.step)
+        self.v_reset = jax.vmap(self.reset)
         self.v_set_aux_reward_factor = jax.vmap(self.set_aux_reward_factor, in_axes=(0, None))
-        if jit:
-            self.v_reset = jax.jit(self.v_reset)
-            self.v_step = jax.jit(self.v_step)
+        self.v_get_observation = jax.vmap(self.get_observation, in_axes=(None, None, None, 0, 0))
+        self._v_step_models = jax.vmap(self._step_agent_models, in_axes=(0, 0, 0, 0, 0))
 
     # --- Properties and Configuration Methods --- #
 
@@ -426,7 +413,6 @@ class GigastepEnv:
 
     # --- Physics Models --- #
 
-    @partial(jax.jit, static_argnums=(0,))
     def _heuristic_step_agents(
         self, state: dict, action: jax.Array, _max_thrust_unused: float
     ) -> dict:
@@ -750,7 +736,6 @@ class GigastepEnv:
             "n": load_factor,
         }
 
-    @partial(jax.jit, static_argnums=(0,))
     def _step_agents(self, state: dict, action: jax.Array, max_thrust: float) -> dict:
         """Apply arcade-style 3D flight physics with decoupled attitude and velocity.
 
@@ -1204,9 +1189,23 @@ class GigastepEnv:
             "n": load_factor_next,
         }
 
+    def _step_agent_models(
+        self,
+        agent_state: dict,
+        action: jax.Array,
+        per_agent_thrust: float,
+        is_team0: bool,
+        is_team1: bool,
+    ):
+        return jax.lax.cond(
+            (self.heuristic_model_team1 & is_team1) | (self.heuristic_model_team0 & is_team0),
+            lambda _: self._heuristic_step_agents(agent_state, action, per_agent_thrust),
+            lambda _: self._step_agents(agent_state, action, per_agent_thrust),
+            operand=None,
+        )
+
     # --- Main Environment API --- #
 
-    # @partial(jax.jit, static_argnums=(0,))
     def step(self, states: tuple[dict, dict], actions: jax.Array | int, key: chex.PRNGKey):
         """Execute one timestep of the environment dynamics.
 
@@ -1232,23 +1231,8 @@ class GigastepEnv:
         actions = jnp.clip(actions, -1.0, 1.0)
 
         # --- Step through individual agent physics models --- #
-        def _step_agent_models(
-            agent_state: dict,
-            action: jax.Array,
-            per_agent_thrust: float,
-            is_team0: bool,
-            is_team1: bool,
-        ):
-            return jax.lax.cond(
-                (self.heuristic_model_team1 & is_team1) | (self.heuristic_model_team0 & is_team0),
-                lambda _: self._heuristic_step_agents(agent_state, action, per_agent_thrust),
-                lambda _: self._step_agents(agent_state, action, per_agent_thrust),
-                operand=None,
-            )
-
-        v_step = jax.vmap(_step_agent_models, in_axes=(0, 0, 0, 0, 0))
         agent_states, map_state = states
-        agent_states = v_step(
+        agent_states = self._v_step_models(
             agent_states,
             actions,
             self._per_agent_thrust,
@@ -1405,10 +1389,6 @@ class GigastepEnv:
             ),
         )
 
-        # Per-agent sensor and weapon ranges (squared distances for efficiency)
-        view_range_sq = (self.cone_depth * (self._per_agent_range**2))[None, :]
-        damage_range_sq = (self.damage_cone_depth * (self._per_agent_damage_range**2))[None, :]
-
         # Check if targets are within angular bounds of sensor/weapon cones
         in_view_cone = (jnp.abs(yaw_error) <= self.cone_horizontal_angle / 2) & (
             jnp.abs(pitch_error) <= self.cone_vertical_angle / 2
@@ -1418,8 +1398,8 @@ class GigastepEnv:
         )
 
         # Normalized distance scores: 0 = at sensor/weapon, 1 = at max range
-        distance_ratio_view = dist_3d / view_range_sq
-        distance_ratio_damage = dist_3d / damage_range_sq
+        distance_ratio_view = dist_3d / self.view_range_sq
+        distance_ratio_damage = dist_3d / self.damage_range_sq
 
         if self.use_stochastic_obs:
             # Probabilistic detection: closer targets more likely to be detected
@@ -1619,9 +1599,8 @@ class GigastepEnv:
 
         next_states = (agent_states, map_state)
 
-        v_get_observation = jax.vmap(self.get_observation, in_axes=(None, None, None, 0, 0))
         key = jax.random.split(key, num_agents)
-        obs = v_get_observation(
+        obs = self.v_get_observation(
             next_states, has_detected, damage_received_per_agent > 0, key, jnp.arange(num_agents)
         )
 
@@ -1640,7 +1619,6 @@ class GigastepEnv:
         """
         return states[0]["alive"]
 
-    # @partial(jax.jit, static_argnums=(0,))
     def get_observation(self, states: tuple[dict, dict], has_detected, took_damage, rng, agent_id):
         """Generate observation vector for a single agent.
 
@@ -1669,23 +1647,23 @@ class GigastepEnv:
         alive = agent_states["alive"]
         teams = self._per_agent_team
 
+        # Get distances from current agent to other agents
+        distance = jnp.sqrt(
+            jnp.square(x[agent_id] - x) + jnp.square(y[agent_id] - y) + jnp.square(z[agent_id] - z)
+        )
+
         # --- Determine comms --- #
         if self.use_stochastic_comm:
-            # Get distance from current agent to other agents
-            distance = jnp.sqrt(
-                jnp.square(x[agent_id, None] - x[None, :])
-                + jnp.square(y[agent_id, None] - y[None, :])
-                + jnp.square(z[agent_id, None] - z[None, :])
-            )
-
             # Scale distance by max communication range, can be greater than 1 which is clipped
-            distance = distance / self.max_communication_range
-            distance = jnp.clip(distance, 0, 1)
+            rescaled_distance = distance / self.max_communication_range
+            rescaled_distance = jnp.clip(rescaled_distance, 0, 1)
 
             # Dead and enemy agents are out of communication range (their distance is always > rand)
-            distance = distance + (1 - alive[None, :]) * 2 + (teams[agent_id] != teams[None, :])
-            rand = jax.random.uniform(rng, shape=distance.shape, dtype=jnp.float32)
-            communicate = distance <= rand
+            rescaled_distance = (
+                rescaled_distance + (1 - alive[None, :]) * 2 + (teams[agent_id] != teams[None, :])
+            )
+            rand = jax.random.uniform(rng, shape=rescaled_distance.shape, dtype=jnp.float32)
+            communicate = rescaled_distance <= rand
 
             # Only pass through detections from allies that you can communicate with
             # `has_detected + eye` is saying take all direct detections, and also treat
@@ -1708,10 +1686,6 @@ class GigastepEnv:
         seen = jnp.sum(seen, axis=1) > 0
 
         # --- Sort indices so ego is first and nearest visible agents follow --- #
-        # Get distances from current agent to other agents
-        distance = jnp.sqrt(
-            jnp.square(x[agent_id] - x) + jnp.square(y[agent_id] - y) + jnp.square(z[agent_id] - z)
-        )
         # Use the "seen" status to set unseen agents' distances as infinite so they get placed last after sorting
         ranking = jnp.where(
             seen,
@@ -1891,7 +1865,6 @@ class GigastepEnv:
 
     # --- Utility Methods --- #
 
-    @partial(jax.jit, static_argnums=(0,))
     def get_render_data(self, states: tuple[dict, dict]):
         """Extract lightweight snapshot of agent states for visualization.
 
@@ -1928,7 +1901,6 @@ class GigastepEnv:
         }
         return meta
 
-    @partial(jax.jit, static_argnums=(0,))
     def set_aux_reward_factor(self, state: tuple[dict, dict], aux_rewards_factor):
         """Set auxiliary reward scaling factor in map state.
 
@@ -1946,7 +1918,6 @@ class GigastepEnv:
         map_states["aux_rewards_factor"] = aux_rewards_factor
         return (agent_states, map_states)
 
-    # @partial(jax.jit, static_argnums=(0,))
     def reset(self, key: chex.PRNGKey) -> tuple[jax.Array, tuple[dict, dict]]:
         """Reset the environment to initial conditions.
 
@@ -2210,8 +2181,7 @@ class GigastepEnv:
         state = (agent_state, map_state)
 
         key = jax.random.split(key, x.shape[0])
-        v_get_observation = jax.vmap(self.get_observation, in_axes=(None, None, None, 0, 0))
-        obs = v_get_observation(
+        obs = self.v_get_observation(
             state,
             jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32),
             jnp.zeros(self.n_agents, dtype=jnp.float32),
@@ -2221,7 +2191,6 @@ class GigastepEnv:
 
         return obs, state
 
-    @partial(jax.jit, static_argnums=(0,))
     def reset_done_episodes(self, obs, states: tuple[dict, dict], ep_dones, rng_key):
         """Reset only the episodes that have terminated in a vectorized batch.
 

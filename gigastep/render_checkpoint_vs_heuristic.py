@@ -20,7 +20,9 @@ from omegaconf import DictConfig, OmegaConf
 from gigastep import ScenarioBuilder
 
 
-def animate_topdown_and_altitude(render_seq, env_limits, fps=30, out_path="episode.mp4"):
+def animate_topdown_and_altitude(
+    render_seq, env_limits, fps=30, out_path="episode.mp4", show_labels=True, show_altitude=True
+):
     # --- Unpack time-varying arrays (T, N) ---
     x = np.asarray(render_seq["x"])  # (T, N)
     y = np.asarray(render_seq["y"])  # (T, N)
@@ -49,9 +51,13 @@ def animate_topdown_and_altitude(render_seq, env_limits, fps=30, out_path="episo
     red_mask = team == 1
 
     # Figure & axes
-    fig = plt.figure(figsize=(10, 5), dpi=140)
-    ax_top = fig.add_subplot(1, 2, 1)
-    ax_alt = fig.add_subplot(1, 2, 2)
+    if show_altitude:
+        fig = plt.figure(figsize=(10, 5), dpi=140)
+        ax_top = fig.add_subplot(1, 2, 1)
+        ax_alt = fig.add_subplot(1, 2, 2)
+    else:
+        fig = plt.figure(figsize=(6, 5), dpi=140)
+        ax_top = fig.add_subplot(1, 1, 1)
 
     # --- Top-down setup ---
     ax_top.set_title("Top-down (X–Y)")
@@ -65,26 +71,35 @@ def animate_topdown_and_altitude(render_seq, env_limits, fps=30, out_path="episo
     scat_red = ax_top.scatter([], [], s=20, label="Red", alpha=0.9, marker="s")
     ax_top.legend(loc="upper right", fontsize=8)
 
-    # --- Altitude setup ---
-    ax_alt.set_title("Altitudes")
-    ax_alt.set_xlim(0, T - 1)
-    z_min = np.nanmin(z_plot) if np.isfinite(z_plot).any() else 0.0
-    z_max = np.nanmax(z_plot) if np.isfinite(z_plot).any() else 1.0
-    pad = 0.05 * (z_max - z_min if z_max > z_min else 1.0)
-    ax_alt.set_ylim(z_min - pad, z_max + pad)
-    ax_alt.set_xlabel("timestep")
-    ax_alt.set_ylabel("altitude")
-
-    # Labels need scalars — now safe after collapsing
+    # --- Agent labels for top-down view ---
     labels = [f"{'B' if int(team[j]) == 0 else 'R'}{int(agent_id[j])}" for j in range(N)]
+    text_annotations = []
+    if show_labels:
+        for j in range(N):
+            txt = ax_top.text(0, 0, labels[j], fontsize=7, ha="left", va="bottom")
+            txt.set_visible(False)
+            text_annotations.append(txt)
 
-    lines = []
-    for j in range(N):
-        (ln,) = ax_alt.plot(t_vals, z_plot[:, j], linewidth=1.2, label=labels[j])
-        lines.append(ln)
+    # --- Altitude setup ---
+    if show_altitude:
+        ax_alt.set_title("Altitudes")
+        ax_alt.set_xlim(0, T - 1)
+        z_min = np.nanmin(z_plot) if np.isfinite(z_plot).any() else 0.0
+        z_max = np.nanmax(z_plot) if np.isfinite(z_plot).any() else 1.0
+        pad = 0.05 * (z_max - z_min if z_max > z_min else 1.0)
+        ax_alt.set_ylim(z_min - pad, z_max + pad)
+        ax_alt.set_xlabel("timestep")
+        ax_alt.set_ylabel("altitude")
 
-    (cursor,) = ax_alt.plot([0, 0], [ax_alt.get_ylim()[0], ax_alt.get_ylim()[1]], linestyle="--")
-    ax_alt.legend(ncol=2, fontsize=7, frameon=True)
+        lines = []
+        for j in range(N):
+            (ln,) = ax_alt.plot(t_vals, z_plot[:, j], linewidth=1.2, label=labels[j])
+            lines.append(ln)
+
+        (cursor,) = ax_alt.plot(
+            [0, 0], [ax_alt.get_ylim()[0], ax_alt.get_ylim()[1]], linestyle="--"
+        )
+        ax_alt.legend(ncol=2, fontsize=7, frameon=True)
 
     # --- Animation funcs ---
     def init():
@@ -100,9 +115,22 @@ def animate_topdown_and_altitude(render_seq, env_limits, fps=30, out_path="episo
             if r0.any()
             else np.empty((0, 2))
         )
-        yl = ax_alt.get_ylim()
-        cursor.set_data([0, 0], yl)
-        return scat_blue, scat_red, cursor
+
+        # Update text labels
+        if show_labels:
+            for j in range(N):
+                if alive[0, j]:
+                    text_annotations[j].set_position((x[0, j] + 0.3, y[0, j] + 0.3))
+                    text_annotations[j].set_visible(True)
+                else:
+                    text_annotations[j].set_visible(False)
+
+        artists = [scat_blue, scat_red] + text_annotations
+        if show_altitude:
+            yl = ax_alt.get_ylim()
+            cursor.set_data([0, 0], yl)
+            artists.append(cursor)
+        return artists
 
     def update(i):
         bb = alive[i, blue_mask]
@@ -117,9 +145,22 @@ def animate_topdown_and_altitude(render_seq, env_limits, fps=30, out_path="episo
             if rr.any()
             else np.empty((0, 2))
         )
-        yl = ax_alt.get_ylim()
-        cursor.set_data([i, i], yl)
-        return scat_blue, scat_red, cursor
+
+        # Update text labels
+        if show_labels:
+            for j in range(N):
+                if alive[i, j]:
+                    text_annotations[j].set_position((x[i, j] + 0.3, y[i, j] + 0.3))
+                    text_annotations[j].set_visible(True)
+                else:
+                    text_annotations[j].set_visible(False)
+
+        artists = [scat_blue, scat_red] + text_annotations
+        if show_altitude:
+            yl = ax_alt.get_ylim()
+            cursor.set_data([i, i], yl)
+            artists.append(cursor)
+        return artists
 
     ani = FuncAnimation(fig, update, frames=T, init_func=init, interval=1000 / fps, blit=False)
     if out_path.lower().endswith(".gif"):
@@ -194,7 +235,7 @@ def render(config: DictConfig):
     loaded_checkpoint = Checkpointer(
         model_name=config.logger.system_name,
         rel_dir="/is12/air/staff/cwa0423/phd/code/gigastep/gigastep_debug_checkpoints",
-        checkpoint_uid="20251229214422",
+        checkpoint_uid="20260102000659",
     )
     # Restore the learner state from the checkpoint
     restored_params, _ = loaded_checkpoint.restore_params(
