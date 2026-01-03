@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -10,30 +10,26 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
 authors = [
-  { name = "Mathias Lechner" }
+  {name = "Mathias Lechner"},
+  {name = "Chulabhaya Wijesundara"}
 ]
-maintainers = [
-    {name = "Chulabhaya Wijesundara" },
+keywords = ["reinforcement-learning", "multi-agent", "jax", "marl"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
+
 dependencies = ["distrax", "optax", "gymnax", "chex", "pygame", "flax"]
-keywords = ["multi-agent", "reinforcement learning", "python", "jax"]
 
 [project.optional-dependencies]
-test = ["pytest"]
-
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["aerojax", "aerojax.*"]
-# keep these out of the install
-exclude = ["baselines*", "examples*", "misc*", "third-party-learning*"]
-
-[tool.ruff]
-line-length = 100
-target-version = "py312"
-
-[tool.ruff.lint]
-select = ["E", "F", "I"]  # E: pycodestyle, F: pyflakes, I: isort (import sorting)
-ignore = ["E501"]         # Ignore line length errors (optional, e.g. if Black handles this)
+dev = [
+    "pytest>=7.0.0",
+    "pytest-cov>=4.0.0",
+]
 
 [project.urls]
-Homepage = "https://github.com/Chulabhaya/aerojax"
+Repository = "https://github.com/Chulabhaya/aerojax"
