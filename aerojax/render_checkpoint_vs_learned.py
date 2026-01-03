@@ -23,7 +23,7 @@ from mava.wrappers import (
 )
 from omegaconf import DictConfig, OmegaConf
 
-from gigastep import ScenarioBuilder
+from aerojax import ScenarioBuilder
 
 
 def _to_uint8(frames: np.ndarray) -> np.ndarray:

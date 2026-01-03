@@ -1,7 +1,7 @@
-"""Built-in map definitions and utilities for Gigastep environment.
+"""Built-in map definitions and utilities for AeroJAX environment.
 
 This module defines the obstacle layouts, spawn positions, and initial headings
-for various tactical scenarios in the Gigastep environment.
+for various tactical scenarios in the AeroJAX environment.
 """
 
 from typing import Dict, Tuple

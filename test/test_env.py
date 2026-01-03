@@ -2,7 +2,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from gigastep import make_scenario
+from aerojax import make_scenario
 
 # ---------- helpers ----------
 

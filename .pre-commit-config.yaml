@@ -3,7 +3,7 @@ default_stages: [ "pre-commit" ]
 default_language_version:
   python: python3.12  # or your project’s exact version
 
-files: ^gigastep/
+files: ^aerojax/
 
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit

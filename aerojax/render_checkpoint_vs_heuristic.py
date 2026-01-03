@@ -3,13 +3,21 @@ import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
+from jax import tree
 from matplotlib.animation import FFMpegWriter, FuncAnimation, PillowWriter
-from mava.wrappers import AgentIDWrapper, AutoResetWrapper, DebugHeuristicEnemyGigastepWrapper
+from mava.networks import RecurrentActor as Actor
+from mava.networks import RecurrentValueNet as Critic
+from mava.networks import ScannedRNN
+from mava.systems.ppo.types import (
+    HiddenStates,
+    Params,
+)
+from mava.utils.checkpointing import Checkpointer
+from mava.utils.network_utils import get_action_head
+from mava.wrappers import AgentIDWrapper, AutoResetWrapper, HeuristicEnemyGigastepWrapper
 from omegaconf import DictConfig, OmegaConf
 
-from gigastep import ScenarioBuilder
-
-# jax.config.update("jax_disable_jit", True)
+from aerojax import ScenarioBuilder
 
 
 def animate_topdown_and_altitude(
@@ -168,44 +176,124 @@ def render(config: DictConfig):
     scenario = ScenarioBuilder.from_config(config.env.scenario.task_config)
     env = AutoResetWrapper(
         AgentIDWrapper(
-            DebugHeuristicEnemyGigastepWrapper(
-                scenario.make(**config.env.kwargs), has_global_state=True
-            )
+            HeuristicEnemyGigastepWrapper(scenario.make(**config.env.kwargs), has_global_state=True)
         )
     )
 
+    # --- Initialize actor and critic --- #
+    # We don't actually need the critic for inference, just doing it right now
+    # because of the existing checkpoint loading process expecting both networks
+    actor_pre_torso = hydra.utils.instantiate(config.network.actor_network.pre_torso)
+    actor_post_torso = hydra.utils.instantiate(config.network.actor_network.post_torso)
+    action_head, _ = get_action_head(env.action_spec)
+    actor_action_head = hydra.utils.instantiate(action_head, action_dim=env.action_dim)
+    critic_pre_torso = hydra.utils.instantiate(config.network.critic_network.pre_torso)
+    critic_post_torso = hydra.utils.instantiate(config.network.critic_network.post_torso)
+    actor_network = Actor(
+        pre_torso=actor_pre_torso,
+        post_torso=actor_post_torso,
+        action_head=actor_action_head,
+        hidden_state_dim=config.network.hidden_state_dim,
+    )
+    critic_network = Critic(
+        pre_torso=critic_pre_torso,
+        post_torso=critic_post_torso,
+        hidden_state_dim=config.network.hidden_state_dim,
+        centralised_critic=True,
+    )
+
+    # Initialise observation with obs of all agents.
     num_agents = env.num_agents
+    init_obs = env.observation_spec.generate_value()
+    init_obs = tree.map(
+        lambda x: jnp.repeat(
+            x[jnp.newaxis, ...], 1, axis=0
+        ),  # Extra 1 is for batch dimension over # of envs
+        init_obs,
+    )
+    init_obs = tree.map(lambda x: x[jnp.newaxis, ...], init_obs)
+    init_done = jnp.zeros((1, 1, num_agents), dtype=bool)
+    init_obs_done = (init_obs, init_done)
+
+    # Initialise hidden state.
+    init_policy_hstate = ScannedRNN.initialize_carry(
+        (1, num_agents), config.network.hidden_state_dim
+    )
+    init_critic_hstate = ScannedRNN.initialize_carry(
+        (1, num_agents), config.network.hidden_state_dim
+    )
+    key, actor_net_key, critic_net_key = jax.random.split(
+        jax.random.PRNGKey(config.system.seed), num=3
+    )
+    actor_params = actor_network.init(actor_net_key, init_policy_hstate, init_obs_done)
+    critic_params = critic_network.init(critic_net_key, init_critic_hstate, init_obs_done)
+    params = Params(actor_params, critic_params)
+
+    # --- Load pre-trained weights of actor --- #
+    config.logger.system_name = "rec_mappo"
+    # Need to provide specific checkpoint UID to load from
+    loaded_checkpoint = Checkpointer(
+        model_name=config.logger.system_name,
+        rel_dir="/is12/air/staff/cwa0423/phd/code/gigastep/gigastep_debug_checkpoints",
+        checkpoint_uid="20260102000659",
+    )
+    # Restore the learner state from the checkpoint
+    restored_params, _ = loaded_checkpoint.restore_params(
+        input_params=params, restore_hstates=False, THiddenState=HiddenStates
+    )
+    actor_params = restored_params.actor_params
 
     # --- Run an episode with loaded policy --- #
-    key, env_key, learner_key = jax.random.split(jax.random.PRNGKey(config.system.seed), num=3)
+    key, env_key, learner_key = jax.random.split(key, 3)
     env_states, timesteps = jax.vmap(env.reset, in_axes=(0))(
         env_key[jnp.newaxis, :],
     )
     init_frame = jax.vmap(env.get_render_data, in_axes=(0))(env_states.state)
     init_done = jnp.zeros((1, num_agents), dtype=bool)
     learner_state = (
+        actor_params,
         learner_key,
         env_states,
         timesteps,
         init_done,
+        init_policy_hstate,
         init_frame,
     )
 
     def _env_step(learner_state, _):
         """Step the environment."""
-        (key, env_state, last_timestep, last_done, last_frame) = learner_state
+        (actor_params, key, env_state, last_timestep, last_done, last_hstates, last_frame) = (
+            learner_state
+        )
+
+        key, policy_key = jax.random.split(key)
+
+        # Add a batch and time dimension to the observation.
+        batched_observation = tree.map(lambda x: x[jnp.newaxis, :], last_timestep.observation)
+        ac_in = (batched_observation, last_done[jnp.newaxis, :])
+
+        # Run the network.
+        policy_hidden_state, actor_policy = actor_network.apply(actor_params, last_hstates, ac_in)
+
+        # Sample action from the policy and squeeze out the batch dimension.
+        action = actor_policy.sample(seed=policy_key)
+
+        action = action.squeeze(0)
 
         # Step the environment.
-        env_state, timestep = jax.vmap(env.step, in_axes=(0, None))(env_state, jnp.array([0]))
+        env_state, timestep = jax.vmap(env.step, in_axes=(0, 0))(env_state, action)
         frame = jax.vmap(env.get_render_data, in_axes=(0))(env_state.state)
 
         done = timestep.last().repeat(env.num_agents).reshape(1, -1)
-        learner_state = (key, env_state, timestep, done, frame)
+        hstates = policy_hidden_state
+        learner_state = (actor_params, key, env_state, timestep, done, hstates, frame)
         metrics = (last_frame, last_done)
         return learner_state, metrics
 
     def _run_episode(learner_state):
-        learner_state, metrics = jax.lax.scan(_env_step, learner_state, None, 500)
+        learner_state, metrics = jax.lax.scan(
+            _env_step, learner_state, None, env.max_episode_length
+        )
         return metrics
 
     run_episode_jit = jax.jit(_run_episode)
@@ -216,14 +304,17 @@ def render(config: DictConfig):
     dones = np.asarray(dones.squeeze(1))[
         :, 0
     ]  # Get done of just single agent since there's a shared environment done
+
+    # Find first terminal step; if none, use full T
+    done_idxs = np.flatnonzero(dones)
+    ep_T = int(done_idxs[0]) if done_idxs.size > 0 else len(dones)
+
+    # Slice every per-step array to the first episode only
+    frames = {k: v[:ep_T] for k, v in frames.items()}
+
     x_max, y_max = float(env.limits[0]), float(env.limits[1])
     _ = animate_topdown_and_altitude(
-        frames,
-        env_limits=(x_max, y_max, float(env.z_max)),
-        fps=30,
-        out_path="episode.gif",
-        show_labels=True,
-        show_altitude=False,
+        frames, env_limits=(x_max, y_max, float(env.z_max)), fps=30, out_path="episode.gif"
     )
 
 

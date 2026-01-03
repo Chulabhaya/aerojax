@@ -3,9 +3,9 @@ requires = ["setuptools>=64", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "gigastep"
+name = "aerojax"
 version = "0.0.1"
-description = "Fork of Gigastep: JAX multi-agent environment"
+description = "AeroJAX: JAX-based multi-agent aerial combat environment (based on Gigastep)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
@@ -23,7 +23,7 @@ test = ["pytest"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["gigastep", "gigastep.*"]
+include = ["aerojax", "aerojax.*"]
 # keep these out of the install
 exclude = ["baselines*", "examples*", "misc*", "third-party-learning*"]
 
@@ -36,5 +36,4 @@ select = ["E", "F", "I"]  # E: pycodestyle, F: pyflakes, I: isort (import sortin
 ignore = ["E501"]         # Ignore line length errors (optional, e.g. if Black handles this)
 
 [project.urls]
-Homepage = "https://github.com/mlech26l/gigastep"
-Upstream = "https://github.com/Chulabhaya/gigastep"
+Homepage = "https://github.com/Chulabhaya/aerojax"

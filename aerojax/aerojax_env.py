@@ -1,24 +1,26 @@
-"""Gigastep: JAX-based multi-agent aerial combat environment with simplified 3D physics.
+"""AeroJAX: JAX-based multi-agent aerial combat environment with simplified 3D physics.
 
-This module implements the core GigastepEnv class which simulates tactical aerial
+This module implements the core AeroJAX class which simulates tactical aerial
 combat scenarios with multiple agents, sensor modeling, damage mechanics, and
 heterogeneous agent capabilities.
+
+Based on Gigastep: https://github.com/mlech26l/gigastep
 """
 
 import chex
 import jax
 import jax.numpy as jnp
 
-from gigastep.builtin_maps import get_builtin_maps
-from gigastep.jax_utils import Box
+from aerojax.builtin_maps import get_builtin_maps
+from aerojax.jax_utils import Box
 
 # --- Main Environment Class --- #
 
 
-class GigastepEnv:
+class AeroJAX:
     """Multi-agent aerial combat environment with simplified 3D flight dynamics.
 
-    Gigastep is a low-fidelity, aerial-platform-based, multi-agent reinforcement
+    AeroJAX is a low-fidelity, aerial-platform-based, multi-agent reinforcement
     learning environment with simplified 3D physics for tactical scenarios including
     within-visual-range (WVR) combat, beyond-visual-range (BVR) combat, hide-and-seek,
     and waypoint following.
@@ -88,7 +90,7 @@ class GigastepEnv:
         heuristic_model_team1: bool = False,
         debug_reward: bool = False,
     ):
-        """Initialize the Gigastep environment with specified parameters.
+        """Initialize the AeroJAX environment with specified parameters.
 
         Args:
             very_close_cone_depth: Guaranteed detection range in km. Defaults to 1.0.

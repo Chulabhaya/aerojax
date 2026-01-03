@@ -1,4 +1,4 @@
-"""Scenario builder and pre-configured scenarios for Gigastep environment.
+"""Scenario builder and pre-configured scenarios for AeroJAX environment.
 
 This module provides a flexible ScenarioBuilder class for creating custom
 multi-agent scenarios, as well as a collection of pre-configured scenarios
@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import jax.numpy as jnp
 
-from gigastep import GigastepEnv
+from aerojax import AeroJAX
 
 # ============================================================================ #
 # --- Scenario Builder Class --- #
@@ -21,7 +21,7 @@ class ScenarioBuilder:
     """Builder class for constructing multi-agent scenarios with heterogeneous agents.
 
     This class provides a fluent interface for configuring teams, agent types,
-    and scenario parameters before instantiating a GigastepEnv.
+    and scenario parameters before instantiating a AeroJAX.
 
     Example:
         >>> builder = ScenarioBuilder()
@@ -44,7 +44,7 @@ class ScenarioBuilder:
         self._kwargs: Dict[str, Any] = {}
 
     def add_kwarg(self, k: str, v: Any) -> None:
-        """Add a custom keyword argument to pass to GigastepEnv constructor.
+        """Add a custom keyword argument to pass to AeroJAX constructor.
 
         Args:
             k: Keyword argument name.
@@ -208,15 +208,15 @@ class ScenarioBuilder:
         else:
             raise ValueError(f"Unknown agent type {agent_type}")
 
-    def make(self, **kwargs) -> GigastepEnv:
-        """Instantiate a GigastepEnv based on the configured scenario.
+    def make(self, **kwargs) -> AeroJAX:
+        """Instantiate a AeroJAX based on the configured scenario.
 
         Args:
-            **kwargs: Additional keyword arguments passed to GigastepEnv constructor.
+            **kwargs: Additional keyword arguments passed to AeroJAX constructor.
                 These override any conflicting arguments from the scenario config.
 
         Returns:
-            Configured GigastepEnv instance ready for training.
+            Configured AeroJAX instance ready for training.
         """
         scenario_args = self.get_kwargs()
         for k, v in self._kwargs.items():
@@ -225,13 +225,13 @@ class ScenarioBuilder:
         # Override with make() arguments
         for k, v in kwargs.items():
             scenario_args[k] = v
-        return GigastepEnv(**scenario_args)
+        return AeroJAX(**scenario_args)
 
     def get_kwargs(self) -> Dict[str, Any]:
-        """Get the keyword arguments dictionary for GigastepEnv construction.
+        """Get the keyword arguments dictionary for AeroJAX construction.
 
         Returns:
-            Dictionary of parameters to pass to GigastepEnv.__init__().
+            Dictionary of parameters to pass to AeroJAX.__init__().
         """
         remapped_types, num_types = self._remap_arbitrary_types_to_contiguous_types()
 
@@ -262,7 +262,7 @@ class ScenarioBuilder:
                 - "team_1": Dict mapping agent_type -> count
                 - "map": Optional map name
                 - "map_size": Optional (width, height) tuple
-                - "kwargs": Optional dict of additional GigastepEnv parameters
+                - "kwargs": Optional dict of additional AeroJAX parameters
 
         Returns:
             Configured ScenarioBuilder instance.
@@ -572,23 +572,23 @@ _builtin_scenarios = _make_action_space(
 # ============================================================================ #
 
 
-def make_scenario(name: str, **kwargs) -> GigastepEnv:
-    """Instantiate a GigastepEnv by the name of a built-in scenario.
+def make_scenario(name: str, **kwargs) -> AeroJAX:
+    """Instantiate a AeroJAX by the name of a built-in scenario.
 
     Args:
-        name: Scenario name. Use ``gigastep.list_scenarios()`` to see all
+        name: Scenario name. Use ``aerojax.list_scenarios()`` to see all
             available options.
-        **kwargs: Additional keyword arguments passed to GigastepEnv constructor,
+        **kwargs: Additional keyword arguments passed to AeroJAX constructor,
             overriding scenario defaults.
 
     Returns:
-        Configured GigastepEnv instance.
+        Configured AeroJAX instance.
 
     Raises:
         ValueError: If scenario name is not found.
 
     Example:
-        >>> from gigastep import make_scenario
+        >>> from aerojax import make_scenario
         >>> env = make_scenario("identical_2_vs_2_cont_void_vec_pobs")
         >>> obs, state = env.reset(rng_key)
     """
@@ -610,7 +610,7 @@ def list_scenarios() -> List[str]:
         List of scenario name strings.
 
     Example:
-        >>> from gigastep import list_scenarios
+        >>> from aerojax import list_scenarios
         >>> scenarios = list_scenarios()
         >>> print(f"Available scenarios: {len(scenarios)}")
     """
