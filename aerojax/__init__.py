@@ -9,10 +9,11 @@ Based on Gigastep: https://github.com/mlech26l/gigastep
 """
 
 from .aerojax_env import AeroJAX
-from .scenarios import ScenarioBuilder, make_scenario
+from .scenarios import ScenarioBuilder, list_scenarios, make_scenario
 
 __all__ = [
     "AeroJAX",
     "ScenarioBuilder",
     "make_scenario",
+    "list_scenarios",
 ]
