@@ -4,7 +4,6 @@ This module provides lightweight implementations of Box and Discrete spaces
 compatible with JAX's functional programming paradigm.
 """
 
-
 import jax
 import jax.numpy as jnp
 from chex import PRNGKey
