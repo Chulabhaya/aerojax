@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  ruff:
+    name: ruff
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Ruff
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ruff
+
+      - name: Run Ruff linter
+        run: ruff check --output-format=github .
+
+      - name: Check Ruff formatting
+        run: ruff format --check .
+
+  tests:
+    name: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      JAX_PLATFORM_NAME: cpu
+      XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -m pip install pytest
+
+      - name: Run core tests
+        run: pytest -q tests/test_core_env.py
+
+      - name: Run physics tests
+        run: pytest -q tests/test_physics.py
+
+      - name: Run sensor and reward tests
+        run: pytest -q tests/test_sensors_rewards.py
+
+      - name: Run scenario tests
+        run: pytest -q tests/test_scenarios.py
+
+      - name: Run physics oracle tests
+        run: pytest -q tests/test_physics_oracle.py
+
+      - name: Run combat geometry tests
+        run: pytest -q tests/test_combat_geometry.py
