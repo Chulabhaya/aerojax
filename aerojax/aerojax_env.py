@@ -1268,10 +1268,9 @@ class AeroJAX:
         )
 
         return jax.tree_util.tree_map(
-            lambda full, t0, t1: full.at[self._team0_indices]
-            .set(t0)
-            .at[self._team1_indices]
-            .set(t1),
+            lambda full, t0, t1: (
+                full.at[self._team0_indices].set(t0).at[self._team1_indices].set(t1)
+            ),
             agent_states,
             team0_next,
             team1_next,
