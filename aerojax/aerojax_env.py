@@ -259,9 +259,23 @@ class AeroJAX:
         self.n_agents_team0 = n_ego_agents
         self.n_agents_team1 = n_opponents
 
-        # Create boolean masks for efficient team-based vmapping operations
+        # Create static team indices and masks for efficient team-based operations.
         self._team0_mask = self._per_agent_team == 0
         self._team1_mask = self._per_agent_team == 1
+        self._team0_indices = jnp.where(self._team0_mask, size=self.n_agents_team0)[0]
+        self._team1_indices = jnp.where(self._team1_mask, size=self.n_agents_team1)[0]
+
+        # Static index/mask arrays used repeatedly in JAX hot paths. Keeping these
+        # on the instance avoids recreating small constants inside every traced step.
+        self._agent_indices = jnp.arange(self.n_agents, dtype=jnp.int32)
+        self._eye_agents = jnp.eye(self.n_agents, dtype=jnp.float32)
+        self._non_self_mask = ~jnp.eye(self.n_agents, dtype=bool)
+        self._agent_type_one_hot = jax.nn.one_hot(
+            self._per_agent_type, num_classes=self._num_agent_types
+        ).astype(jnp.float32)
+        self._world_up = jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32)
+        self._right_fallback = jnp.array([1.0, 0.0, 0.0], dtype=jnp.float32)
+        self._down_vector = jnp.array([0.0, 0.0, -1.0], dtype=jnp.float32)
 
         # --- Time Parameters --- #
         # Environment simulation timestep in seconds (10 Hz update rate).
@@ -282,6 +296,13 @@ class AeroJAX:
         self.spawn_altitude_max_km = 0.85 * self.z_max  # 85% below ceiling
         self._maps_names = maps
         self._maps = get_builtin_maps(maps, self.limits)
+        self._limits_xy = jnp.array(self.limits[:2], dtype=jnp.float32)
+        self._waypoint_normalizer = jnp.array(
+            [self.limits[0], self.limits[1], self.limits[0], self.limits[1]],
+            dtype=jnp.float32,
+        )
+        self._box_normalizer = self._waypoint_normalizer[None, :]
+        self._far_distance = jnp.square(sum(self.limits)) + 1.0
 
         # --- Simplified Physics Parameters --- #
         # Gravitational acceleration
@@ -408,9 +429,12 @@ class AeroJAX:
         # --- Initialize vectorized helper functions --- #
         self.v_step = jax.vmap(self.step)
         self.v_reset = jax.vmap(self.reset)
+        self.jit_v_step = jax.jit(self.v_step)
+        self.jit_v_reset = jax.jit(self.v_reset)
         self.v_set_aux_reward_factor = jax.vmap(self.set_aux_reward_factor, in_axes=(0, None))
-        self.v_get_observation = jax.vmap(self.get_observation, in_axes=(None, None, None, 0, 0))
-        self._v_step_models = jax.vmap(self._step_agent_models, in_axes=(0, 0, 0, 0, 0))
+        self.v_get_observation = jax.vmap(self.get_observation, in_axes=(None, None, 0, 0, 0))
+        self._v_step_agents = jax.vmap(self._step_agents, in_axes=(0, 0, 0))
+        self._v_heuristic_step_agents = jax.vmap(self._heuristic_step_agents, in_axes=(0, 0, 0))
 
     # --- Properties and Configuration Methods --- #
 
@@ -462,8 +486,8 @@ class AeroJAX:
             - **Energy management**: Gravity effects on speed are handled automatically during
               climbs and dives.
 
-            This model is preserved for backward compatibility and for implementing simple
-            rule-based/scripted opponents (e.g., "fly toward nearest enemy at constant altitude").
+            This model is used for implementing simple rule-based/scripted opponents
+            (e.g., "fly toward nearest enemy at constant altitude").
 
         Control Scheme (actions in [-1, 1]):
             - **Heading setpoint**: Maps to absolute heading command [-π, π] radians
@@ -491,7 +515,6 @@ class AeroJAX:
         Design Goals:
             - Simple scripted behaviors: Easy to command "fly to waypoint" or "intercept target"
             - Stable at 10 Hz: Properly scaled dynamics for dt=0.1s timesteps
-            - Backward compatible: Maintains behavior of older checkpoint agents
             - Automatic coordination: Handles turn coordination without manual control
 
         Physics Verification (10 Hz):
@@ -510,13 +533,13 @@ class AeroJAX:
             Updated state dictionary with new positions, velocities, angles, and derived quantities.
         """
 
-        # --- Environment Parameters (with fallbacks for backward compatibility) --- #
+        # --- Environment Parameters --- #
 
-        dt = getattr(self, "time_delta", 1.0)  # s - timestep (should be 0.1s for 10 Hz)
-        g = getattr(self, "g", 9.81)  # m/s² - gravitational acceleration
-        v_min = getattr(self, "v_min", 100.0)  # m/s - minimum airspeed
-        v_max = getattr(self, "v_max", 480.0)  # m/s - maximum airspeed
-        z_max = getattr(self, "z_max", 15.0)  # km - maximum altitude
+        dt = self.time_delta  # s - timestep (should be 0.1s for 10 Hz)
+        g = self.g  # m/s² - gravitational acceleration
+        v_min = self.v_min  # m/s - minimum airspeed
+        v_max = self.v_max  # m/s - maximum airspeed
+        z_max = self.z_max  # km - maximum altitude
 
         # --- State Unpacking --- #
 
@@ -526,11 +549,11 @@ class AeroJAX:
         # Velocity and orientation
         v = state["v"]  # m/s - speed magnitude
         heading = state["heading"]  # rad - horizontal heading
-        flight_path_angle = state.get("flight_path_angle", jnp.zeros_like(x))  # rad - climb angle
+        flight_path_angle = state["flight_path_angle"]  # rad - climb angle
         alive = state["alive"]  # 1.0 if alive, 0.0 if dead
 
         # Previous throttle command for smooth throttle transitions
-        throttle_prev = state.get("thr_cmd", jnp.full_like(x, 0.5))
+        throttle_prev = state["thr_cmd"]
 
         # --- Action Decoding (Setpoints) --- #
 
@@ -750,7 +773,7 @@ class AeroJAX:
             "angle_of_attack": angle_of_attack_next,
             "health": state["health"],
             "alive": alive,
-            "type": state.get("type", jnp.ones_like(alive)),
+            "type": state["type"],
             "tracked": state["tracked"],
             "ail_cmd": aileron_cmd,
             "ele_cmd": elevator_cmd,
@@ -826,16 +849,8 @@ class AeroJAX:
         pitch = state["pitch"]
         alive = state["alive"]
 
-        # Velocity vector (m/s) - backward compatible with older checkpoints
-        if "vx" in state:
-            vx, vy, vz = state["vx"], state["vy"], state["vz"]
-        else:
-            # Reconstruct from speed and angles
-            flight_path_angle = state["flight_path_angle"]
-            v_horizontal = v * jnp.cos(flight_path_angle)
-            vx = v_horizontal * jnp.cos(heading)
-            vy = v_horizontal * jnp.sin(heading)
-            vz = v * jnp.sin(flight_path_angle)
+        # Velocity vector (m/s)
+        vx, vy, vz = state["vx"], state["vy"], state["vz"]
 
         # --- Action Decoding --- #
 
@@ -946,10 +961,7 @@ class AeroJAX:
         # --- Apply gravity bias to velocity direction ---
         # Adds a small downward component each timestep (simulates gravity's effect on trajectory)
         gravity_magnitude = self.gravity_dir_scale * self.g * self.time_delta / v_safe
-        velocity_dir = _normalize(
-            velocity_dir
-            + gravity_magnitude[..., None] * jnp.array([0.0, 0.0, -1.0], dtype=jnp.float32)
-        )
+        velocity_dir = _normalize(velocity_dir + gravity_magnitude[..., None] * self._down_vector)
 
         # --- Enforce flight path angle limits (Part 1) ---
         # Clamp the vertical angle of velocity to prevent unrealistic climbs/dives
@@ -1176,9 +1188,7 @@ class AeroJAX:
         vx_next = alive * vx_next + (1.0 - alive) * vx
         vy_next = alive * vy_next + (1.0 - alive) * vy
         vz_next = alive * vz_next + (1.0 - alive) * vz
-        load_factor_next = alive * load_factor_next + (1.0 - alive) * state.get(
-            "n", jnp.ones_like(alive)
-        )
+        load_factor_next = alive * load_factor_next + (1.0 - alive) * state["n"]
 
         # --- Return Updated State --- #
         return {
@@ -1196,7 +1206,7 @@ class AeroJAX:
             "angle_of_attack": angle_of_attack_next,
             "health": state["health"],
             "alive": alive,
-            "type": state.get("type", jnp.ones_like(alive)),
+            "type": state["type"],
             "tracked": state["tracked"],
             "ail_cmd": aileron_cmd,
             "ele_cmd": elevator_cmd,
@@ -1204,19 +1214,67 @@ class AeroJAX:
             "n": load_factor_next,
         }
 
-    def _step_agent_models(
+    def _step_physics_model(
         self,
-        agent_state: dict,
-        action: jax.Array,
-        per_agent_thrust: float,
-        is_team0: bool,
-        is_team1: bool,
-    ):
-        return jax.lax.cond(
-            (self.heuristic_model_team1 & is_team1) | (self.heuristic_model_team0 & is_team0),
-            lambda _: self._heuristic_step_agents(agent_state, action, per_agent_thrust),
-            lambda _: self._step_agents(agent_state, action, per_agent_thrust),
-            operand=None,
+        agent_states: dict,
+        actions: jax.Array,
+        use_heuristic: bool,
+    ) -> dict:
+        """Step a homogeneous group of agents with one physics model."""
+        if use_heuristic:
+            return self._v_heuristic_step_agents(agent_states, actions, self._per_agent_thrust)
+        return self._v_step_agents(agent_states, actions, self._per_agent_thrust)
+
+    def _step_indexed_physics_model(
+        self,
+        agent_states: dict,
+        actions: jax.Array,
+        team_indices: jax.Array,
+        use_heuristic: bool,
+    ) -> dict:
+        """Step a static subset of agents without vmapping over a per-agent cond."""
+        team_states = jax.tree_util.tree_map(
+            lambda x: jnp.take(x, team_indices, axis=0), agent_states
+        )
+        team_actions = jnp.take(actions, team_indices, axis=0)
+        team_thrust = jnp.take(self._per_agent_thrust, team_indices, axis=0)
+        if use_heuristic:
+            return self._v_heuristic_step_agents(team_states, team_actions, team_thrust)
+        return self._v_step_agents(team_states, team_actions, team_thrust)
+
+    def _step_agent_models(self, agent_states: dict, actions: jax.Array) -> dict:
+        """Step all agents while avoiding vmapped conditionals over physics branches.
+
+        A vmapped ``lax.cond`` can lower to a select-like computation that traces both
+        branches. Dispatching by static team mode keeps homogeneous cases fast and only
+        steps each mixed team with the model it actually uses.
+        """
+        if self.heuristic_model_team0 == self.heuristic_model_team1:
+            return self._step_physics_model(
+                agent_states, actions, use_heuristic=self.heuristic_model_team0
+            )
+
+        team0_next = self._step_indexed_physics_model(
+            agent_states,
+            actions,
+            self._team0_indices,
+            use_heuristic=self.heuristic_model_team0,
+        )
+        team1_next = self._step_indexed_physics_model(
+            agent_states,
+            actions,
+            self._team1_indices,
+            use_heuristic=self.heuristic_model_team1,
+        )
+
+        return jax.tree_util.tree_map(
+            lambda full, t0, t1: full.at[self._team0_indices]
+            .set(t0)
+            .at[self._team1_indices]
+            .set(t1),
+            agent_states,
+            team0_next,
+            team1_next,
         )
 
     # --- Main Environment API --- #
@@ -1245,15 +1303,9 @@ class AeroJAX:
         # --- Pre-process actions --- #
         actions = jnp.clip(actions, -1.0, 1.0)
 
-        # --- Step through individual agent physics models --- #
+        # --- Step through agent physics models --- #
         agent_states, map_state = states
-        agent_states = self._v_step_models(
-            agent_states,
-            actions,
-            self._per_agent_thrust,
-            self._team0_mask,
-            self._team1_mask,
-        )
+        agent_states = self._step_agent_models(agent_states, actions)
 
         num_agents = agent_states["x"].shape[0]
         x = agent_states["x"]
@@ -1292,7 +1344,7 @@ class AeroJAX:
                 waypoint_location_key,
                 shape=(2,),
                 minval=jnp.zeros(2),
-                maxval=jnp.array(self.limits[:2]) - self.waypoint_size,
+                maxval=self._limits_xy - self.waypoint_size,
             )
             new_waypoint_location = jnp.array(
                 [
@@ -1329,10 +1381,9 @@ class AeroJAX:
             & (jnp.abs(dz) < self.collision_altitude)
             & (alive[:, None] == 1)
             & (alive[None, :] == 1)
+            & self._non_self_mask
         )
-        collided = collided.astype(jnp.float32)
-        collided = collided - jnp.diag(jnp.diag(collided))
-        collided = jnp.sum(collided, axis=1) > 0
+        collided = jnp.any(collided, axis=1)
         alive = alive * (1 - collided)
 
         # --- Check obstacle collisions --- #
@@ -1343,8 +1394,7 @@ class AeroJAX:
             & (y[:, None] > boxes[None, :, 1])
             & (y[:, None] < boxes[None, :, 3])
         )
-        hit_box = jnp.sum(hit_box.astype(jnp.float32), axis=1) > 0
-        hit_box = hit_box.astype(jnp.float32)
+        hit_box = jnp.any(hit_box, axis=1).astype(jnp.float32)
         alive = alive * (1 - hit_box)
 
         # --- Check detection and damage --- #
@@ -1360,14 +1410,13 @@ class AeroJAX:
             [cos_pitch * cos_heading, cos_pitch * sin_heading, sin_pitch], axis=-1
         )
 
-        world_up = jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32)
-        world_up = jnp.broadcast_to(world_up, observer_forward.shape)
+        world_up = jnp.broadcast_to(self._world_up, observer_forward.shape)
         observer_right = jnp.cross(world_up, observer_forward)
         observer_right_norm = jnp.linalg.norm(observer_right, axis=-1, keepdims=True)
         observer_right = jnp.where(
             observer_right_norm > 1e-6,
             observer_right / observer_right_norm,
-            jnp.array([1.0, 0.0, 0.0], dtype=jnp.float32),
+            self._right_fallback,
         )
         observer_up = jnp.cross(observer_forward, observer_right)
 
@@ -1616,13 +1665,17 @@ class AeroJAX:
 
         next_states = (agent_states, map_state)
 
-        key = jax.random.split(key, num_agents)
+        distance = jnp.sqrt(jnp.maximum(dist_3d, 0.0))
+        if self.use_stochastic_comm:
+            obs_keys = jax.random.split(key, num_agents)
+        else:
+            obs_keys = jnp.broadcast_to(key, (num_agents, 2))
         obs = self.v_get_observation(
             next_states,
             has_detected,
-            damage_received_per_agent > 0,
-            key,
-            jnp.arange(num_agents),
+            distance,
+            obs_keys,
+            self._agent_indices,
         )
 
         dones = (1 - alive).astype(jnp.bool_)
@@ -1668,20 +1721,16 @@ class AeroJAX:
             rand = jax.random.uniform(rng, shape=rescaled_distance.shape, dtype=jnp.float32)
             communicate = rescaled_distance <= rand
 
-            visible_matrix = (
-                has_detected + jnp.eye(has_detected.shape[0], dtype=jnp.float32)
-            ) * communicate
+            visible_matrix = (has_detected + self._eye_agents) * communicate
         else:
             # Deterministic communication has no range/dropout, but the agent
             # should still only receive detections from itself and live allies.
             allied_observer = (teams[agent_id] == teams[None, :]) & (alive[None, :] > 0)
-            visible_matrix = (
-                has_detected + jnp.eye(has_detected.shape[0], dtype=jnp.float32)
-            ) * allied_observer
+            visible_matrix = (has_detected + self._eye_agents) * allied_observer
 
         return jnp.sum(visible_matrix, axis=1) > 0
 
-    def get_observation(self, states: tuple[dict, dict], has_detected, took_damage, rng, agent_id):
+    def get_observation(self, states: tuple[dict, dict], has_detected, distance, rng, agent_id):
         """Generate observation vector for a single agent.
 
         Constructs the observation in the agent's body frame, including:
@@ -1694,7 +1743,7 @@ class AeroJAX:
         Args:
             states: Tuple of (agent_states, map_state).
             has_detected: Detection matrix of shape (n_agents, n_agents).
-            took_damage: Boolean array indicating which agents took damage this step.
+            distance: Precomputed distances from this agent to every other agent.
             rng: JAX random key for stochastic communication.
             agent_id: Index of the agent to generate observation for.
 
@@ -1702,17 +1751,8 @@ class AeroJAX:
             Observation vector of shape (obs_dim,) in agent's body frame.
         """
         agent_states, map_state = states
-        num_agents = agent_states["x"].shape[0]
-        x = agent_states["x"]
-        y = agent_states["y"]
-        z = agent_states["z"]
         alive = agent_states["alive"]
         teams = self._per_agent_team
-
-        # Get distances from current agent to other agents
-        distance = jnp.sqrt(
-            jnp.square(x[agent_id] - x) + jnp.square(y[agent_id] - y) + jnp.square(z[agent_id] - z)
-        )
 
         # --- Determine comms --- #
         seen = self._get_seen_mask(has_detected, alive, distance, rng, agent_id)
@@ -1720,15 +1760,15 @@ class AeroJAX:
         # --- Sort indices so ego is first and nearest visible agents follow --- #
         # Use the "seen" status to set unseen agents' distances as infinite so
         # they get placed last after sorting
-        ranking = jnp.where(
-            seen,
-            distance,
-            jnp.square(self.limits[0] + self.limits[1] + self.limits[2]) + 1,
-        )
-        # Ensure that the current ego agent gets placed first after sorting
-        ranking = jnp.where(jnp.arange(num_agents) == agent_id, -1, ranking)
-        # Sort agent rankings; order is ego -> seen agents by order of distance -> unseen agents
-        sorted_indices = jnp.argsort(ranking).flatten()
+        ranking = jnp.where(seen, distance, self._far_distance)
+        # Ensure that the current ego agent gets placed first after sorting. Add a
+        # tiny static index tie-breaker for deterministic ordering.
+        ranking = jnp.where(self._agent_indices == agent_id, -1.0, ranking)
+        ranking = ranking + self._agent_indices.astype(jnp.float32) * jnp.finfo(jnp.float32).eps
+        # Sort agent rankings and keep only the observation slots. Slicing the
+        # sorted result preserves the previous argsort ordering while avoiding
+        # downstream gathers over agents that cannot fit in the observation.
+        sorted_indices = jnp.argsort(ranking)[: self.max_agent_in_vec_obs]
 
         # --- Build relative features --- #
         relative_team = (teams == teams[agent_id]).astype(jnp.float32)
@@ -1751,8 +1791,7 @@ class AeroJAX:
             [cos_pitch * cos_heading, cos_pitch * sin_heading, sin_pitch],
             dtype=jnp.float32,
         )
-        world_up = jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32)
-        right_horizontal = jnp.cross(world_up, forward)
+        right_horizontal = jnp.cross(self._world_up, forward)
         right_horizontal_norm = jnp.linalg.norm(right_horizontal)
         right_horizontal = jnp.where(
             right_horizontal_norm > 1e-6,
@@ -1784,44 +1823,32 @@ class AeroJAX:
         relative_v = relative_v.at[agent_id].set(agent_states["v"][agent_id])
 
         # --- Build observation vector for detected agents --- #
-        # Binary flag indicating whether agent is detected/known
-        seen_obs = seen[sorted_indices][: self.max_agent_in_vec_obs][..., None]
-        # Binary flag indicating whether detected agent is on same team
-        relative_team_obs = (seen * relative_team)[sorted_indices][: self.max_agent_in_vec_obs][
-            ..., None
-        ]
-        x_pos_obs = (seen * relative_x)[sorted_indices][: self.max_agent_in_vec_obs][
-            ..., None
-        ] / self.limits[0]
-        y_pos_obs = (seen * relative_y)[sorted_indices][: self.max_agent_in_vec_obs][
-            ..., None
-        ] / self.limits[1]
-        z_pos_obs = (seen * relative_z)[sorted_indices][: self.max_agent_in_vec_obs][
-            ..., None
-        ] / self.limits[2]
+        selected_seen = seen[sorted_indices].astype(jnp.float32)
+        selected_relative_team = relative_team[sorted_indices]
+        selected_relative_x = relative_x[sorted_indices]
+        selected_relative_y = relative_y[sorted_indices]
+        selected_relative_z = relative_z[sorted_indices]
+        selected_relative_heading = relative_heading[sorted_indices]
+        selected_relative_v = relative_v[sorted_indices]
+        selected_health = agent_states["health"][sorted_indices]
+        selected_max_health = self._per_agent_max_health[sorted_indices]
 
-        absolute_heading_obs = (seen * relative_heading)[sorted_indices[0:1]] / jnp.pi
-        relative_heading_obs = (seen * relative_heading)[sorted_indices[1:]] / jnp.pi
-        heading_obs = jnp.concatenate([absolute_heading_obs, relative_heading_obs])[
-            : self.max_agent_in_vec_obs
-        ][..., None]
+        seen_obs = selected_seen[..., None]
+        relative_team_obs = (selected_seen * selected_relative_team)[..., None]
+        x_pos_obs = (selected_seen * selected_relative_x)[..., None] / self.limits[0]
+        y_pos_obs = (selected_seen * selected_relative_y)[..., None] / self.limits[1]
+        z_pos_obs = (selected_seen * selected_relative_z)[..., None] / self.limits[2]
 
-        absolute_speed_obs = ((seen * relative_v)[sorted_indices[0:1]] - self.v_min) / (
-            self.v_max - self.v_min
+        heading_obs = (selected_seen * selected_relative_heading / jnp.pi)[..., None]
+
+        speed_values = selected_seen * selected_relative_v / (self.v_max - self.v_min)
+        speed_values = speed_values.at[0].set(
+            (selected_seen[0] * selected_relative_v[0] - self.v_min) / (self.v_max - self.v_min)
         )
-        relative_speed_obs = ((seen * relative_v)[sorted_indices[1:]]) / (self.v_max - self.v_min)
-        speed_obs = jnp.concatenate([absolute_speed_obs, relative_speed_obs])[
-            : self.max_agent_in_vec_obs
-        ][..., None]
+        speed_obs = speed_values[..., None]
 
-        health_obs = (seen * agent_states["health"])[sorted_indices][: self.max_agent_in_vec_obs][
-            ..., None
-        ] / self._per_agent_max_health[sorted_indices][: self.max_agent_in_vec_obs][..., None]
-
-        agent_type_obs = (
-            seen[..., None]
-            * jax.nn.one_hot(agent_states["type"], num_classes=self._num_agent_types)
-        )[sorted_indices][: self.max_agent_in_vec_obs]
+        health_obs = (selected_seen * selected_health)[..., None] / selected_max_health[..., None]
+        agent_type_obs = selected_seen[..., None] * self._agent_type_one_hot[sorted_indices]
 
         vector_obs = jnp.concatenate(
             [
@@ -1864,32 +1891,14 @@ class AeroJAX:
                     agent_states["y"][agent_id],
                 ]
             )
-            wp_normalizer_div = jnp.array(
-                [
-                    self.limits[0],
-                    self.limits[1],
-                    self.limits[0],
-                    self.limits[1],
-                ]
-            )
             relative_waypoint_loc = (
                 map_state["waypoint_location"] - wp_normalizer_sub
-            ) / wp_normalizer_div
+            ) / self._waypoint_normalizer
             additional_obs.append(relative_waypoint_loc.flatten())
             additional_obs.append(jnp.array([map_state["waypoint_enabled"]]))
         if self._maps_names != "empty":
             boxes = self._maps["boxes"][map_state["map_idx"]]
-            box_normalizer_div = jnp.array(
-                [
-                    [
-                        self.limits[0],
-                        self.limits[1],
-                        self.limits[0],
-                        self.limits[1],
-                    ]
-                ]
-            )
-            boxes = boxes / jnp.expand_dims(box_normalizer_div, axis=0)
+            boxes = boxes / self._box_normalizer
             additional_obs.append(boxes.flatten())
         if len(additional_obs) > 0:
             vector_obs = jnp.concatenate([vector_obs] + additional_obs)
@@ -1924,7 +1933,7 @@ class AeroJAX:
         teams = self._per_agent_team
 
         meta = {
-            "agent_id": jnp.arange(x.shape[0], dtype=jnp.int32),
+            "agent_id": self._agent_indices,
             "team": teams.astype(jnp.uint8),
             "alive": alive.astype(jnp.uint8),
             "x": x.astype(jnp.float32),
@@ -2101,14 +2110,12 @@ class AeroJAX:
                 y[:, None] - y[None, :]
             )
             z_distance = jnp.abs(z[:, None] - z[None, :])
-            agent_collision_matrix = (xy_distance_sq < effective_radius_sq) & (
-                z_distance < self.collision_altitude + safety_margin
+            agent_collision_matrix = (
+                (xy_distance_sq < effective_radius_sq)
+                & (z_distance < self.collision_altitude + safety_margin)
+                & self._non_self_mask
             )
-            agent_collision_matrix = agent_collision_matrix.astype(jnp.float32)
-            agent_collision_matrix = agent_collision_matrix - jnp.diag(
-                jnp.diag(agent_collision_matrix)
-            )  # Remove self
-            agent_collided = jnp.sum(agent_collision_matrix, axis=1) > 0
+            agent_collided = jnp.any(agent_collision_matrix, axis=1)
 
             # Check for agent-obstacle collisions
             boxes = self._maps["boxes"][map_state["map_idx"]]
@@ -2118,7 +2125,7 @@ class AeroJAX:
                 & (y[:, None] > boxes[None, :, 1] - safety_margin)
                 & (y[:, None] < boxes[None, :, 3] + safety_margin)
             )
-            obstacle_collided = jnp.sum(obstacle_collision.astype(jnp.float32), axis=1) > 0
+            obstacle_collided = jnp.any(obstacle_collision, axis=1)
 
             # Resample any agent in collision
             need_to_resample = agent_collided | obstacle_collided
@@ -2215,13 +2222,20 @@ class AeroJAX:
 
         state = (agent_state, map_state)
 
-        key = jax.random.split(key, x.shape[0])
+        dx = x[:, None] - x[None, :]
+        dy = y[:, None] - y[None, :]
+        dz = z[:, None] - z[None, :]
+        distance = jnp.sqrt(jnp.maximum(dx * dx + dy * dy + dz * dz, 0.0))
+        if self.use_stochastic_comm:
+            obs_keys = jax.random.split(key, x.shape[0])
+        else:
+            obs_keys = jnp.broadcast_to(key, (x.shape[0], 2))
         obs = self.v_get_observation(
             state,
             jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32),
-            jnp.zeros(self.n_agents, dtype=jnp.float32),
-            key,
-            jnp.arange(x.shape[0]),
+            distance,
+            obs_keys,
+            self._agent_indices,
         )
 
         return obs, state
@@ -2245,14 +2259,14 @@ class AeroJAX:
                 - reset_states: State tuple with done episodes reset
         """
         batch_size = ep_dones.shape[0]
-        rng_key = jax.random.split(rng_key, batch_size)
-        new_obs, new_states = self.v_reset(rng_key)
+        reset_keys = jax.random.split(rng_key, batch_size)
+        new_obs, new_states = self.v_reset(reset_keys)
 
         reset_states = jax.tree_util.tree_map(
-            lambda x, y: jnp.where(
-                ep_dones.reshape(*([batch_size] + [1] * (x.ndim - 1))),
-                x,
-                y,
+            lambda new, old: jnp.where(
+                ep_dones.reshape(*([batch_size] + [1] * (old.ndim - 1))),
+                new,
+                old,
             ),
             new_states,
             states,
