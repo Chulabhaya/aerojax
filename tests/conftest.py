@@ -19,8 +19,8 @@ if "chex" not in sys.modules:
         sys.modules["chex"] = chex_stub
 
 
-import pytest
 import jax
+import pytest
 
 
 @pytest.fixture

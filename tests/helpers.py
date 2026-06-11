@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import numpy as np
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from aerojax import AeroJAX
 
@@ -135,5 +135,5 @@ def assert_tree_allclose(a, b, *, atol: float = 1e-6) -> None:
     leaves_a = jax.tree_util.tree_leaves(a)
     leaves_b = jax.tree_util.tree_leaves(b)
     assert len(leaves_a) == len(leaves_b)
-    for left, right in zip(leaves_a, leaves_b):
+    for left, right in zip(leaves_a, leaves_b, strict=False):
         np.testing.assert_allclose(np.asarray(left), np.asarray(right), atol=atol)

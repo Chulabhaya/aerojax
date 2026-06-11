@@ -4,7 +4,6 @@ This module provides lightweight implementations of Box and Discrete spaces
 compatible with JAX's functional programming paradigm.
 """
 
-from typing import Tuple
 
 import jax
 import jax.numpy as jnp
@@ -38,7 +37,7 @@ class Box:
         self.high = high
 
     @property
-    def shape(self) -> Tuple[int, ...]:
+    def shape(self) -> tuple[int, ...]:
         """Get the shape of the space.
 
         Returns:
@@ -89,7 +88,7 @@ class Discrete:
         self.n = n
 
     @property
-    def shape(self) -> Tuple:
+    def shape(self) -> tuple:
         """Get the shape of the space.
 
         Returns:

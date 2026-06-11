@@ -7,9 +7,8 @@ model-dispatch contracts for mixed learned/heuristic teams.
 
 from __future__ import annotations
 
-import numpy as np
-import jax
 import jax.numpy as jnp
+import numpy as np
 
 from aerojax.aerojax_env import _normalize, _wrap_pi
 from tests.helpers import make_env, make_state
