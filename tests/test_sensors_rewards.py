@@ -56,9 +56,7 @@ def test_enemy_behind_view_cone_is_not_detected_without_ally_comm():
         heading=[0.0, 0.0],
     )
 
-    obs, _, _, _, _ = env.step(
-        state, jnp.zeros((2, 3), dtype=jnp.float32), jax.random.PRNGKey(2)
-    )
+    obs, _, _, _, _ = env.step(state, jnp.zeros((2, 3), dtype=jnp.float32), jax.random.PRNGKey(2))
 
     rows_agent0 = agent_feature_rows(env, obs[0])
     rows_agent1 = agent_feature_rows(env, obs[1])

@@ -46,4 +46,3 @@ def test_scenario_builder_remaps_arbitrary_type_ids_to_dense_one_hot_indices():
 
     assert env._num_agent_types == 2
     assert jnp.array_equal(env._per_agent_type, jnp.array([0, 1, 0], dtype=jnp.int32))
-

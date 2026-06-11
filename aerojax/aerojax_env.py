@@ -200,15 +200,9 @@ class AeroJAX:
 
         # --- Weapon and Damage Parameters --- #
         self.damage_cone_depth = jnp.square(damage_cone_depth)
-        self.damage_range_sq = (
-            self.damage_cone_depth * (self._per_agent_damage_range**2)
-        )[None, :]
-        self.damage_cone_horizontal_angle = jnp.clip(
-            damage_cone_horizontal_angle, 0.0, jnp.pi
-        )
-        self.damage_cone_vertical_angle = jnp.clip(
-            damage_cone_vertical_angle, 0.0, 0.5 * jnp.pi
-        )
+        self.damage_range_sq = (self.damage_cone_depth * (self._per_agent_damage_range**2))[None, :]
+        self.damage_cone_horizontal_angle = jnp.clip(damage_cone_horizontal_angle, 0.0, jnp.pi)
+        self.damage_cone_vertical_angle = jnp.clip(damage_cone_vertical_angle, 0.0, 0.5 * jnp.pi)
         self.damage_per_second = damage_per_second
         self.min_tracking_time = min_tracking_time
         self.max_tracking_time = max_tracking_time
@@ -298,12 +292,8 @@ class AeroJAX:
         # Angular limits
         self.roll_max = jnp.deg2rad(180.0)  # rad - maximum roll angle
         self.roll_min = jnp.deg2rad(-180.0)  # rad - minimum roll angle
-        self.flight_path_angle_max = jnp.deg2rad(
-            60.0
-        )  # rad - maximum flight path angle
-        self.flight_path_angle_min = jnp.deg2rad(
-            -60.0
-        )  # rad - minimum flight path angle
+        self.flight_path_angle_max = jnp.deg2rad(60.0)  # rad - maximum flight path angle
+        self.flight_path_angle_min = jnp.deg2rad(-60.0)  # rad - minimum flight path angle
 
         # Angle of attack limits
         self.angle_of_attack_max = jnp.deg2rad(25.0)  # rad - maximum AoA
@@ -335,9 +325,7 @@ class AeroJAX:
         self.roll_cmd_max = jnp.deg2rad(80.0)  # rad - max commanded bank angle
         self.pitch_cmd_max = jnp.deg2rad(40.0)  # rad - max commanded pitch angle (nose)
         # Rate-command limits for 10 Hz control (absolute rate commands)
-        self.roll_rate_max = jnp.deg2rad(
-            240.0
-        )  # rad/s - max roll rate command (~240 deg/s)
+        self.roll_rate_max = jnp.deg2rad(240.0)  # rad/s - max roll rate command (~240 deg/s)
         self.angle_of_attack_rate_max = jnp.deg2rad(
             120.0
         )  # rad/s - max angle_of_attack rate command (~120 deg/s)
@@ -378,8 +366,7 @@ class AeroJAX:
 
         # --- Observation Space Configuration --- #
         self.obs_var_shared_count = (
-            8 * self.max_agent_in_vec_obs
-            + self._num_agent_types * self.max_agent_in_vec_obs
+            8 * self.max_agent_in_vec_obs + self._num_agent_types * self.max_agent_in_vec_obs
         )
         self.obs_var_ego_count = 4
         if self.enable_waypoints:
@@ -417,12 +404,8 @@ class AeroJAX:
         # --- Initialize vectorized helper functions --- #
         self.v_step = jax.vmap(self.step)
         self.v_reset = jax.vmap(self.reset)
-        self.v_set_aux_reward_factor = jax.vmap(
-            self.set_aux_reward_factor, in_axes=(0, None)
-        )
-        self.v_get_observation = jax.vmap(
-            self.get_observation, in_axes=(None, None, None, 0, 0)
-        )
+        self.v_set_aux_reward_factor = jax.vmap(self.set_aux_reward_factor, in_axes=(0, None))
+        self.v_get_observation = jax.vmap(self.get_observation, in_axes=(None, None, None, 0, 0))
         self._v_step_models = jax.vmap(self._step_agent_models, in_axes=(0, 0, 0, 0, 0))
 
     # --- Properties and Configuration Methods --- #
@@ -539,9 +522,7 @@ class AeroJAX:
         # Velocity and orientation
         v = state["v"]  # m/s - speed magnitude
         heading = state["heading"]  # rad - horizontal heading
-        flight_path_angle = state.get(
-            "flight_path_angle", jnp.zeros_like(x)
-        )  # rad - climb angle
+        flight_path_angle = state.get("flight_path_angle", jnp.zeros_like(x))  # rad - climb angle
         alive = state["alive"]  # 1.0 if alive, 0.0 if dead
 
         # Previous throttle command for smooth throttle transitions
@@ -586,9 +567,7 @@ class AeroJAX:
 
         altitude_gain = jnp.asarray(1.6)  # 1/s - proportional gain for altitude error
         max_climb_rate_kms = jnp.asarray(0.08)  # km/s ≈ 80 m/s - maximum vertical speed
-        flight_path_time_constant = jnp.asarray(
-            0.9
-        )  # s - first-order lag time constant
+        flight_path_time_constant = jnp.asarray(0.9)  # s - first-order lag time constant
 
         # Stage 1: Altitude error → Desired climb rate
         # w = dz/dt (vertical velocity)
@@ -600,12 +579,8 @@ class AeroJAX:
         # Apply kinematic constraint: climb rate cannot exceed what's achievable at current speed
         # w = V·sin(γ), so γ_max determines w_max
         # Use a safety factor (0.90) to keep within comfortable flight path angle limits
-        v_safe = jnp.maximum(
-            v, 150.0
-        )  # Minimum speed for flight path angle calculation
-        flight_path_angle_limit = (
-            0.90 * self.flight_path_angle_max
-        )  # rad - conservative limit
+        v_safe = jnp.maximum(v, 150.0)  # Minimum speed for flight path angle calculation
+        flight_path_angle_limit = 0.90 * self.flight_path_angle_max  # rad - conservative limit
         max_achievable_climb_kms = (v_safe * jnp.tan(flight_path_angle_limit)) / 1000.0
         climb_rate_desired_kms = jnp.clip(
             climb_rate_desired_kms, -max_achievable_climb_kms, +max_achievable_climb_kms
@@ -618,20 +593,17 @@ class AeroJAX:
 
         # Apply first-order lag filter for smooth transitions
         # Using exponential blend: α = 1 - exp(-dt/τ) for proper time-constant behavior
-        flight_path_blend = 1.0 - jnp.exp(
-            -dt / jnp.maximum(flight_path_time_constant, 1e-6)
-        )
+        flight_path_blend = 1.0 - jnp.exp(-dt / jnp.maximum(flight_path_time_constant, 1e-6))
         flight_path_angle_next = jnp.clip(
-            flight_path_angle
-            + flight_path_blend * (flight_path_angle_desired - flight_path_angle),
+            flight_path_angle + flight_path_blend * (flight_path_angle_desired - flight_path_angle),
             self.flight_path_angle_min,
             self.flight_path_angle_max,
         )
 
         # Compute flight path angle rate (needed for load factor calculation)
-        flight_path_angle_rate = (
-            flight_path_angle_next - flight_path_angle
-        ) / jnp.maximum(dt, 1e-6)
+        flight_path_angle_rate = (flight_path_angle_next - flight_path_angle) / jnp.maximum(
+            dt, 1e-6
+        )
 
         # --- Speed Controller (First-Order Tracking with Gravity Compensation) --- #
         # Exponentially converge to target speed while accounting for gravity effects
@@ -667,19 +639,13 @@ class AeroJAX:
         V_safe = jnp.maximum(v_next, 1.0)  # Avoid division by zero
 
         # Vertical acceleration component (in g's, excluding gravity)
-        accel_z_component = (
-            jnp.cos(flight_path_angle_next) + (V_safe / g) * flight_path_angle_rate
-        )
+        accel_z_component = jnp.cos(flight_path_angle_next) + (V_safe / g) * flight_path_angle_rate
 
         # Lateral acceleration component (in g's) from turn rate
-        accel_y_component = (
-            V_safe * jnp.cos(flight_path_angle_next) / g
-        ) * heading_rate_cmd
+        accel_y_component = (V_safe * jnp.cos(flight_path_angle_next) / g) * heading_rate_cmd
 
         # Total load factor (Pythagorean combination)
-        load_factor = jnp.clip(
-            jnp.sqrt(accel_z_component**2 + accel_y_component**2), 0.1, 12.0
-        )
+        load_factor = jnp.clip(jnp.sqrt(accel_z_component**2 + accel_y_component**2), 0.1, 12.0)
 
         # Bank angle (roll) from lateral vs vertical acceleration
         roll_angle = jnp.arctan2(accel_y_component, accel_z_component)
@@ -905,9 +871,7 @@ class AeroJAX:
 
         # Parasitic drag (m/s²)
         # Always-on aerodynamic resistance, increases with speed above v_min
-        parasitic_drag_acceleration = self.parasitic_drag * jnp.maximum(
-            v - self.v_min, 0.0
-        )
+        parasitic_drag_acceleration = self.parasitic_drag * jnp.maximum(v - self.v_min, 0.0)
 
         # Induced drag from maneuvering (m/s²)
         # High-G turns bleed energy proportional to load factor above 1g
@@ -937,9 +901,7 @@ class AeroJAX:
             - induced_drag_acceleration
             + gravity_acceleration
         )
-        v_next = jnp.clip(
-            v + total_acceleration * self.time_delta, self.v_min, self.v_max
-        )
+        v_next = jnp.clip(v + total_acceleration * self.time_delta, self.v_min, self.v_max)
 
         # --- Heading Dynamics (Yaw from Coordinated Turn) --- #
         # Arcade approximation: heading rate from bank angle (coordinated turn)
@@ -982,8 +944,7 @@ class AeroJAX:
         gravity_magnitude = self.gravity_dir_scale * self.g * self.time_delta / v_safe
         velocity_dir = _normalize(
             velocity_dir
-            + gravity_magnitude[..., None]
-            * jnp.array([0.0, 0.0, -1.0], dtype=jnp.float32)
+            + gravity_magnitude[..., None] * jnp.array([0.0, 0.0, -1.0], dtype=jnp.float32)
         )
 
         # --- Enforce flight path angle limits (Part 1) ---
@@ -994,9 +955,7 @@ class AeroJAX:
             jnp.arctan2(velocity_dir[..., 1], velocity_dir[..., 0]),
             heading_next,
         )
-        flight_path_angle_unclamped = jnp.arcsin(
-            jnp.clip(velocity_dir[..., 2], -1.0, 1.0)
-        )
+        flight_path_angle_unclamped = jnp.arcsin(jnp.clip(velocity_dir[..., 2], -1.0, 1.0))
         flight_path_angle_clamped = jnp.clip(
             flight_path_angle_unclamped,
             self.flight_path_angle_min,
@@ -1060,46 +1019,31 @@ class AeroJAX:
         # Velocity gradually aligns with nose direction (simulates aerodynamic forces)
         # Uses exponential blend for smooth, dt-consistent behavior
         alignment_blend = 1.0 - jnp.exp(-self.align_rate * self.time_delta)
-        velocity_dir = _normalize(
-            velocity_dir + alignment_blend * (forward_vector - velocity_dir)
-        )
+        velocity_dir = _normalize(velocity_dir + alignment_blend * (forward_vector - velocity_dir))
 
         # --- Misalignment Clamping (Prevent Excessive Divergence) --- #
         # Limit the angle between nose and velocity to max_nose_vel_angle
         # Uses spherical linear interpolation (SLERP) only when needed
 
-        dot_product = jnp.clip(
-            jnp.sum(forward_vector * velocity_dir, axis=-1), -1.0, 1.0
-        )
+        dot_product = jnp.clip(jnp.sum(forward_vector * velocity_dir, axis=-1), -1.0, 1.0)
         misalignment_angle = jnp.arccos(dot_product)
         max_allowed_angle = self.max_nose_vel_angle
 
         needs_clamping = misalignment_angle > max_allowed_angle
 
         # SLERP calculation (only applied if needed)
-        misalignment_safe = jnp.maximum(
-            misalignment_angle, 1e-6
-        )  # Avoid singularity at 0
+        misalignment_safe = jnp.maximum(misalignment_angle, 1e-6)  # Avoid singularity at 0
         sin_misalignment = jnp.sin(misalignment_safe)
 
         # Interpolation weights for SLERP
-        fraction = (
-            max_allowed_angle / misalignment_safe
-        )  # Ratio of allowed/actual angle
-        weight_nose = jnp.sin((1.0 - fraction) * misalignment_safe) / (
-            sin_misalignment + 1e-8
-        )
-        weight_velocity = jnp.sin(fraction * misalignment_safe) / (
-            sin_misalignment + 1e-8
-        )
+        fraction = max_allowed_angle / misalignment_safe  # Ratio of allowed/actual angle
+        weight_nose = jnp.sin((1.0 - fraction) * misalignment_safe) / (sin_misalignment + 1e-8)
+        weight_velocity = jnp.sin(fraction * misalignment_safe) / (sin_misalignment + 1e-8)
         velocity_dir_clamped = _normalize(
-            weight_nose[..., None] * forward_vector
-            + weight_velocity[..., None] * velocity_dir
+            weight_nose[..., None] * forward_vector + weight_velocity[..., None] * velocity_dir
         )
 
-        velocity_dir = jnp.where(
-            needs_clamping[..., None], velocity_dir_clamped, velocity_dir
-        )
+        velocity_dir = jnp.where(needs_clamping[..., None], velocity_dir_clamped, velocity_dir)
 
         # --- Re-enforce Flight Path Angle Limits (Part 2) --- #
         # After alignment/clamping, re-apply flight path limits to maintain consistency
@@ -1110,9 +1054,7 @@ class AeroJAX:
             jnp.arctan2(velocity_dir[..., 1], velocity_dir[..., 0]),
             heading_next,
         )
-        flight_path_angle_unclamped2 = jnp.arcsin(
-            jnp.clip(velocity_dir[..., 2], -1.0, 1.0)
-        )
+        flight_path_angle_unclamped2 = jnp.arcsin(jnp.clip(velocity_dir[..., 2], -1.0, 1.0))
         flight_path_angle_clamped2 = jnp.clip(
             flight_path_angle_unclamped2,
             self.flight_path_angle_min,
@@ -1144,10 +1086,7 @@ class AeroJAX:
         heading_track_blend = 1.0 - jnp.exp(-self.hdg_track_rate * self.time_delta)
         heading_next = jnp.where(
             velocity_horizontal_norm2 > 1e-6,
-            _wrap_pi(
-                heading_next
-                + heading_track_blend * _wrap_pi(velocity_track2 - heading_next)
-            ),
+            _wrap_pi(heading_next + heading_track_blend * _wrap_pi(velocity_track2 - heading_next)),
             heading_next,
         )
 
@@ -1177,9 +1116,9 @@ class AeroJAX:
         sin_misalignment_final = jnp.sin(misalignment_safe_final)
 
         fraction_final = max_allowed_angle / misalignment_safe_final
-        weight_nose_final = jnp.sin(
-            (1.0 - fraction_final) * misalignment_safe_final
-        ) / (sin_misalignment_final + 1e-8)
+        weight_nose_final = jnp.sin((1.0 - fraction_final) * misalignment_safe_final) / (
+            sin_misalignment_final + 1e-8
+        )
         weight_velocity_final = jnp.sin(fraction_final * misalignment_safe_final) / (
             sin_misalignment_final + 1e-8
         )
@@ -1270,20 +1209,15 @@ class AeroJAX:
         is_team1: bool,
     ):
         return jax.lax.cond(
-            (self.heuristic_model_team1 & is_team1)
-            | (self.heuristic_model_team0 & is_team0),
-            lambda _: self._heuristic_step_agents(
-                agent_state, action, per_agent_thrust
-            ),
+            (self.heuristic_model_team1 & is_team1) | (self.heuristic_model_team0 & is_team0),
+            lambda _: self._heuristic_step_agents(agent_state, action, per_agent_thrust),
             lambda _: self._step_agents(agent_state, action, per_agent_thrust),
             operand=None,
         )
 
     # --- Main Environment API --- #
 
-    def step(
-        self, states: tuple[dict, dict], actions: jax.Array | int, key: chex.PRNGKey
-    ):
+    def step(self, states: tuple[dict, dict], actions: jax.Array | int, key: chex.PRNGKey):
         """Execute one timestep of the environment dynamics.
 
         This method advances the environment by one timestep, updating agent physics,
@@ -1342,13 +1276,11 @@ class AeroJAX:
                 & (y <= waypoint_location[3])
             )
 
-            key, waypoint_time_key, waypoint_location_key, waypoint_appear_key = (
-                jax.random.split(key, 4)
+            key, waypoint_time_key, waypoint_location_key, waypoint_appear_key = jax.random.split(
+                key, 4
             )
             waypoint_enabled = waypoint_enabled - self.time_delta
-            waypoint_enabled = (jnp.sum(hit_waypoint) == 0).astype(
-                jnp.float32
-            ) * waypoint_enabled
+            waypoint_enabled = (jnp.sum(hit_waypoint) == 0).astype(jnp.float32) * waypoint_enabled
             waypoint_appear = (waypoint_enabled <= 0) & (
                 jax.random.uniform(waypoint_appear_key) < 0.05
             )
@@ -1366,12 +1298,9 @@ class AeroJAX:
                     new_waypoint_location[1] + self.waypoint_size,
                 ]
             )
-            new_waypoint_time = jax.random.uniform(
-                waypoint_time_key, minval=50, maxval=100
-            )
+            new_waypoint_time = jax.random.uniform(waypoint_time_key, minval=50, maxval=100)
             waypoint_location = (
-                waypoint_appear * new_waypoint_location
-                + (1 - waypoint_appear) * waypoint_location
+                waypoint_appear * new_waypoint_location + (1 - waypoint_appear) * waypoint_location
             )
             waypoint_enabled = jnp.maximum(waypoint_enabled, 0)
             waypoint_enabled = waypoint_enabled + waypoint_appear * new_waypoint_time
@@ -1466,9 +1395,7 @@ class AeroJAX:
         pitch_error = jnp.arctan2(
             los_up,
             jnp.maximum(
-                jnp.sqrt(
-                    jnp.maximum(0.0, los_forward * los_forward + los_right * los_right)
-                ),
+                jnp.sqrt(jnp.maximum(0.0, los_forward * los_forward + los_right * los_right)),
                 1e-6,
             ),
         )
@@ -1477,9 +1404,9 @@ class AeroJAX:
         in_view_cone = (jnp.abs(yaw_error) <= self.cone_horizontal_angle / 2) & (
             jnp.abs(pitch_error) <= self.cone_vertical_angle / 2
         )
-        in_damage_cone = (
-            jnp.abs(yaw_error) <= self.damage_cone_horizontal_angle / 2
-        ) & (jnp.abs(pitch_error) <= self.damage_cone_vertical_angle / 2)
+        in_damage_cone = (jnp.abs(yaw_error) <= self.damage_cone_horizontal_angle / 2) & (
+            jnp.abs(pitch_error) <= self.damage_cone_vertical_angle / 2
+        )
 
         # Normalized distance scores: 0 = at sensor/weapon, 1 = at max range
         distance_ratio_view = dist_3d / self.view_range_sq
@@ -1488,9 +1415,7 @@ class AeroJAX:
         if self.use_stochastic_obs:
             # Probabilistic detection: closer targets more likely to be detected
             # Targets outside cone get score > 1.0 (guaranteed miss)
-            detection_probability = (
-                jnp.clip(distance_ratio_view, 0.0, 1.0) + (~in_view_cone) * 1.1
-            )
+            detection_probability = jnp.clip(distance_ratio_view, 0.0, 1.0) + (~in_view_cone) * 1.1
             key, stochastic_detection_key = jax.random.split(key)
             random_threshold = jax.random.uniform(
                 stochastic_detection_key, shape=detection_probability.shape
@@ -1507,9 +1432,7 @@ class AeroJAX:
         # Check weapon engagement conditions
         can_shoot_target = (distance_ratio_damage <= 1.0) & in_damage_cone
         can_detect = (
-            (teams[:, None] != teams[None, :])
-            & (alive[:, None] == 1)
-            & (alive[None, :] == 1)
+            (teams[:, None] != teams[None, :]) & (alive[:, None] == 1) & (alive[None, :] == 1)
         )
         has_detected = can_detect & (very_close | stochastic_detected)
 
@@ -1556,9 +1479,7 @@ class AeroJAX:
         if self.episode_ends_one_team_dead:
             episode_done = episode_done | (alive_team0 == 0) | (alive_team1 == 0)
         if self.max_episode_length is not None:
-            episode_done = episode_done | (
-                map_state["episode_length"] >= self.max_episode_length
-            )
+            episode_done = episode_done | (map_state["episode_length"] >= self.max_episode_length)
 
         reward_info = {
             "reward_game_won": jnp.zeros((num_agents,)),
@@ -1584,22 +1505,14 @@ class AeroJAX:
                 * (teams == 0)
                 * alive
                 / (alive_team0 + 1)
-                - (alive_team1 - alive_team1_pre)
-                * (teams == 0)
-                * alive
-                / (alive_team0 + 1)
-                - (alive_team0 - alive_team0_pre)
-                * (teams == 1)
-                * alive
-                / (alive_team1 + 1)
+                - (alive_team1 - alive_team1_pre) * (teams == 0) * alive / (alive_team0 + 1)
+                - (alive_team0 - alive_team0_pre) * (teams == 1) * alive / (alive_team1 + 1)
                 + (alive_team1 - alive_team1_pre)  #  * 0.5
                 * (teams == 1)
                 * alive
                 / (alive_team1 + 1)
             )
-            reward = (
-                reward + self.reward_defeat_one_opponent * reward_defeat_one_opponent
-            )
+            reward = reward + self.reward_defeat_one_opponent * reward_defeat_one_opponent
             reward_info["reward_defeat_one_opponent"] = (
                 self.reward_defeat_one_opponent * reward_defeat_one_opponent
             )
@@ -1656,15 +1569,12 @@ class AeroJAX:
             )
 
         # Positive reward for winning the game (weighted by number of agents alive)
-        game_won_reward = (alive_team1 == 0) * (teams == 0) * alive + (
-            alive_team0 == 0
-        ) * (teams == 1) * alive
+        game_won_reward = (alive_team1 == 0) * (teams == 0) * alive + (alive_team0 == 0) * (
+            teams == 1
+        ) * alive
         # Enable curriculum learning by scaling the auxiliary reward
         # if aux factor is set to zero only the end of the winning of the game will give a reward
-        reward = (
-            map_state["aux_rewards_factor"] * reward
-            + self.reward_game_won * game_won_reward
-        )
+        reward = map_state["aux_rewards_factor"] * reward + self.reward_game_won * game_won_reward
         reward_info["reward_game_won"] = self.reward_game_won * game_won_reward
 
         # normalize reward to number of agents. Make the reward in a similar level for different number of agents
@@ -1746,9 +1656,7 @@ class AeroJAX:
 
             # Dead and enemy agents are out of communication range (their distance is always > rand).
             rescaled_distance = (
-                rescaled_distance
-                + (1 - alive[None, :]) * 2
-                + (teams[agent_id] != teams[None, :])
+                rescaled_distance + (1 - alive[None, :]) * 2 + (teams[agent_id] != teams[None, :])
             )
             rand = jax.random.uniform(rng, shape=rescaled_distance.shape, dtype=jnp.float32)
             communicate = rescaled_distance <= rand
@@ -1766,9 +1674,7 @@ class AeroJAX:
 
         return jnp.sum(visible_matrix, axis=1) > 0
 
-    def get_observation(
-        self, states: tuple[dict, dict], has_detected, took_damage, rng, agent_id
-    ):
+    def get_observation(self, states: tuple[dict, dict], has_detected, took_damage, rng, agent_id):
         """Generate observation vector for a single agent.
 
         Constructs the observation in the agent's body frame, including:
@@ -1798,9 +1704,7 @@ class AeroJAX:
 
         # Get distances from current agent to other agents
         distance = jnp.sqrt(
-            jnp.square(x[agent_id] - x)
-            + jnp.square(y[agent_id] - y)
-            + jnp.square(z[agent_id] - z)
+            jnp.square(x[agent_id] - x) + jnp.square(y[agent_id] - y) + jnp.square(z[agent_id] - z)
         )
 
         # --- Determine comms --- #
@@ -1845,9 +1749,7 @@ class AeroJAX:
         right_horizontal = jnp.where(
             right_horizontal_norm > 1e-6,
             right_horizontal / right_horizontal_norm,
-            jnp.array(
-                [1.0, 0.0, 0.0], dtype=jnp.float32
-            ),  # Fallback for vertical flight
+            jnp.array([1.0, 0.0, 0.0], dtype=jnp.float32),  # Fallback for vertical flight
         )
         up_horizontal = jnp.cross(forward, right_horizontal)
 
@@ -1858,15 +1760,9 @@ class AeroJAX:
         up = sin_roll * right_horizontal + cos_roll * up_horizontal
 
         # Transform world-frame relative positions into ego's body frame
-        relative_position_world = jnp.stack(
-            [relative_x, relative_y, relative_z], axis=-1
-        )
-        relative_x = jnp.sum(
-            relative_position_world * forward[None, :], axis=-1
-        )  # Forward/aft
-        relative_y = jnp.sum(
-            relative_position_world * right[None, :], axis=-1
-        )  # Right/left
+        relative_position_world = jnp.stack([relative_x, relative_y, relative_z], axis=-1)
+        relative_x = jnp.sum(relative_position_world * forward[None, :], axis=-1)  # Forward/aft
+        relative_y = jnp.sum(relative_position_world * right[None, :], axis=-1)  # Right/left
         relative_z = jnp.sum(relative_position_world * up[None, :], axis=-1)  # Up/down
 
         relative_heading = agent_states["heading"] - agent_states["heading"][agent_id]
@@ -1876,18 +1772,16 @@ class AeroJAX:
         relative_x = relative_x.at[agent_id].set(agent_states["x"][agent_id])
         relative_y = relative_y.at[agent_id].set(agent_states["y"][agent_id])
         relative_z = relative_z.at[agent_id].set(agent_states["z"][agent_id])
-        relative_heading = relative_heading.at[agent_id].set(
-            agent_states["heading"][agent_id]
-        )
+        relative_heading = relative_heading.at[agent_id].set(agent_states["heading"][agent_id])
         relative_v = relative_v.at[agent_id].set(agent_states["v"][agent_id])
 
         # --- Build observation vector for detected agents --- #
         # Binary flag indicating whether agent is detected/known
         seen_obs = seen[sorted_indices][: self.max_agent_in_vec_obs][..., None]
         # Binary flag indicating whether detected agent is on same team
-        relative_team_obs = (seen * relative_team)[sorted_indices][
-            : self.max_agent_in_vec_obs
-        ][..., None]
+        relative_team_obs = (seen * relative_team)[sorted_indices][: self.max_agent_in_vec_obs][
+            ..., None
+        ]
         x_pos_obs = (seen * relative_x)[sorted_indices][: self.max_agent_in_vec_obs][
             ..., None
         ] / self.limits[0]
@@ -1907,18 +1801,14 @@ class AeroJAX:
         absolute_speed_obs = ((seen * relative_v)[sorted_indices[0:1]] - self.v_min) / (
             self.v_max - self.v_min
         )
-        relative_speed_obs = ((seen * relative_v)[sorted_indices[1:]]) / (
-            self.v_max - self.v_min
-        )
+        relative_speed_obs = ((seen * relative_v)[sorted_indices[1:]]) / (self.v_max - self.v_min)
         speed_obs = jnp.concatenate([absolute_speed_obs, relative_speed_obs])[
             : self.max_agent_in_vec_obs
         ][..., None]
 
-        health_obs = (seen * agent_states["health"])[sorted_indices][
-            : self.max_agent_in_vec_obs
-        ][..., None] / self._per_agent_max_health[sorted_indices][
-            : self.max_agent_in_vec_obs
-        ][..., None]
+        health_obs = (seen * agent_states["health"])[sorted_indices][: self.max_agent_in_vec_obs][
+            ..., None
+        ] / self._per_agent_max_health[sorted_indices][: self.max_agent_in_vec_obs][..., None]
 
         agent_type_obs = (
             seen[..., None]
@@ -1946,15 +1836,11 @@ class AeroJAX:
             [
                 (agent_states["angle_of_attack"][agent_id] - self.angle_of_attack_min)
                 / (self.angle_of_attack_max - self.angle_of_attack_min),
-                (
-                    agent_states["flight_path_angle"][agent_id]
-                    - self.flight_path_angle_min
-                )
+                (agent_states["flight_path_angle"][agent_id] - self.flight_path_angle_min)
                 / (self.flight_path_angle_max - self.flight_path_angle_min),
                 (agent_states["pitch"][agent_id] - self.pitch_angle_min)
                 / (self.pitch_angle_max - self.pitch_angle_min),
-                (agent_states["roll"][agent_id] - self.roll_min)
-                / (self.roll_max - self.roll_min),
+                (agent_states["roll"][agent_id] - self.roll_min) / (self.roll_max - self.roll_min),
             ]
         )
         vector_obs = jnp.concatenate([vector_obs, ego_specific_obs])
@@ -2223,9 +2109,7 @@ class AeroJAX:
                 & (y[:, None] > boxes[None, :, 1] - safety_margin)
                 & (y[:, None] < boxes[None, :, 3] + safety_margin)
             )
-            obstacle_collided = (
-                jnp.sum(obstacle_collision.astype(jnp.float32), axis=1) > 0
-            )
+            obstacle_collided = jnp.sum(obstacle_collision.astype(jnp.float32), axis=1) > 0
 
             # Resample any agent in collision
             need_to_resample = agent_collided | obstacle_collided
@@ -2307,25 +2191,15 @@ class AeroJAX:
             "tracked": tracked,
         }
         if self.debug_reward:
-            agent_state["reward_game_won"] = jnp.zeros(
-                (self.n_agents,), dtype=jnp.float32
-            )
+            agent_state["reward_game_won"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
             agent_state["reward_defeat_one_opponent"] = jnp.zeros(
                 (self.n_agents,), dtype=jnp.float32
             )
-            agent_state["reward_detection"] = jnp.zeros(
-                (self.n_agents,), dtype=jnp.float32
-            )
-            agent_state["reward_damage"] = jnp.zeros(
-                (self.n_agents,), dtype=jnp.float32
-            )
+            agent_state["reward_detection"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
+            agent_state["reward_damage"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
             agent_state["reward_idle"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
-            agent_state["reward_agent_disabled"] = jnp.zeros(
-                (self.n_agents,), dtype=jnp.float32
-            )
-            agent_state["reward_collision_agent"] = jnp.zeros(
-                (self.n_agents,), dtype=jnp.float32
-            )
+            agent_state["reward_agent_disabled"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
+            agent_state["reward_collision_agent"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
             agent_state["reward_collision_obstacle"] = jnp.zeros(
                 (self.n_agents,), dtype=jnp.float32
             )

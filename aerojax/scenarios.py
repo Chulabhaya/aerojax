@@ -241,9 +241,7 @@ class ScenarioBuilder:
             "per_agent_type": jnp.array(remapped_types, dtype=jnp.int32),
             "per_agent_max_health": jnp.array(self._per_agent_max_health, dtype=jnp.float32),
             "per_agent_range": jnp.array(self._per_agent_range, dtype=jnp.float32),
-            "per_agent_damage_range": jnp.array(
-                self._per_agent_damage_range, dtype=jnp.float32
-            ),
+            "per_agent_damage_range": jnp.array(self._per_agent_damage_range, dtype=jnp.float32),
             "per_agent_thrust": jnp.array(self._per_agent_thrust, dtype=jnp.float32),
             "per_agent_idle_reward": jnp.array(self._per_agent_idle_reward, dtype=jnp.float32),
             "num_agent_types": num_types,

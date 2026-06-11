@@ -73,9 +73,7 @@ def animate_topdown_and_altitude(
     ax_top.legend(loc="upper right", fontsize=8)
 
     # --- Agent labels for top-down view ---
-    labels = [
-        f"{'B' if int(team[j]) == 0 else 'R'}{int(agent_id[j])}" for j in range(N)
-    ]
+    labels = [f"{'B' if int(team[j]) == 0 else 'R'}{int(agent_id[j])}" for j in range(N)]
     text_annotations = []
     if show_labels:
         for j in range(N):
@@ -165,9 +163,7 @@ def animate_topdown_and_altitude(
             artists.append(cursor)
         return artists
 
-    ani = FuncAnimation(
-        fig, update, frames=T, init_func=init, interval=1000 / fps, blit=False
-    )
+    ani = FuncAnimation(fig, update, frames=T, init_func=init, interval=1000 / fps, blit=False)
     if out_path.lower().endswith(".gif"):
         ani.save(out_path, writer=PillowWriter(fps=fps))
     else:
@@ -190,9 +186,7 @@ def render(config: DictConfig):
     num_agents = env.num_agents
 
     # --- Run an episode with loaded policy --- #
-    key, env_key, learner_key = jax.random.split(
-        jax.random.PRNGKey(config.system.seed), num=3
-    )
+    key, env_key, learner_key = jax.random.split(jax.random.PRNGKey(config.system.seed), num=3)
     env_states, timesteps = jax.vmap(env.reset, in_axes=(0))(
         env_key[jnp.newaxis, :],
     )
@@ -211,9 +205,7 @@ def render(config: DictConfig):
         (key, env_state, last_timestep, last_done, last_frame) = learner_state
 
         # Step the environment.
-        env_state, timestep = jax.vmap(env.step, in_axes=(0, None))(
-            env_state, jnp.array([0])
-        )
+        env_state, timestep = jax.vmap(env.step, in_axes=(0, None))(env_state, jnp.array([0]))
         frame = jax.vmap(env.get_render_data, in_axes=(0))(env_state.state)
 
         done = timestep.last().repeat(env.num_agents).reshape(1, -1)
