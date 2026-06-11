@@ -319,13 +319,7 @@ def test_mixed_team_physics_dispatch_uses_configured_model_per_team():
     state = make_state(env, x=[5.0, 7.0], y=[5.0, 7.0], z=[5.0, 5.0], speed=[250.0, 250.0])[0]
     actions = jnp.array([[0.5, 1.0, 1.0], [1.0, 0.0, 0.0]], dtype=jnp.float32)
 
-    next_state = env._v_step_models(
-        state,
-        actions,
-        env._per_agent_thrust,
-        env._team0_mask,
-        env._team1_mask,
-    )
+    next_state = env._step_agent_models(state, actions)
 
     # Team 0 uses heuristic setpoint controls: action[0] is a positive heading setpoint.
     assert next_state["heading"][0] > state["heading"][0]
