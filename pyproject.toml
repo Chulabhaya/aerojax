@@ -33,3 +33,6 @@ dev = [
 
 [project.urls]
 Repository = "https://github.com/Chulabhaya/aerojax"
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -48,3 +48,12 @@ builder.set_map("empty")
 
 env = builder.make(max_episode_length=500)
 ```
+
+## Testing
+
+AeroJAX includes a pytest suite covering core reset/step behavior, physics control responses, sensor visibility, communication filtering, damage, collision/out-of-bounds rewards, waypoint stepping, and scenario construction.
+
+```bash
+pip install -e .[dev]
+pytest
+```

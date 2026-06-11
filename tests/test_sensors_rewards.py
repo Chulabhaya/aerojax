@@ -1,0 +1,193 @@
+"""Sensor, damage, collision, reward, and waypoint tests."""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+
+from tests.helpers import agent_feature_rows, make_env, make_state
+
+
+def test_forward_cone_detection_populates_enemy_observation():
+    env = make_env(
+        cone_depth=5.0,
+        cone_horizontal_angle=jnp.pi / 4,
+        cone_vertical_angle=jnp.pi / 4,
+        damage_cone_depth=0.0,
+        collision_range=0.05,
+    )
+    env.time_delta = 0.0  # Isolate sensor geometry from physics motion.
+    state = make_state(
+        env,
+        x=[5.0, 7.0],
+        y=[5.0, 5.0],
+        z=[5.0, 5.0],
+        heading=[0.0, jnp.pi],
+    )
+
+    obs, next_state, _, _, _ = env.step(
+        state, jnp.zeros((2, 3), dtype=jnp.float32), jax.random.PRNGKey(1)
+    )
+
+    rows_agent0 = agent_feature_rows(env, obs[0])
+    rows_agent1 = agent_feature_rows(env, obs[1])
+    assert rows_agent0[0, 0] == 1.0  # Ego row is always visible.
+    assert rows_agent0[1, 0] == 1.0  # Enemy is in front of agent 0.
+    assert rows_agent0[1, 1] == 0.0  # Enemy is not same-team.
+    assert rows_agent0[1, 2] > 0.0  # Enemy is forward in body-frame x.
+    assert rows_agent1[1, 0] == 1.0  # Agent 1 also faces agent 0.
+    assert jnp.allclose(next_state[0]["health"], jnp.ones(2))
+
+
+def test_enemy_behind_view_cone_is_not_detected_without_ally_comm():
+    env = make_env(
+        cone_depth=5.0,
+        cone_horizontal_angle=jnp.pi / 4,
+        cone_vertical_angle=jnp.pi / 4,
+        damage_cone_depth=0.0,
+        collision_range=0.05,
+    )
+    env.time_delta = 0.0
+    state = make_state(
+        env,
+        x=[5.0, 3.0],
+        y=[5.0, 5.0],
+        z=[5.0, 5.0],
+        heading=[0.0, 0.0],
+    )
+
+    obs, _, _, _, _ = env.step(
+        state, jnp.zeros((2, 3), dtype=jnp.float32), jax.random.PRNGKey(2)
+    )
+
+    rows_agent0 = agent_feature_rows(env, obs[0])
+    rows_agent1 = agent_feature_rows(env, obs[1])
+    assert rows_agent0[1, 0] == 0.0  # Enemy is behind agent 0.
+    assert rows_agent1[1, 0] == 1.0  # Agent 0 is in front of agent 1.
+
+
+def test_deterministic_comm_does_not_leak_enemy_observer_detections():
+    env = make_env(
+        n_agents=3,
+        per_agent_team=jnp.array([0, 0, 1], dtype=jnp.int32),
+        max_agent_in_vec_obs=3,
+    )
+    state = make_state(
+        env,
+        x=[1.0, 2.0, 10.0],
+        y=[1.0, 1.0, 1.0],
+        z=[5.0, 5.0, 5.0],
+    )
+    # Matrix convention: rows are targets, columns are observers. Only the enemy
+    # observer (agent 2) sees target agent 1. Agent 0 must not receive that column.
+    has_detected = jnp.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+        ],
+        dtype=jnp.float32,
+    )
+
+    distance = jnp.sqrt(
+        jnp.square(state[0]["x"][0] - state[0]["x"])
+        + jnp.square(state[0]["y"][0] - state[0]["y"])
+        + jnp.square(state[0]["z"][0] - state[0]["z"])
+    )
+    seen = env._get_seen_mask(
+        has_detected,
+        state[0]["alive"],
+        distance,
+        jax.random.PRNGKey(3),
+        agent_id=0,
+    )
+
+    assert bool(seen[0])  # self
+    assert bool(seen[1])  # deterministic same-team comm reveals live ally/self diagonal
+    assert not bool(seen[2])  # enemy observer's detections must not leak across teams
+
+
+def test_damage_reduces_health_when_lock_is_in_weapon_cone():
+    env = make_env(
+        cone_depth=5.0,
+        cone_horizontal_angle=jnp.pi,
+        cone_vertical_angle=jnp.pi / 2,
+        damage_cone_depth=5.0,
+        damage_cone_horizontal_angle=jnp.pi,
+        damage_cone_vertical_angle=jnp.pi / 2,
+        min_tracking_time=0.0,
+        max_tracking_time=1.0,
+        damage_per_second=10.0,
+        healing_per_second=0.0,
+        collision_range=0.05,
+    )
+    state = make_state(
+        env,
+        x=[5.0, 7.0],
+        y=[5.0, 5.0],
+        z=[5.0, 5.0],
+        heading=[0.0, jnp.pi],
+    )
+
+    _, next_state, _, _, _ = env.step(
+        state, jnp.zeros((2, 3), dtype=jnp.float32), jax.random.PRNGKey(4)
+    )
+
+    assert next_state[0]["tracked"][0, 1] > 0.0
+    assert next_state[0]["tracked"][1, 0] > 0.0
+    assert jnp.all(next_state[0]["health"] < state[0]["health"])
+
+
+def test_collision_kills_overlapping_agents_and_applies_collision_penalty():
+    env = make_env(
+        collision_range=1.0,
+        collision_altitude=1.0,
+        reward_collision_agent=4.0,
+        episode_ends_one_team_dead=False,
+    )
+    state = make_state(env, x=[5.0, 5.0], y=[5.0, 5.0], z=[5.0, 5.0])
+
+    _, next_state, reward, dones, _ = env.step(
+        state, jnp.zeros((2, 3), dtype=jnp.float32), jax.random.PRNGKey(5)
+    )
+
+    assert jnp.all(next_state[0]["alive"] == 0.0)
+    assert jnp.all(dones)
+    assert jnp.all(reward == -4.0)
+
+
+def test_out_of_bounds_penalty_uses_pre_step_alive_status():
+    env = make_env(
+        reward_collision_obstacle=6.0,
+        episode_ends_one_team_dead=False,
+        collision_range=0.05,
+    )
+    state = make_state(env, x=[-0.1, 10.0], y=[5.0, 10.0], z=[5.0, 5.0])
+
+    _, next_state, reward, dones, _ = env.step(
+        state, jnp.zeros((2, 3), dtype=jnp.float32), jax.random.PRNGKey(6)
+    )
+
+    assert next_state[0]["alive"][0] == 0.0
+    assert bool(dones[0])
+    assert reward[0] == -6.0
+    assert reward[1] == 0.0
+
+
+def test_waypoint_step_uses_2d_sampling_bounds_without_shape_errors():
+    env = make_env(
+        enable_waypoints=True,
+        reward_hit_waypoint=5.0,
+        episode_ends_one_team_dead=False,
+        collision_range=0.05,
+    )
+    state = make_state(env, x=[5.0, 7.0], y=[5.0, 7.0], z=[5.0, 5.0])
+
+    _, next_state, _, _, _ = env.step(
+        state, jnp.zeros((2, 3), dtype=jnp.float32), jax.random.PRNGKey(7)
+    )
+
+    waypoint = next_state[1]["waypoint_location"]
+    assert waypoint.shape == (4,)
+    assert jnp.all(waypoint[:2] <= jnp.array(env.limits[:2], dtype=jnp.float32))
+    assert jnp.all(waypoint[2:] <= jnp.array(env.limits[:2], dtype=jnp.float32))

@@ -1724,6 +1724,48 @@ class AeroJAX:
         """
         return states[0]["alive"]
 
+    def _get_seen_mask(
+        self,
+        has_detected: jax.Array,
+        alive: jax.Array,
+        distance: jax.Array,
+        rng: chex.PRNGKey,
+        agent_id: int | jax.Array,
+    ) -> jax.Array:
+        """Return targets known to ``agent_id`` after applying communication rules.
+
+        ``has_detected`` uses rows as targets and columns as observers. Direct
+        detections are therefore filtered by the observer columns that this
+        agent can communicate with.
+        """
+        teams = self._per_agent_team
+
+        if self.use_stochastic_comm:
+            # Scale distance by max communication range, can be greater than 1 which is clipped.
+            rescaled_distance = jnp.clip(distance / self.max_communication_range, 0, 1)
+
+            # Dead and enemy agents are out of communication range (their distance is always > rand).
+            rescaled_distance = (
+                rescaled_distance
+                + (1 - alive[None, :]) * 2
+                + (teams[agent_id] != teams[None, :])
+            )
+            rand = jax.random.uniform(rng, shape=rescaled_distance.shape, dtype=jnp.float32)
+            communicate = rescaled_distance <= rand
+
+            visible_matrix = (
+                has_detected + jnp.eye(has_detected.shape[0], dtype=jnp.float32)
+            ) * communicate
+        else:
+            # Deterministic communication has no range/dropout, but the agent
+            # should still only receive detections from itself and live allies.
+            allied_observer = (teams[agent_id] == teams[None, :]) & (alive[None, :] > 0)
+            visible_matrix = (
+                has_detected + jnp.eye(has_detected.shape[0], dtype=jnp.float32)
+            ) * allied_observer
+
+        return jnp.sum(visible_matrix, axis=1) > 0
+
     def get_observation(
         self, states: tuple[dict, dict], has_detected, took_damage, rng, agent_id
     ):
@@ -1762,45 +1804,7 @@ class AeroJAX:
         )
 
         # --- Determine comms --- #
-        if self.use_stochastic_comm:
-            # Scale distance by max communication range, can be greater than 1 which is clipped
-            rescaled_distance = distance / self.max_communication_range
-            rescaled_distance = jnp.clip(rescaled_distance, 0, 1)
-
-            # Dead and enemy agents are out of communication range (their distance is always > rand)
-            rescaled_distance = (
-                rescaled_distance
-                + (1 - alive[None, :]) * 2
-                + (teams[agent_id] != teams[None, :])
-            )
-            rand = jax.random.uniform(
-                rng, shape=rescaled_distance.shape, dtype=jnp.float32
-            )
-            communicate = rescaled_distance <= rand
-
-            # Only pass through detections from allies that you can communicate with
-            # `has_detected + eye` is saying take all direct detections, and also treat
-            # each observer as if they at least ‘detect themselves’ on their own column
-            # Remember, columns are observers, rows are targets
-            # Multiplying this by `communicate` therefore gives us both direct ally info
-            # and whatever that ally is seeing, if they're within communication range
-            seen = (
-                has_detected + jnp.eye(has_detected.shape[0], dtype=jnp.float32)
-            ) * communicate
-        else:
-            # Deterministic communication has no range/dropout, but the agent
-            # should still only receive detections from itself and live allies.
-            allied_observer = (teams[agent_id] == teams[None, :]) & (alive[None, :] > 0)
-            seen = (
-                has_detected + jnp.eye(has_detected.shape[0], dtype=jnp.float32)
-            ) * allied_observer
-
-        # This collapses the matrix to "which targets do I know about right now, either
-        # because I saw them myself, or an in-comms ally told me". This is because we sum
-        # over columns, which is the observer axis that's already been filtered by `communicate`,
-        # making sure the sum operation only takes into account comms-range observers and
-        # their visibility status on their targets.
-        seen = jnp.sum(seen, axis=1) > 0
+        seen = self._get_seen_mask(has_detected, alive, distance, rng, agent_id)
 
         # --- Sort indices so ego is first and nearest visible agents follow --- #
         # Use the "seen" status to set unseen agents' distances as infinite so they get placed last after sorting
