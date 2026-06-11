@@ -20,9 +20,7 @@ def test_learned_physics_throttle_roll_and_elevator_have_expected_signs():
     roll_right = env._step_agents(
         state, jnp.array([1.0, 0.0, 0.0], dtype=jnp.float32), max_thrust=1.0
     )
-    pull_up = env._step_agents(
-        state, jnp.array([0.0, 1.0, 0.0], dtype=jnp.float32), max_thrust=1.0
-    )
+    pull_up = env._step_agents(state, jnp.array([0.0, 1.0, 0.0], dtype=jnp.float32), max_thrust=1.0)
 
     assert full_throttle["v"] > state["v"]
     assert idle_throttle["v"] < state["v"]

@@ -6,7 +6,7 @@ for common use cases like hide-and-seek, waypoint following, and team combat.
 """
 
 import copy
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import jax.numpy as jnp
 
@@ -32,16 +32,16 @@ class ScenarioBuilder:
 
     def __init__(self) -> None:
         """Initialize an empty scenario builder."""
-        self._per_agent_team: List[int] = []
-        self._per_agent_type: List[int] = []
-        self._per_agent_max_health: List[float] = []
-        self._per_agent_range: List[float] = []
-        self._per_agent_damage_range: List[float] = []
-        self._per_agent_thrust: List[float] = []
-        self._per_agent_idle_reward: List[float] = []
+        self._per_agent_team: list[int] = []
+        self._per_agent_type: list[int] = []
+        self._per_agent_max_health: list[float] = []
+        self._per_agent_range: list[float] = []
+        self._per_agent_damage_range: list[float] = []
+        self._per_agent_thrust: list[float] = []
+        self._per_agent_idle_reward: list[float] = []
         self._map: str = "empty"
-        self._map_size: Optional[Tuple[float, float]] = None
-        self._kwargs: Dict[str, Any] = {}
+        self._map_size: tuple[float, float] | None = None
+        self._kwargs: dict[str, Any] = {}
 
     def add_kwarg(self, k: str, v: Any) -> None:
         """Add a custom keyword argument to pass to AeroJAX constructor.
@@ -52,7 +52,7 @@ class ScenarioBuilder:
         """
         self._kwargs[k] = v
 
-    def set_map(self, map: str, map_size: Optional[Tuple[float, float]] = None) -> None:
+    def set_map(self, map: str, map_size: tuple[float, float] | None = None) -> None:
         """Set the map type for the scenario.
 
         Args:
@@ -69,7 +69,7 @@ class ScenarioBuilder:
         if map_size is not None:
             self._map_size = map_size
 
-    def _remap_arbitrary_types_to_contiguous_types(self) -> Tuple[List[int], int]:
+    def _remap_arbitrary_types_to_contiguous_types(self) -> tuple[list[int], int]:
         """Remap arbitrary type IDs to contiguous 0..K-1 range.
 
         This ensures type IDs are dense and start from 0, which is required
@@ -227,7 +227,7 @@ class ScenarioBuilder:
             scenario_args[k] = v
         return AeroJAX(**scenario_args)
 
-    def get_kwargs(self) -> Dict[str, Any]:
+    def get_kwargs(self) -> dict[str, Any]:
         """Get the keyword arguments dictionary for AeroJAX construction.
 
         Returns:
@@ -241,9 +241,7 @@ class ScenarioBuilder:
             "per_agent_type": jnp.array(remapped_types, dtype=jnp.int32),
             "per_agent_max_health": jnp.array(self._per_agent_max_health, dtype=jnp.float32),
             "per_agent_range": jnp.array(self._per_agent_range, dtype=jnp.float32),
-            "per_agent_damage_range": jnp.array(
-                self._per_agent_damage_range, dtype=jnp.float32
-            ),
+            "per_agent_damage_range": jnp.array(self._per_agent_damage_range, dtype=jnp.float32),
             "per_agent_thrust": jnp.array(self._per_agent_thrust, dtype=jnp.float32),
             "per_agent_idle_reward": jnp.array(self._per_agent_idle_reward, dtype=jnp.float32),
             "num_agent_types": num_types,
@@ -255,7 +253,7 @@ class ScenarioBuilder:
         return kwargs
 
     @classmethod
-    def from_config(cls, config: Dict[str, Any]) -> "ScenarioBuilder":
+    def from_config(cls, config: dict[str, Any]) -> "ScenarioBuilder":
         """Create a ScenarioBuilder from a configuration dictionary.
 
         Args:
@@ -286,7 +284,7 @@ class ScenarioBuilder:
                 builder.add_type(1, agents_type)
 
         map = config.get("map", config.get("maps", "all"))
-        map_size = config.get("map_size", None)
+        map_size = config.get("map_size")
         builder.set_map(map, map_size)
         kwargs = config.get("kwargs", {})
         for k, v in kwargs.items():
@@ -463,7 +461,7 @@ _builtin_base_scenarios = {
 # ============================================================================ #
 
 
-def _make_action_space(scenarios: Dict[str, Any]) -> Dict[str, Any]:
+def _make_action_space(scenarios: dict[str, Any]) -> dict[str, Any]:
     """Generate continuous action space variants of scenarios.
 
     Args:
@@ -481,7 +479,7 @@ def _make_action_space(scenarios: Dict[str, Any]) -> Dict[str, Any]:
     return modified_scenarios
 
 
-def _make_with_and_without_maps(scenarios: Dict[str, Any]) -> Dict[str, Any]:
+def _make_with_and_without_maps(scenarios: dict[str, Any]) -> dict[str, Any]:
     """Generate map variants (with obstacles vs empty) of scenarios.
 
     Args:
@@ -505,7 +503,7 @@ def _make_with_and_without_maps(scenarios: Dict[str, Any]) -> Dict[str, Any]:
     return modified_scenarios
 
 
-def _make_obs(scenarios: Dict[str, Any]) -> Dict[str, Any]:
+def _make_obs(scenarios: dict[str, Any]) -> dict[str, Any]:
     """Generate vector observation variants of scenarios.
 
     Args:
@@ -523,7 +521,7 @@ def _make_obs(scenarios: Dict[str, Any]) -> Dict[str, Any]:
     return modified_scenarios
 
 
-def _make_partially_and_fully_observable(scenarios: Dict[str, Any]) -> Dict[str, Any]:
+def _make_partially_and_fully_observable(scenarios: dict[str, Any]) -> dict[str, Any]:
     """Generate observability variants (partial vs full) of scenarios.
 
     Args:
@@ -598,10 +596,10 @@ def make_scenario(name: str, **kwargs) -> AeroJAX:
         >>> env = make_scenario("identical_2_vs_2_cont_void_vec_pobs")
         >>> obs, state = env.reset(rng_key)
     """
-    if name not in _builtin_scenarios.keys() and name not in _builtin_base_scenarios.keys():
+    if name not in _builtin_scenarios and name not in _builtin_base_scenarios:
         raise ValueError(f"Scenario {name} not found.")
 
-    if name in _builtin_scenarios.keys():
+    if name in _builtin_scenarios:
         scenario = _builtin_scenarios[name]
     else:
         scenario = _builtin_base_scenarios[name]
@@ -609,7 +607,7 @@ def make_scenario(name: str, **kwargs) -> AeroJAX:
     return scenario.make(**kwargs)
 
 
-def list_scenarios() -> List[str]:
+def list_scenarios() -> list[str]:
     """Get list of all available built-in scenario names.
 
     Returns:

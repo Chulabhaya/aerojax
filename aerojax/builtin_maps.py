@@ -4,8 +4,6 @@ This module defines the obstacle layouts, spawn positions, and initial headings
 for various tactical scenarios in the AeroJAX environment.
 """
 
-from typing import Dict, Tuple
-
 import jax.numpy as jnp
 from jax import Array
 
@@ -14,7 +12,7 @@ from jax import Array
 # ============================================================================ #
 
 
-def flip_start_pos(map: Dict[str, Array]) -> Dict[str, Array]:
+def flip_start_pos(map: dict[str, Array]) -> dict[str, Array]:
     """Swap the starting positions and headings of both teams.
 
     Args:
@@ -116,7 +114,7 @@ _builtin_maps["center_block_flipped"] = flip_start_pos(_builtin_maps["center_blo
 # ============================================================================ #
 
 
-def get_builtin_maps(maps: str, limits: Tuple[float, float, float]) -> Dict[str, Array]:
+def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str, Array]:
     """Get built-in map configurations scaled to specified limits.
 
     All maps are defined in a normalized [0, 10] x [0, 10] coordinate system
@@ -152,7 +150,7 @@ def get_builtin_maps(maps: str, limits: Tuple[float, float, float]) -> Dict[str,
             "empty": _builtin_maps["empty"],
             "empty_flipped": _builtin_maps["empty_flipped"],
         }
-    elif maps in _builtin_maps.keys():
+    elif maps in _builtin_maps:
         list_of_maps = {maps: _builtin_maps[maps]}
     else:
         raise ValueError(f"Unknown map name {maps}")
@@ -168,7 +166,7 @@ def get_builtin_maps(maps: str, limits: Tuple[float, float, float]) -> Dict[str,
     maps_heading_a = []
     maps_heading_b = []
 
-    for k, v in list_of_maps.items():
+    for _k, v in list_of_maps.items():
         maps_boxes.append(jnp.pad(v["boxes"], ((0, max_map_size - v["boxes"].shape[0]), (0, 0))))
         maps_start_pos_a.append(v["start_pos_team_a"])
         maps_start_pos_b.append(v["start_pos_team_b"])

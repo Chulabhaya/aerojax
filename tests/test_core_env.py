@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import numpy as np
-
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from aerojax import AeroJAX
-
 from tests.helpers import assert_tree_allclose, make_env
 
 

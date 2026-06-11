@@ -263,7 +263,7 @@ def load_flax_grucell_into_torch(flax_gru: dict, gru_cell: tnn.GRUCell):
 
 def find_key_with_prefix(d, prefix):
     # find first key that starts with prefix (e.g., "Dense_", "ScannedRNN_")
-    for k in d.keys():
+    for k in d:
         if k.startswith(prefix):
             return k
     raise KeyError(f"Prefix '{prefix}' not found in keys: {list(d.keys())}")
@@ -282,7 +282,7 @@ def load_flax_actor_into_torch(flax_params: dict, actor: ActorRNNTorch):
     load_flax_grucell_into_torch(flax_params[k_scan][k_gru], actor.rnn.cell)
 
     # Find remaining Dense_* by sorting keys
-    dense_keys = sorted([k for k in flax_params.keys() if k.startswith("Dense_")])
+    dense_keys = sorted([k for k in flax_params if k.startswith("Dense_")])
     # dense_keys[0] already used for embed; next two are post1, post2
     load_flax_dense_into_linear(flax_params[dense_keys[1]], actor.post1)
     load_flax_dense_into_linear(flax_params[dense_keys[2]], actor.post2)
@@ -299,7 +299,7 @@ def load_flax_critic_into_torch(flax_params: dict, critic: CriticRNNTorch):
     k_gru = find_key_with_prefix(flax_params[k_scan], "GRUCell_")
     load_flax_grucell_into_torch(flax_params[k_scan][k_gru], critic.rnn.cell)
 
-    dense_keys = sorted([k for k in flax_params.keys() if k.startswith("Dense_")])
+    dense_keys = sorted([k for k in flax_params if k.startswith("Dense_")])
     load_flax_dense_into_linear(flax_params[dense_keys[1]], critic.post1)
     load_flax_dense_into_linear(flax_params[dense_keys[2]], critic.post2)
 

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import numpy as np
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from tests.helpers import agent_feature_rows, make_env, make_state
 
@@ -150,7 +150,10 @@ def test_roll_rotates_sensor_frame_for_vertical_cone_geometry():
         z=[5.0, 5.0],
         heading=[0.0, 0.0],
     )
-    rolled_agent_state = {**rolled_agent_state, "roll": jnp.array([jnp.pi / 2.0, 0.0], dtype=jnp.float32)}
+    rolled_agent_state = {
+        **rolled_agent_state,
+        "roll": jnp.array([jnp.pi / 2.0, 0.0], dtype=jnp.float32),
+    }
 
     assert not _visible_to_agent0(env, unrolled)[0]
     assert _visible_to_agent0(env, (rolled_agent_state, map_state))[0]
@@ -234,7 +237,9 @@ def test_damage_tracking_has_min_time_reset_and_max_saturation():
         "y": agent_state["y"].at[1].set(5.0),
         "z": agent_state["z"].at[1].set(5.0),
     }
-    _, broken_state, _, _, _ = env.step((broken_agent_state, map_state), actions, jax.random.PRNGKey(99))
+    _, broken_state, _, _, _ = env.step(
+        (broken_agent_state, map_state), actions, jax.random.PRNGKey(99)
+    )
     assert broken_state[0]["tracked"][1, 0] == 0.0
 
     # At/above max tracking time, damage multiplier saturates at max-min.
@@ -248,8 +253,12 @@ def test_damage_tracking_has_min_time_reset_and_max_saturation():
         tracked=saturated_tracked,
     )
     _, saturated_next, _, _, _ = env.step(saturated, actions, jax.random.PRNGKey(100))
-    expected_drop = (env.max_tracking_time - env.min_tracking_time) * env.damage_per_second * env.time_delta
-    np.testing.assert_allclose(float(saturated_next[0]["health"][1]), 1.0 - expected_drop, atol=1e-6)
+    expected_drop = (
+        (env.max_tracking_time - env.min_tracking_time) * env.damage_per_second * env.time_delta
+    )
+    np.testing.assert_allclose(
+        float(saturated_next[0]["health"][1]), 1.0 - expected_drop, atol=1e-6
+    )
 
 
 def test_observation_body_frame_forward_right_up_and_sort_order():
@@ -275,7 +284,9 @@ def test_observation_body_frame_forward_right_up_and_sort_order():
     # Ego row uses absolute normalized position, heading, and speed.
     np.testing.assert_allclose(float(rows[0, 2]), 5.0 / env.limits[0], atol=1e-6)
     np.testing.assert_allclose(float(rows[0, 5]), 0.0, atol=1e-6)
-    np.testing.assert_allclose(float(rows[0, 6]), (300.0 - env.v_min) / (env.v_max - env.v_min), atol=1e-6)
+    np.testing.assert_allclose(
+        float(rows[0, 6]), (300.0 - env.v_min) / (env.v_max - env.v_min), atol=1e-6
+    )
     # Sorted by distance after ego: +x (2 km), +y (3 km), +z (4 km).
     assert rows[1, 2] > 0.0 and abs(float(rows[1, 3])) < 1e-6 and abs(float(rows[1, 4])) < 1e-6
     assert abs(float(rows[2, 2])) < 1e-6 and rows[2, 3] > 0.0 and abs(float(rows[2, 4])) < 1e-6

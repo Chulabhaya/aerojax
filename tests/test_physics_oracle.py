@@ -7,9 +7,8 @@ model-dispatch contracts for mixed learned/heuristic teams.
 
 from __future__ import annotations
 
-import numpy as np
-import jax
 import jax.numpy as jnp
+import numpy as np
 
 from aerojax.aerojax_env import _normalize, _wrap_pi
 from tests.helpers import make_env, make_state
@@ -200,9 +199,7 @@ def _learned_physics_oracle(env, state, action, max_thrust=1.0):
         ],
         axis=-1,
     )
-    dot_product_final = jnp.clip(
-        jnp.sum(forward_vector_final * velocity_dir, axis=-1), -1.0, 1.0
-    )
+    dot_product_final = jnp.clip(jnp.sum(forward_vector_final * velocity_dir, axis=-1), -1.0, 1.0)
     misalignment_angle_final = jnp.arccos(dot_product_final)
     needs_clamping_final = misalignment_angle_final > max_allowed_angle
     misalignment_safe_final = jnp.maximum(misalignment_angle_final, 1e-6)
@@ -223,7 +220,11 @@ def _learned_physics_oracle(env, state, action, max_thrust=1.0):
     )
 
     velocity_vector_next = v_next[..., None] * velocity_dir
-    vx_next, vy_next, vz_next = velocity_vector_next[..., 0], velocity_vector_next[..., 1], velocity_vector_next[..., 2]
+    vx_next, vy_next, vz_next = (
+        velocity_vector_next[..., 0],
+        velocity_vector_next[..., 1],
+        velocity_vector_next[..., 2],
+    )
     x_next = x + vx_next * env.time_delta * 0.001
     y_next = y + vy_next * env.time_delta * 0.001
     z_next = z + vz_next * env.time_delta * 0.001
@@ -241,7 +242,8 @@ def _learned_physics_oracle(env, state, action, max_thrust=1.0):
         "heading": alive * heading_next + (1.0 - alive) * heading,
         "roll": alive * roll_next + (1.0 - alive) * roll,
         "pitch": alive * pitch_next + (1.0 - alive) * pitch,
-        "flight_path_angle": alive * flight_path_angle_next + (1.0 - alive) * state["flight_path_angle"],
+        "flight_path_angle": alive * flight_path_angle_next
+        + (1.0 - alive) * state["flight_path_angle"],
         "angle_of_attack": alive * angle_of_attack_next + (1.0 - alive) * state["angle_of_attack"],
         "n": alive * load_factor + (1.0 - alive) * state["n"],
     }
@@ -266,7 +268,9 @@ def test_learned_physics_one_step_matches_independent_oracle():
     expected = _learned_physics_oracle(env, state, action, max_thrust=1.3)
 
     for key in expected:
-        np.testing.assert_allclose(np.asarray(actual[key]), np.asarray(expected[key]), rtol=2e-5, atol=2e-5)
+        np.testing.assert_allclose(
+            np.asarray(actual[key]), np.asarray(expected[key]), rtol=2e-5, atol=2e-5
+        )
 
 
 def test_learned_physics_long_rollout_preserves_core_invariants():
@@ -282,13 +286,27 @@ def test_learned_physics_long_rollout_preserves_core_invariants():
     for i in range(200):
         state = env._step_agents(state, actions[i % len(actions)], max_thrust=1.0)
         velocity_norm = jnp.sqrt(state["vx"] ** 2 + state["vy"] ** 2 + state["vz"] ** 2)
-        assert jnp.all(jnp.isfinite(jnp.array([state[k][0] for k in ["x", "y", "z", "v", "heading", "roll", "pitch"]])))
+        assert jnp.all(
+            jnp.isfinite(
+                jnp.array([state[k][0] for k in ["x", "y", "z", "v", "heading", "roll", "pitch"]])
+            )
+        )
         assert env.v_min <= state["v"][0] <= env.v_max
         assert -env.roll_cmd_max - 1e-5 <= state["roll"][0] <= env.roll_cmd_max + 1e-5
         assert env.pitch_angle_min - 1e-5 <= state["pitch"][0] <= env.pitch_angle_max + 1e-5
-        assert env.flight_path_angle_min - 1e-5 <= state["flight_path_angle"][0] <= env.flight_path_angle_max + 1e-5
-        assert env.angle_of_attack_min - 1e-5 <= state["angle_of_attack"][0] <= env.angle_of_attack_max + 1e-5
-        np.testing.assert_allclose(np.asarray(velocity_norm), np.asarray(state["v"]), rtol=2e-5, atol=2e-3)
+        assert (
+            env.flight_path_angle_min - 1e-5
+            <= state["flight_path_angle"][0]
+            <= env.flight_path_angle_max + 1e-5
+        )
+        assert (
+            env.angle_of_attack_min - 1e-5
+            <= state["angle_of_attack"][0]
+            <= env.angle_of_attack_max + 1e-5
+        )
+        np.testing.assert_allclose(
+            np.asarray(velocity_norm), np.asarray(state["v"]), rtol=2e-5, atol=2e-3
+        )
 
 
 def test_mixed_team_physics_dispatch_uses_configured_model_per_team():
