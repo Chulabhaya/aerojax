@@ -23,7 +23,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
-dependencies = ["distrax", "optax", "gymnax", "chex", "pygame", "flax"]
+dependencies = ["jax", "distrax", "optax", "gymnax", "chex", "pygame", "flax"]
 
 [project.optional-dependencies]
 dev = [

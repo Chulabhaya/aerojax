@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import jax.numpy as jnp
 
-from aerojax import AeroJAX
+from aerojax.aerojax_env import AeroJAX
 
 # ============================================================================ #
 # --- Scenario Builder Class --- #
@@ -209,7 +209,7 @@ class ScenarioBuilder:
             raise ValueError(f"Unknown agent type {agent_type}")
 
     def make(self, **kwargs) -> AeroJAX:
-        """Instantiate a AeroJAX based on the configured scenario.
+        """Instantiate an AeroJAX environment from the configured scenario.
 
         Args:
             **kwargs: Additional keyword arguments passed to AeroJAX constructor.
@@ -237,13 +237,15 @@ class ScenarioBuilder:
 
         kwargs = {
             "n_agents": len(self._per_agent_team),
-            "per_agent_team": jnp.array(self._per_agent_team),
-            "per_agent_type": jnp.array(remapped_types),
-            "per_agent_max_health": jnp.array(self._per_agent_max_health),
-            "per_agent_range": jnp.array(self._per_agent_range),
-            "per_agent_damage_range": jnp.array(self._per_agent_damage_range),
-            "per_agent_thrust": jnp.array(self._per_agent_thrust),
-            "per_agent_idle_reward": jnp.array(self._per_agent_idle_reward),
+            "per_agent_team": jnp.array(self._per_agent_team, dtype=jnp.int32),
+            "per_agent_type": jnp.array(remapped_types, dtype=jnp.int32),
+            "per_agent_max_health": jnp.array(self._per_agent_max_health, dtype=jnp.float32),
+            "per_agent_range": jnp.array(self._per_agent_range, dtype=jnp.float32),
+            "per_agent_damage_range": jnp.array(
+                self._per_agent_damage_range, dtype=jnp.float32
+            ),
+            "per_agent_thrust": jnp.array(self._per_agent_thrust, dtype=jnp.float32),
+            "per_agent_idle_reward": jnp.array(self._per_agent_idle_reward, dtype=jnp.float32),
             "num_agent_types": num_types,
             "maps": self._map,
         }
@@ -260,7 +262,7 @@ class ScenarioBuilder:
             config: Dictionary with keys:
                 - "team_0": Dict mapping agent_type -> count
                 - "team_1": Dict mapping agent_type -> count
-                - "map": Optional map name
+                - "map" or "maps": Optional map name
                 - "map_size": Optional (width, height) tuple
                 - "kwargs": Optional dict of additional AeroJAX parameters
 
@@ -283,7 +285,7 @@ class ScenarioBuilder:
             for _ in range(num):
                 builder.add_type(1, agents_type)
 
-        map = config.get("map", "all")
+        map = config.get("map", config.get("maps", "all"))
         map_size = config.get("map_size", None)
         builder.set_map(map, map_size)
         kwargs = config.get("kwargs", {})
@@ -305,7 +307,8 @@ _builtin_base_scenarios = {
         "kwargs": {
             "damage_per_second": 10,
             "damage_cone_depth": 1.0,
-            "damage_cone_angle": jnp.pi,  # 360 degrees total
+            "damage_cone_horizontal_angle": jnp.pi,
+            "damage_cone_vertical_angle": jnp.pi / 2,
             "collision_range": 0.0,  # No collision
             "max_episode_length": 500,
             "reward_game_won": 50,
@@ -324,7 +327,8 @@ _builtin_base_scenarios = {
         "kwargs": {
             "damage_per_second": 10,
             "damage_cone_depth": 1.0,
-            "damage_cone_angle": jnp.pi,
+            "damage_cone_horizontal_angle": jnp.pi,
+            "damage_cone_vertical_angle": jnp.pi / 2,
             "collision_range": 0.0,
             "max_episode_length": 500,
             "reward_game_won": 50,
@@ -538,8 +542,10 @@ def _make_partially_and_fully_observable(scenarios: Dict[str, Any]) -> Dict[str,
             fully_obs_scenario["kwargs"] = {}
         fully_obs_scenario["kwargs"]["use_stochastic_obs"] = False
         fully_obs_scenario["kwargs"]["use_stochastic_comm"] = False
+        fully_obs_scenario["kwargs"]["very_close_cone_depth"] = 100
         fully_obs_scenario["kwargs"]["cone_depth"] = 100
-        fully_obs_scenario["kwargs"]["cone_angle"] = 2 * jnp.pi
+        fully_obs_scenario["kwargs"]["cone_horizontal_angle"] = jnp.pi
+        fully_obs_scenario["kwargs"]["cone_vertical_angle"] = jnp.pi / 2
         fully_obs_scenario["kwargs"]["reward_detection"] = 0
 
         # Partially observable variant
