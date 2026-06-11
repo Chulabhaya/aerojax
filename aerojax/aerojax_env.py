@@ -134,7 +134,8 @@ class AeroJAX:
             per_agent_damage_range: Array of weapon range multipliers. Defaults to all 1.0.
             per_agent_team: Array of team assignments (0 or 1). Defaults to split evenly.
             per_agent_idle_reward: Array of per-timestep idle rewards. Defaults to all 0.0.
-            num_agent_types: Number of unique agent types for observation encoding. Auto-detected if None.
+            num_agent_types: Number of unique agent types for observation encoding.
+                Auto-detected if None.
             reward_game_won: Reward for eliminating enemy team. Defaults to 10.
             reward_defeat_one_opponent: Reward for destroying enemy agent. Defaults to 100.
             reward_detection: Dense reward for detecting enemies. Defaults to 0.0.
@@ -142,7 +143,8 @@ class AeroJAX:
             reward_idle: Dense penalty per timestep for idle behavior. Defaults to 0.0.
             reward_agent_disabled: Sparse penalty when agent is destroyed. Defaults to 0.0.
             reward_collision_agent: Sparse penalty for agent collisions. Defaults to 0.0.
-            reward_collision_obstacle: Sparse penalty for obstacle/boundary collisions. Defaults to 0.0.
+            reward_collision_obstacle: Sparse penalty for obstacle/boundary collisions.
+                Defaults to 0.0.
             reward_hit_waypoint: Sparse reward for reaching waypoints. Defaults to 0.0.
             divide_reward_by_team_size: Normalize rewards by total agent count.
                 This keeps reward magnitudes comparable across scenario sizes. Defaults to True.
@@ -274,7 +276,8 @@ class AeroJAX:
             limit_z,
         )  # Environment boundaries in km (x, y, z)
         self.z_max = limit_z
-        # Spawn safety margins: keep initial positions away from ground/ceiling to prevent immediate collisions
+        # Spawn safety margins: keep initial positions away from ground/ceiling to prevent
+        # immediate collisions
         self.spawn_altitude_min_km = 0.15 * self.z_max  # 15% above ground
         self.spawn_altitude_max_km = 0.85 * self.z_max  # 85% below ceiling
         self._maps_names = maps
@@ -319,9 +322,9 @@ class AeroJAX:
         self.accel_rate = 9.0  # m/s^2 - maximum acceleration/deceleration
 
         # --- Arcade attitude + decoupled velocity parameters (learnable, future-proof) --- #
-        # Actions are interpreted as: aileron -> roll rate, elevator -> angle_of_attack rate (Option 2),
-        # throttle -> target speed. Orientation can change faster than velocity direction, enabling
-        # "pointing" maneuvers (nose/attitude decoupled from flight path).
+        # Actions are interpreted as: aileron -> roll rate, elevator -> angle_of_attack rate
+        # (Option 2), throttle -> target speed. Orientation can change faster than velocity
+        # direction, enabling "pointing" maneuvers (nose/attitude decoupled from flight path).
         self.roll_cmd_max = jnp.deg2rad(80.0)  # rad - max commanded bank angle
         self.pitch_cmd_max = jnp.deg2rad(40.0)  # rad - max commanded pitch angle (nose)
         # Rate-command limits for 10 Hz control (absolute rate commands)
@@ -344,7 +347,8 @@ class AeroJAX:
         self.align_rate = 1.6  # 1/s
 
         # How quickly the nose heading is softly pulled toward the actual velocity track (1/s).
-        # Helps prevent heading/track divergence artifacts at higher frame rates, while still allowing pointing.
+        # Helps prevent heading/track divergence artifacts at higher frame rates, while still
+        # allowing pointing.
         self.hdg_track_rate = 2.5  # 1/s
 
         # Maximum allowed angle between nose forward direction and velocity direction.
@@ -1519,7 +1523,8 @@ class AeroJAX:
 
         if self.reward_detection > 0:
             # Positive reward for detecting other agents
-            # Negative reward for being detected (weighted less than detecting to encourage exploration)
+            # Negative reward for being detected (weighted less than detecting to
+            # encourage exploration)
             reward_detection = (
                 0.5 * enemies_detected_count * self.time_delta * alive
                 - 0.2 * detected_by_count * self.time_delta * alive
@@ -1577,7 +1582,8 @@ class AeroJAX:
         reward = map_state["aux_rewards_factor"] * reward + self.reward_game_won * game_won_reward
         reward_info["reward_game_won"] = self.reward_game_won * game_won_reward
 
-        # normalize reward to number of agents. Make the reward in a similar level for different number of agents
+        # normalize reward to number of agents. Make the reward in a similar level for
+        # different number of agents
         if self.divide_reward_by_team_size:
             reward = reward / num_agents
         reward = reward * alive_pre  # if agent was already dead, reward is zero
@@ -1654,7 +1660,8 @@ class AeroJAX:
             # Scale distance by max communication range, can be greater than 1 which is clipped.
             rescaled_distance = jnp.clip(distance / self.max_communication_range, 0, 1)
 
-            # Dead and enemy agents are out of communication range (their distance is always > rand).
+            # Dead and enemy agents are out of communication range (their distance is
+            # always > rand).
             rescaled_distance = (
                 rescaled_distance + (1 - alive[None, :]) * 2 + (teams[agent_id] != teams[None, :])
             )
@@ -1711,7 +1718,8 @@ class AeroJAX:
         seen = self._get_seen_mask(has_detected, alive, distance, rng, agent_id)
 
         # --- Sort indices so ego is first and nearest visible agents follow --- #
-        # Use the "seen" status to set unseen agents' distances as infinite so they get placed last after sorting
+        # Use the "seen" status to set unseen agents' distances as infinite so
+        # they get placed last after sorting
         ranking = jnp.where(
             seen,
             distance,
@@ -2059,7 +2067,8 @@ class AeroJAX:
         flight_path_angle = jnp.zeros(self.n_agents, dtype=jnp.float32)
         angle_of_attack = jnp.ones(self.n_agents, dtype=jnp.float32) * self.aoa_trim
         pitch = flight_path_angle + angle_of_attack
-        # Initial velocity vector (m/s). Start aligned with flight-path direction (flight_path_angle) and heading.
+        # Initial velocity vector (m/s). Start aligned with flight-path direction
+        # (flight_path_angle) and heading.
         vxy = speed * jnp.cos(flight_path_angle)
         vx = vxy * jnp.cos(heading)
         vy = vxy * jnp.sin(heading)

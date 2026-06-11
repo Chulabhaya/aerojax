@@ -263,7 +263,7 @@ def load_flax_grucell_into_torch(flax_gru: dict, gru_cell: tnn.GRUCell):
 
 def find_key_with_prefix(d, prefix):
     # find first key that starts with prefix (e.g., "Dense_", "ScannedRNN_")
-    for k in d.keys():
+    for k in d:
         if k.startswith(prefix):
             return k
     raise KeyError(f"Prefix '{prefix}' not found in keys: {list(d.keys())}")

@@ -4,7 +4,6 @@ This module defines the obstacle layouts, spawn positions, and initial headings
 for various tactical scenarios in the AeroJAX environment.
 """
 
-
 import jax.numpy as jnp
 from jax import Array
 
@@ -167,7 +166,7 @@ def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str,
     maps_heading_a = []
     maps_heading_b = []
 
-    for k, v in list_of_maps.items():
+    for _k, v in list_of_maps.items():
         maps_boxes.append(jnp.pad(v["boxes"], ((0, max_map_size - v["boxes"].shape[0]), (0, 0))))
         maps_start_pos_a.append(v["start_pos_team_a"])
         maps_start_pos_b.append(v["start_pos_team_b"])

@@ -596,10 +596,10 @@ def make_scenario(name: str, **kwargs) -> AeroJAX:
         >>> env = make_scenario("identical_2_vs_2_cont_void_vec_pobs")
         >>> obs, state = env.reset(rng_key)
     """
-    if name not in _builtin_scenarios.keys() and name not in _builtin_base_scenarios:
+    if name not in _builtin_scenarios and name not in _builtin_base_scenarios:
         raise ValueError(f"Scenario {name} not found.")
 
-    if name in _builtin_scenarios.keys():
+    if name in _builtin_scenarios:
         scenario = _builtin_scenarios[name]
     else:
         scenario = _builtin_base_scenarios[name]
