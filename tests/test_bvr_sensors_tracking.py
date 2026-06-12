@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from tests.bvr_helpers import make_bvr_env, make_bvr_state
 from tests.helpers import agent_feature_rows
@@ -29,10 +30,88 @@ def test_radar_track_builds_only_for_live_hostiles_in_forward_range():
 
     track = env._compute_radar_track(agent_state, bvr_state["radar_track"])
 
-    assert track[2, 0] == 1.0  # Enemy 2 is in front of observer 0.
+    assert track[2, 0] > 0.5  # Enemy 2 is in front with strong but range-scaled evidence.
+    assert track[2, 0] < 1.0  # Continuous track gain does not saturate instantly.
     assert track[3, 0] == 0.0  # Enemy 3 is behind observer 0.
     assert track[1, 0] == 0.0  # Friendly aircraft are not radar targets.
     assert track[0, 0] == 0.0  # Self-track is always masked out.
+
+
+def test_radar_score_is_continuous_in_range_and_azimuth():
+    """Verify radar evidence weakens smoothly with range and off-boresight angle."""
+    env = make_bvr_env(
+        n_agents=4,
+        per_agent_team=jnp.array([0, 1, 1, 1], dtype=jnp.int32),
+        radar_range=100.0,
+    )
+    state = make_bvr_state(
+        env,
+        x=[10.0, 20.0, 50.0, 20.0],
+        y=[10.0, 10.0, 10.0, 20.0],
+        z=[5.0, 5.0, 5.0, 5.0],
+        heading=[0.0, 0.0, 0.0, 0.0],
+    )
+
+    score = env._compute_radar_score(state[0])
+
+    assert score[1, 0] > score[2, 0]  # Same boresight angle, farther target.
+    assert score[1, 0] > score[3, 0]  # Same forward range, larger azimuth error.
+    assert score[2, 0] > 0.0
+    assert score[3, 0] > 0.0
+
+
+def test_radar_score_respects_independent_vertical_scan_limit():
+    """Verify the BVR radar has a real elevation gate, not just one broad cone."""
+    env = make_bvr_env(
+        n_agents=3,
+        per_agent_team=jnp.array([0, 1, 1], dtype=jnp.int32),
+        radar_range=100.0,
+        radar_vertical_angle=jnp.deg2rad(20.0),
+    )
+    state = make_bvr_state(
+        env,
+        x=[10.0, 20.0, 20.0],
+        y=[10.0, 10.0, 10.0],
+        z=[5.0, 5.0, 10.0],
+        heading=[0.0, 0.0, 0.0],
+    )
+
+    score = env._compute_radar_score(state[0])
+
+    assert score[1, 0] > 0.0  # Same-altitude target is inside the vertical gate.
+    assert score[2, 0] == 0.0  # High target exceeds the ±10° elevation limit.
+
+
+def test_track_quality_builds_slowly_at_scan_edge_and_decays_when_lost():
+    """Verify weak edge evidence builds slowly while zero evidence decays tracks."""
+    env = make_bvr_env(
+        radar_range=100.0,
+        radar_track_gain=2.0,
+        radar_track_decay=5.0,
+        radar_horizontal_angle=jnp.deg2rad(140.0),
+    )
+    edge_y = 10.0 + 10.0 * jnp.tan(jnp.deg2rad(65.0))
+    edge_state = make_bvr_state(
+        env,
+        x=[10.0, 20.0],
+        y=[10.0, edge_y],
+        z=[5.0, 5.0],
+        heading=[0.0, jnp.pi],
+    )
+    lost_state = make_bvr_state(
+        env,
+        x=[10.0, 5.0],
+        y=[10.0, 10.0],
+        z=[5.0, 5.0],
+        heading=[0.0, jnp.pi],
+        radar_track=jnp.array([[0.0, 0.0], [0.5, 0.0]], dtype=jnp.float32),
+    )
+
+    edge_track = env._compute_radar_track(edge_state[0], edge_state[2]["radar_track"])
+    decayed_track = env._compute_radar_track(lost_state[0], lost_state[2]["radar_track"])
+
+    assert 0.0 < edge_track[1, 0] < 0.05
+    assert decayed_track[1, 0] < 0.5
 
 
 def test_radar_track_decays_and_masks_dead_targets():
@@ -181,8 +260,8 @@ def test_bvr_radar_tracks_are_global_yaw_rotation_invariant():
     base_track = env._compute_radar_track(base_state[0], base_state[2]["radar_track"])
     rotated_track = env._compute_radar_track(rotated_state[0], rotated_state[2]["radar_track"])
 
-    assert base_track[1, 0] == rotated_track[1, 0]
-    assert base_track[0, 1] == rotated_track[0, 1]
+    np.testing.assert_allclose(base_track[1, 0], rotated_track[1, 0], atol=1e-6)
+    np.testing.assert_allclose(base_track[0, 1], rotated_track[0, 1], atol=1e-6)
 
 
 def test_datalink_range_blocks_out_of_range_allied_tracks():

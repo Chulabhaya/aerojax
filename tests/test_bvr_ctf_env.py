@@ -200,6 +200,27 @@ def test_ctf_observation_schema_matches_for_attackers_and_defenders(key):
     assert jnp.array_equal(role_features, expected_roles)
 
 
+def test_ctf_uses_continuous_bvr_radar_scoring():
+    """Verify CTF inherits the same continuous BVR radar evidence model."""
+    env = make_ctf_env(
+        n_agents=3,
+        per_agent_team=jnp.array([0, 1, 1], dtype=jnp.int32),
+        radar_range=100.0,
+    )
+    state = make_ctf_state(
+        env,
+        x=jnp.array([10.0, 20.0, 20.0]),
+        y=jnp.array([10.0, 10.0, 20.0]),
+        z=jnp.array([5.0, 5.0, 5.0]),
+        heading=jnp.array([0.0, 0.0, 0.0]),
+    )
+
+    score = env._compute_radar_score(state[0])
+
+    assert score[1, 0] > score[2, 0]
+    assert score[2, 0] > 0.0
+
+
 def test_ctf_step_is_jittable_with_fixed_four_part_state(key):
     """Verify the CTF step hot path is compatible with ``jax.jit``."""
     env = make_ctf_env()

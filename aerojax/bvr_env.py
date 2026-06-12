@@ -7,6 +7,7 @@ import jax.numpy as jnp
 from aerojax.base_env import (
     AeroJAXBase,
     _aircraft_forward_vector,
+    _pairwise_agent_geometry,
     _wrap_pi,
 )
 
@@ -63,12 +64,12 @@ class AeroJAXBVR(AeroJAXBase):
         kwargs.setdefault("reward_damage", 0.0)
         super().__init__(*args, **kwargs)
 
+        self.radar_range = radar_range
         self.radar_range_sq = jnp.square(radar_range)
         self.radar_horizontal_angle = jnp.clip(radar_horizontal_angle, 0.0, jnp.pi)
         self.radar_vertical_angle = jnp.clip(radar_vertical_angle, 0.0, 0.5 * jnp.pi)
-        self.radar_cos_half_angle = jnp.cos(
-            0.5 * jnp.maximum(self.radar_horizontal_angle, self.radar_vertical_angle)
-        )
+        self.radar_half_horizontal_angle = 0.5 * self.radar_horizontal_angle
+        self.radar_half_vertical_angle = 0.5 * self.radar_vertical_angle
         self.radar_track_gain = radar_track_gain
         self.radar_track_decay = radar_track_decay
         self.min_launch_track_quality = min_launch_track_quality
@@ -144,35 +145,49 @@ class AeroJAXBVR(AeroJAXBase):
             "missile_fuel": zeros_m,
         }
 
-    def _compute_radar_track(self, agent_states: dict, prev_track: jax.Array) -> jax.Array:
-        """Update long-range BVR radar tracks with fixed-shape pairwise geometry.
+    def _compute_radar_score(self, agent_states: dict) -> jax.Array:
+        """Return continuous BVR radar evidence with rows=targets, cols=observers.
 
-        This intentionally uses a simple deterministic range + broad forward-hemisphere
-        model rather than reusing the WVR body-frame cone. It keeps the BVR sensor
-        separate from visual combat and avoids expensive per-pair angle construction in
-        the hot path.
+        Radar uses the same body-frame line-of-sight convention as WVR, but with a
+        longer range and continuous quality instead of a binary gate. A target near
+        the radar boresight and close to the shooter contributes strong track gain;
+        targets near the scan-volume edge contribute weaker evidence; targets outside
+        range or angular limits contribute zero. This makes the horizontal and
+        vertical radar-angle parameters literal while still keeping the hot path as
+        fixed-shape array math.
         """
-        x = agent_states["x"]
-        y = agent_states["y"]
-        z = agent_states["z"]
-        dx = x[:, None] - x[None, :]
-        dy = y[:, None] - y[None, :]
-        dz = z[:, None] - z[None, :]
-        dist_sq = dx * dx + dy * dy + dz * dz
+        geometry = _pairwise_agent_geometry(agent_states)
+        distance = jnp.sqrt(jnp.maximum(geometry["dist_sq"], 1e-6))
 
-        # Radar only needs the observer nose axis and target range; using dot products
-        # keeps the long-range sensor cheaper than the WVR body-frame cone.
-        forward = _aircraft_forward_vector(agent_states)
-        los_forward = dx * forward[None, :, 0] + dy * forward[None, :, 1] + dz * forward[None, :, 2]
-        dist = jnp.sqrt(jnp.maximum(dist_sq, 1e-6))
-        in_radar_cone = (los_forward / dist >= self.radar_cos_half_angle).astype(jnp.float32)
+        # Range evidence is strongest close in and decays smoothly to zero at the
+        # radar range limit. Self/enemy/alive masks are applied after scoring.
+        range_score = jnp.clip(1.0 - distance / jnp.maximum(self.radar_range, 1e-6), 0.0, 1.0)
+
+        # Independent azimuth/elevation scores make the configured horizontal and
+        # vertical scan angles physically interpretable. A zero-width scan is guarded
+        # to avoid division by zero while still producing a zero score off boresight.
+        az_limit = jnp.maximum(self.radar_half_horizontal_angle, 1e-6)
+        el_limit = jnp.maximum(self.radar_half_vertical_angle, 1e-6)
+        az_score = jnp.clip(1.0 - jnp.abs(geometry["yaw_error"]) / az_limit, 0.0, 1.0)
+        el_score = jnp.clip(1.0 - jnp.abs(geometry["pitch_error"]) / el_limit, 0.0, 1.0)
 
         alive = agent_states["alive"]
         can_track = self._enemy_matrix_f32 * alive[:, None] * alive[None, :]
-        in_range = (dist_sq <= self.radar_range_sq).astype(jnp.float32)
-        detected = in_range * in_radar_cone * can_track
+        return range_score * az_score * el_score * can_track
 
-        track_delta = detected * self.radar_track_gain - (1.0 - detected) * self.radar_track_decay
+    def _compute_radar_track(self, agent_states: dict, prev_track: jax.Array) -> jax.Array:
+        """Update long-range BVR radar track quality.
+
+        Track quality integrates continuous radar evidence up and decays when the
+        shooter has no useful radar evidence. The result stays in ``[0, 1]`` and is
+        masked by live hostile pairs, so downstream launch and observation logic can
+        use a single threshold without additional validity checks.
+        """
+        radar_score = self._compute_radar_score(agent_states)
+        alive = agent_states["alive"]
+        can_track = self._enemy_matrix_f32 * alive[:, None] * alive[None, :]
+        no_evidence = (radar_score <= 0.0).astype(jnp.float32)
+        track_delta = radar_score * self.radar_track_gain - no_evidence * self.radar_track_decay
         track = jnp.clip(prev_track + self.time_delta * track_delta, 0.0, 1.0)
         return track * can_track
 

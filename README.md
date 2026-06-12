@@ -35,8 +35,8 @@ obs, state, reward, dones, episode_done = env.step(state, actions, key)
 AeroJAX exposes four concrete environments:
 
 - `AeroJAXWVR`: 3D aircraft controls with visual/cone sensing and direct lock-on damage.
-- `AeroJAXBVR`: 4D action space `[aileron, elevator, throttle, fire]` with radar tracks,
-  fixed missile slots, and missile flyout physics.
+- `AeroJAXBVR`: 4D action space `[aileron, elevator, throttle, fire]` with
+  continuous body-frame radar tracks, fixed missile slots, and missile flyout physics.
 - `AeroJAXBVRCaptureFlag`: BVR radar/missile combat with a team-0 flag-capture
   objective and shared attacker/defender observations.
 - `AeroJAXWaypoint`: 3D aircraft controls with waypoint-specific state, observations, and
