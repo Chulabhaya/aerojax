@@ -9,9 +9,7 @@ import jax.numpy as jnp
 from chex import PRNGKey
 from jax import Array
 
-# ============================================================================ #
-# --- Space Classes --- #
-# ============================================================================ #
+# Space classes.
 
 
 class Box:

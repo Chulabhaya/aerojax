@@ -8,6 +8,7 @@ from tests.helpers import make_env, make_state
 
 
 def test_learned_physics_throttle_roll_and_elevator_have_expected_signs():
+    """Verify flight controls produce the expected one-step physics signs."""
     env = make_env(n_agents=1, per_agent_team=jnp.array([0], dtype=jnp.int32))
     state = make_state(env, x=[5.0], y=[5.0], z=[5.0])[0]
 
@@ -30,6 +31,7 @@ def test_learned_physics_throttle_roll_and_elevator_have_expected_signs():
 
 
 def test_heuristic_physics_tracks_heading_altitude_and_speed_setpoints():
+    """Verify heuristic physics tracks heading, altitude, and speed setpoints."""
     env = make_env(n_agents=1, per_agent_team=jnp.array([0], dtype=jnp.int32))
     state = make_state(env, x=[5.0], y=[5.0], z=[5.0], heading=[0.0], speed=[250.0])[0]
 
@@ -47,6 +49,7 @@ def test_heuristic_physics_tracks_heading_altitude_and_speed_setpoints():
 
 
 def test_dead_agent_position_and_kinematics_are_frozen():
+    """Verify dead agents keep position and kinematics frozen."""
     env = make_env(n_agents=2, per_agent_team=jnp.array([0, 1], dtype=jnp.int32))
     state = make_state(
         env,

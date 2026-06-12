@@ -1,0 +1,232 @@
+"""BVR missile launch, slot accounting, hit, miss, and deactivation tests."""
+
+from __future__ import annotations
+
+import jax.numpy as jnp
+import numpy as np
+
+from tests.bvr_helpers import make_bvr_env, make_bvr_state, set_head_on_state
+
+
+def test_launch_requires_fire_alive_target_track_and_ammo(key):
+    """Verify launches require fire input, a live shooter/target, radar track, and ammo."""
+    env = make_bvr_env(missiles_per_agent=1)
+    _, state = env.reset(key)
+    agent_state, _, bvr_state = set_head_on_state(state)
+    target_for_agent = jnp.array([1, 0], dtype=jnp.int32)
+    actions = jnp.zeros((env.n_agents, 4), dtype=jnp.float32).at[0, 3].set(1.0)
+
+    no_target_state, no_target_launches = env._launch_missiles(
+        agent_state,
+        bvr_state,
+        actions,
+        target_for_agent,
+        jnp.array([False, True]),
+    )
+    assert not bool(no_target_state["missile_spent"][0])
+    assert no_target_launches[0] == 0.0
+
+    launched_state, launch_count = env._launch_missiles(
+        agent_state,
+        bvr_state,
+        actions,
+        target_for_agent,
+        jnp.array([True, False]),
+    )
+    assert bool(launched_state["missile_spent"][0])
+    assert bool(launched_state["missile_alive"][0])
+    assert launch_count[0] == 1.0
+
+    spent_state, no_ammo_launches = env._launch_missiles(
+        agent_state,
+        launched_state,
+        actions,
+        target_for_agent,
+        jnp.array([True, False]),
+    )
+    assert jnp.sum(spent_state["missile_spent"][: env.missiles_per_agent]) == 1
+    assert no_ammo_launches[0] == 0.0
+
+
+def test_multiple_launches_use_each_owners_slots_in_order(key):
+    """Verify each shooter consumes its missile slots in deterministic order."""
+    env = make_bvr_env(missiles_per_agent=2)
+    _, state = env.reset(key)
+    agent_state, _, bvr_state = set_head_on_state(state)
+    target_for_agent = jnp.array([1, 0], dtype=jnp.int32)
+    has_target = jnp.array([True, False])
+    actions = jnp.zeros((env.n_agents, 4), dtype=jnp.float32).at[0, 3].set(1.0)
+
+    bvr_state, first_count = env._launch_missiles(
+        agent_state, bvr_state, actions, target_for_agent, has_target
+    )
+    bvr_state = {**bvr_state, "missile_alive": bvr_state["missile_alive"].at[0].set(False)}
+    bvr_state, second_count = env._launch_missiles(
+        agent_state, bvr_state, actions, target_for_agent, has_target
+    )
+
+    assert first_count[0] == 1.0
+    assert second_count[0] == 1.0
+    assert bool(bvr_state["missile_spent"][0])
+    assert bool(bvr_state["missile_spent"][1])
+    assert bool(bvr_state["missile_alive"][1])
+
+
+def test_launch_initializes_position_target_age_fuel_and_nose_boost(key):
+    """Verify launch state initializes position, target, age, fuel, and nose boost."""
+    env = make_bvr_env(missiles_per_agent=1, missile_launch_boost=250.0)
+    _, state = env.reset(key)
+    agent_state, _, bvr_state = set_head_on_state(state)
+    pitch = jnp.deg2rad(30.0)
+    agent_state = {
+        **agent_state,
+        "pitch": agent_state["pitch"].at[0].set(pitch),
+        "flight_path_angle": agent_state["flight_path_angle"].at[0].set(0.0),
+        "vz": agent_state["vz"].at[0].set(0.0),
+    }
+    target_for_agent = jnp.array([1, 0], dtype=jnp.int32)
+    actions = jnp.zeros((env.n_agents, 4), dtype=jnp.float32).at[0, 3].set(1.0)
+
+    launched_state, _ = env._launch_missiles(
+        agent_state,
+        bvr_state,
+        actions,
+        target_for_agent,
+        jnp.array([True, False]),
+    )
+
+    np.testing.assert_allclose(float(launched_state["missile_x"][0]), 10.0, atol=1e-6)
+    np.testing.assert_allclose(float(launched_state["missile_z"][0]), 5.0, atol=1e-6)
+    assert int(launched_state["missile_target"][0]) == 1
+    assert launched_state["missile_age"][0] == 0.0
+    assert launched_state["missile_fuel"][0] == env.missile_burn_time
+    assert launched_state["missile_vz"][0] > 100.0  # Upward pitch creates lofting energy.
+
+
+def test_inactive_missile_slots_are_not_moved_or_consumed():
+    """Verify inactive missile slots remain stationary and unconsumed."""
+    env = make_bvr_env()
+    state = make_bvr_state(env, x=[10.0, 30.0], y=[10.0, 10.0], z=[5.0, 5.0])
+    agent_state, _, bvr_state = state
+    bvr_state = {
+        **bvr_state,
+        "missile_x": bvr_state["missile_x"].at[0].set(12.0),
+        "missile_vx": bvr_state["missile_vx"].at[0].set(900.0),
+    }
+
+    stepped_state, hit_by_agent, miss_by_owner = env._step_missiles(bvr_state, agent_state)
+
+    assert stepped_state["missile_x"][0] == 12.0
+    assert stepped_state["missile_vx"][0] == 900.0
+    assert not bool(stepped_state["missile_alive"][0])
+    assert not bool(stepped_state["missile_spent"][0])
+    assert not bool(jnp.any(hit_by_agent))
+    assert jnp.all(miss_by_owner == 0.0)
+
+
+def test_proximity_hit_deactivates_missile_and_reports_target_hit():
+    """Verify proximity hits deactivate missiles and report target kills."""
+    env = make_bvr_env(missile_kill_radius=0.2)
+    env.time_delta = 0.0
+    state = make_bvr_state(env, x=[10.0, 20.0], y=[10.0, 10.0], z=[5.0, 5.0])
+    agent_state, _, bvr_state = state
+    bvr_state = {
+        **bvr_state,
+        "missile_x": bvr_state["missile_x"].at[0].set(20.0),
+        "missile_y": bvr_state["missile_y"].at[0].set(10.0),
+        "missile_z": bvr_state["missile_z"].at[0].set(5.0),
+        "missile_alive": bvr_state["missile_alive"].at[0].set(True),
+        "missile_spent": bvr_state["missile_spent"].at[0].set(True),
+        "missile_target": bvr_state["missile_target"].at[0].set(1),
+    }
+
+    stepped_state, hit_by_agent, miss_by_owner = env._step_missiles(bvr_state, agent_state)
+
+    assert bool(hit_by_agent[1])
+    assert not bool(stepped_state["missile_alive"][0])
+    assert miss_by_owner[0] == 0.0
+
+
+def test_timeout_and_dead_target_count_as_misses_for_owner():
+    """Verify timeouts and dead targets count as missile misses for the owner."""
+    env = make_bvr_env(missile_max_flight_time=1.0)
+    state = make_bvr_state(env, x=[10.0, 30.0], y=[10.0, 10.0], z=[5.0, 5.0])
+    agent_state, _, bvr_state = state
+    bvr_state = {
+        **bvr_state,
+        "missile_x": bvr_state["missile_x"].at[0].set(12.0),
+        "missile_y": bvr_state["missile_y"].at[0].set(10.0),
+        "missile_z": bvr_state["missile_z"].at[0].set(5.0),
+        "missile_vx": bvr_state["missile_vx"].at[0].set(300.0),
+        "missile_alive": bvr_state["missile_alive"].at[0].set(True),
+        "missile_spent": bvr_state["missile_spent"].at[0].set(True),
+        "missile_target": bvr_state["missile_target"].at[0].set(1),
+        "missile_age": bvr_state["missile_age"].at[0].set(1.0),
+    }
+
+    timed_out_state, _, timeout_miss = env._step_missiles(bvr_state, agent_state)
+    dead_target_state, _, dead_target_miss = env._step_missiles(
+        {**bvr_state, "missile_age": bvr_state["missile_age"].at[0].set(0.0)},
+        {**agent_state, "alive": agent_state["alive"].at[1].set(0.0)},
+    )
+
+    assert not bool(timed_out_state["missile_alive"][0])
+    assert timeout_miss[0] == 1.0
+    assert not bool(dead_target_state["missile_alive"][0])
+    assert dead_target_miss[0] == 1.0
+
+
+def test_missiles_only_hit_their_assigned_target_not_nearby_friendly_aircraft():
+    """Verify missile proximity checks cannot kill non-target friendly aircraft."""
+    env = make_bvr_env(
+        n_agents=3,
+        per_agent_team=jnp.array([0, 0, 1], dtype=jnp.int32),
+        missile_kill_radius=0.5,
+    )
+    env.time_delta = 0.0
+    state = make_bvr_state(
+        env,
+        x=[10.0, 20.0, 40.0],
+        y=[10.0, 10.0, 10.0],
+        z=[5.0, 5.0, 5.0],
+    )
+    agent_state, _, bvr_state = state
+    bvr_state = {
+        **bvr_state,
+        "missile_x": bvr_state["missile_x"].at[0].set(20.0),
+        "missile_y": bvr_state["missile_y"].at[0].set(10.0),
+        "missile_z": bvr_state["missile_z"].at[0].set(5.0),
+        "missile_alive": bvr_state["missile_alive"].at[0].set(True),
+        "missile_spent": bvr_state["missile_spent"].at[0].set(True),
+        "missile_target": bvr_state["missile_target"].at[0].set(2),
+    }
+
+    stepped_state, hit_by_agent, miss_by_owner = env._step_missiles(bvr_state, agent_state)
+
+    assert not bool(hit_by_agent[1])
+    assert not bool(hit_by_agent[2])
+    assert bool(stepped_state["missile_alive"][0])
+    assert jnp.all(miss_by_owner == 0.0)
+
+
+def test_out_of_bounds_missile_deactivates_and_charges_owner_miss():
+    """Verify boundary exits deactivate missiles and count as misses."""
+    env = make_bvr_env(missile_max_flight_time=100.0)
+    state = make_bvr_state(env, x=[10.0, 30.0], y=[10.0, 10.0], z=[5.0, 5.0])
+    agent_state, _, bvr_state = state
+    bvr_state = {
+        **bvr_state,
+        "missile_x": bvr_state["missile_x"].at[0].set(env.limits[0] - 0.01),
+        "missile_y": bvr_state["missile_y"].at[0].set(10.0),
+        "missile_z": bvr_state["missile_z"].at[0].set(5.0),
+        "missile_vx": bvr_state["missile_vx"].at[0].set(900.0),
+        "missile_alive": bvr_state["missile_alive"].at[0].set(True),
+        "missile_spent": bvr_state["missile_spent"].at[0].set(True),
+        "missile_target": bvr_state["missile_target"].at[0].set(1),
+    }
+
+    stepped_state, hit_by_agent, miss_by_owner = env._step_missiles(bvr_state, agent_state)
+
+    assert not bool(stepped_state["missile_alive"][0])
+    assert not bool(jnp.any(hit_by_agent))
+    assert miss_by_owner[0] == 1.0

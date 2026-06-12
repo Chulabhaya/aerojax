@@ -1,28 +1,25 @@
-# jax_to_torch_transfer_demo.py
+"""Demonstrate Flax-to-PyTorch recurrent actor/critic weight transfer."""
+
 import functools
 import math
 
 import distrax
 import flax.linen as nn
-
-# ----- JAX/Flax -----
 import jax
 import jax.numpy as jnp
 import numpy as np
-
-# ----- PyTorch -----
 import torch
 import torch.nn as tnn
 import torch.nn.functional as F
 from flax.linen.initializers import constant, orthogonal
 from torch.distributions import Independent, Normal
 
-# =========================
-# Flax models (as provided)
-# =========================
+# Flax reference models.
 
 
 class ScannedRNN(nn.Module):
+    """Minimal Flax GRU wrapper matching the recurrent policy checkpoint structure."""
+
     @functools.partial(
         nn.scan,
         variable_broadcast="params",
@@ -32,6 +29,7 @@ class ScannedRNN(nn.Module):
     )
     @nn.compact
     def __call__(self, carry, x):
+        """Apply the module to the provided inputs."""
         rnn_state = carry
         ins, resets = x
         rnn_state = jnp.where(
@@ -44,16 +42,20 @@ class ScannedRNN(nn.Module):
 
     @staticmethod
     def initialize_carry(batch_size, hidden_size):
+        """Create an initial recurrent hidden state with the requested batch shape."""
         cell = nn.GRUCell(features=hidden_size)
         return cell.initialize_carry(jax.random.PRNGKey(0), (batch_size, hidden_size))
 
 
 class ActorRNN(nn.Module):
+    """Flax recurrent actor network used to demonstrate weight transfer."""
+
     action_dim: int
     config: dict
 
     @nn.compact
     def __call__(self, hidden, x):
+        """Apply the module to the provided inputs."""
         obs, actions, agent_id, dones = x
         combined = jnp.concatenate((obs, actions, agent_id), axis=-1)
         embedding = nn.Dense(
@@ -81,10 +83,13 @@ class ActorRNN(nn.Module):
 
 
 class CriticRNN(nn.Module):
+    """Flax recurrent critic network used to demonstrate weight transfer."""
+
     config: dict
 
     @nn.compact
     def __call__(self, hidden, x):
+        """Apply the module to the provided inputs."""
         joint_obs, joint_actions, dones = x
         combined = jnp.concatenate((joint_obs, joint_actions), axis=-1)
         embedding = nn.Dense(
@@ -107,12 +112,11 @@ class CriticRNN(nn.Module):
         return hidden, jnp.squeeze(critic, axis=-1)  # values: [T,B]
 
 
-# =========================
-# PyTorch equivalents
-# =========================
+# PyTorch equivalent models.
 
 
 def orthogonal_(layer: tnn.Linear, gain: float):
+    """Initialize a PyTorch tensor with an orthogonal matrix and gain."""
     tnn.init.orthogonal_(layer.weight, gain)
     if layer.bias is not None:
         tnn.init.zeros_(layer.bias)
@@ -122,12 +126,14 @@ class ScannedGRU(tnn.Module):
     """Time-major GRUCell loop with per-timestep resets."""
 
     def __init__(self, hidden_size: int):
+        """Initialize module layers and recurrent state dimensions."""
         super().__init__()
         self.hidden_size = hidden_size
         self.cell = tnn.GRUCell(input_size=hidden_size, hidden_size=hidden_size)
 
     @torch.no_grad()
     def initialize_carry(self, batch_size: int, device=None, dtype=None):
+        """Create an initial recurrent hidden state with the requested batch shape."""
         return torch.zeros(batch_size, self.hidden_size, device=device, dtype=dtype)
 
     def forward(self, h0: torch.Tensor, inputs: torch.Tensor, dones: torch.Tensor):
@@ -149,7 +155,10 @@ class ScannedGRU(tnn.Module):
 
 
 class ActorRNNTorch(tnn.Module):
+    """PyTorch recurrent actor matching the Flax actor layout."""
+
     def __init__(self, obs_dim: int, act_dim: int, agent_id_dim: int, config: dict):
+        """Initialize module layers and recurrent state dimensions."""
         super().__init__()
         self.fc_dim = int(config["FC_DIM_SIZE"])
         self.gru_hidden_dim = int(config["GRU_HIDDEN_DIM"])
@@ -162,16 +171,18 @@ class ActorRNNTorch(tnn.Module):
         self.post2 = tnn.Linear(self.gru_hidden_dim, self.action_dim)
         self.log_std = tnn.Parameter(torch.zeros(self.action_dim))
 
-        # init (will be overwritten by transfer)
+        # Initial weights are overwritten by the transfer step.
         orthogonal_(self.embed, math.sqrt(2.0))
         orthogonal_(self.post1, 2.0)
         orthogonal_(self.post2, 0.01)
 
     @torch.no_grad()
     def initial_state(self, batch_size: int, device=None, dtype=None):
+        """Return a zero-valued recurrent hidden state for a batch."""
         return self.rnn.initialize_carry(batch_size, device=device, dtype=dtype)
 
     def forward(self, hidden, x):
+        """Run a forward pass through the PyTorch recurrent model."""
         obs, actions, agent_id, dones = x  # [T,B,*]
         combined = torch.cat([obs, actions, agent_id], dim=-1)  # [T,B,in_dim]
         emb = F.relu(self.embed(combined))  # [T,B,FC]
@@ -184,7 +195,10 @@ class ActorRNNTorch(tnn.Module):
 
 
 class CriticRNNTorch(tnn.Module):
+    """PyTorch recurrent critic matching the Flax critic layout."""
+
     def __init__(self, joint_obs_dim: int, joint_act_dim: int, config: dict):
+        """Initialize module layers and recurrent state dimensions."""
         super().__init__()
         self.fc_dim = int(config["FC_DIM_SIZE"])
         self.gru_hidden_dim = int(config["GRU_HIDDEN_DIM"])
@@ -201,9 +215,11 @@ class CriticRNNTorch(tnn.Module):
 
     @torch.no_grad()
     def initial_state(self, batch_size: int, device=None, dtype=None):
+        """Return a zero-valued recurrent hidden state for a batch."""
         return self.rnn.initialize_carry(batch_size, device=device, dtype=dtype)
 
     def forward(self, hidden, x):
+        """Run a forward pass through the PyTorch recurrent model."""
         joint_obs, joint_actions, dones = x
         combined = torch.cat([joint_obs, joint_actions], dim=-1)  # [T,B,in_dim]
         emb = F.relu(self.embed(combined))  # [T,B,FC]
@@ -213,17 +229,17 @@ class CriticRNNTorch(tnn.Module):
         return h_seq[-1], v
 
 
-# =========================
-# Transfer helpers (Flax → Torch)
-# =========================
+# Transfer helpers from Flax to PyTorch.
 
 
 def _to_torch(x):
-    # jnp/np -> torch tensor (float32)
+    # Convert JAX/NumPy arrays to float32 PyTorch tensors.
+    """Convert a JAX/NumPy array to a PyTorch float tensor."""
     return torch.from_numpy(np.array(x)).float()
 
 
 def load_flax_dense_into_linear(flax_dense: dict, linear: tnn.Linear):
+    """Copy Flax Dense parameters into an equivalent PyTorch Linear layer."""
     W = _to_torch(flax_dense["kernel"]).T.contiguous()  # [out,in]
     b = _to_torch(flax_dense.get("bias", np.zeros(linear.out_features)))
     with torch.no_grad():
@@ -262,7 +278,8 @@ def load_flax_grucell_into_torch(flax_gru: dict, gru_cell: tnn.GRUCell):
 
 
 def find_key_with_prefix(d, prefix):
-    # find first key that starts with prefix (e.g., "Dense_", "ScannedRNN_")
+    # Find the first parameter key matching a Flax module prefix.
+    """Find the first parameter key whose slash-joined path starts with a prefix."""
     for k in d:
         if k.startswith(prefix):
             return k
@@ -274,6 +291,7 @@ def load_flax_actor_into_torch(flax_params: dict, actor: ActorRNNTorch):
     # {'Dense_0': {...},
     #  'ScannedRNN_0': {'GRUCell_0': {... six dense ...}},
     #  'Dense_1': {...}, 'Dense_2': {...}, 'log_std': ...}
+    """Transfer compatible Flax actor parameters into the PyTorch actor."""
     k_dense0 = find_key_with_prefix(flax_params, "Dense_")
     load_flax_dense_into_linear(flax_params[k_dense0], actor.embed)
 
@@ -281,9 +299,9 @@ def load_flax_actor_into_torch(flax_params: dict, actor: ActorRNNTorch):
     k_gru = find_key_with_prefix(flax_params[k_scan], "GRUCell_")
     load_flax_grucell_into_torch(flax_params[k_scan][k_gru], actor.rnn.cell)
 
-    # Find remaining Dense_* by sorting keys
+    # Find remaining Dense_* layers by sorted module key.
     dense_keys = sorted([k for k in flax_params if k.startswith("Dense_")])
-    # dense_keys[0] already used for embed; next two are post1, post2
+    # dense_keys[0] is the embed layer; the next two are post-MLP layers.
     load_flax_dense_into_linear(flax_params[dense_keys[1]], actor.post1)
     load_flax_dense_into_linear(flax_params[dense_keys[2]], actor.post2)
 
@@ -292,6 +310,7 @@ def load_flax_actor_into_torch(flax_params: dict, actor: ActorRNNTorch):
 
 
 def load_flax_critic_into_torch(flax_params: dict, critic: CriticRNNTorch):
+    """Transfer compatible Flax critic parameters into the PyTorch critic."""
     k_dense0 = find_key_with_prefix(flax_params, "Dense_")
     load_flax_dense_into_linear(flax_params[k_dense0], critic.embed)
 
@@ -304,13 +323,12 @@ def load_flax_critic_into_torch(flax_params: dict, critic: CriticRNNTorch):
     load_flax_dense_into_linear(flax_params[dense_keys[2]], critic.post2)
 
 
-# =========================
-# Demo: init → transfer → compare
-# =========================
+# Demo flow: initialize, transfer, compare.
 
 
 def main():
-    # ---- Shapes / config ----
+    # Shapes and configuration.
+    """Run the standalone Flax-to-PyTorch transfer demonstration."""
     seed = 100
     key = jax.random.PRNGKey(seed)
     T, B = 5, 3
@@ -321,7 +339,7 @@ def main():
     gru_head_dim = 12  # GRU_HIDDEN_DIM
     cfg = {"FC_DIM_SIZE": fc_dim, "GRU_HIDDEN_DIM": gru_head_dim}
 
-    # Dummy inputs (time-major)
+    # Create dummy time-major inputs.
     key, *sub = jax.random.split(key, 7)
     obs = jax.random.normal(sub[0], (T, B, obs_dim))
     acts = jax.random.normal(sub[1], (T, B, act_dim))
@@ -331,7 +349,7 @@ def main():
     joint_obs = jax.random.normal(sub[4], (T, B, obs_dim * 2))  # example joint dims
     joint_acts = jax.random.normal(sub[5], (T, B, act_dim * 2))
 
-    # ---- Flax init ----
+    # Initialize Flax model.
     actor_flax = ActorRNN(action_dim=act_dim, config=cfg)
     critic_flax = CriticRNN(config=cfg)
 
@@ -342,23 +360,23 @@ def main():
     actor_vars = actor_flax.init(actor_key, h0_actor, (obs, acts, agent_id, dones))
     critic_vars = critic_flax.init(critic_key, h0_critic, (joint_obs, joint_acts, dones))
 
-    # Flax forward
+    # Run the Flax forward pass.
     hF_actor, pi_jax = actor_flax.apply(actor_vars, h0_actor, (obs, acts, agent_id, dones))
     hF_critic, v_jax = critic_flax.apply(critic_vars, h0_critic, (joint_obs, joint_acts, dones))
     mu_jax = pi_jax.mean()  # [T,B,A]
     std_jax = pi_jax.stddev()  # [T,B,A]
 
-    # ---- Torch init (matching shapes) ----
+    # Initialize PyTorch model with matching shapes.
     actor_t = ActorRNNTorch(obs_dim, act_dim, agent_id_dim, cfg)
     critic_t = CriticRNNTorch(joint_obs.shape[-1], joint_acts.shape[-1], cfg)
     h0_actor_t = actor_t.initial_state(B)
     h0_critic_t = critic_t.initial_state(B)
 
-    # ---- Transfer Flax → Torch ----
+    # Transfer Flax weights to PyTorch.
     load_flax_actor_into_torch(actor_vars["params"], actor_t)
     load_flax_critic_into_torch(critic_vars["params"], critic_t)
 
-    # ---- Torch forward on same inputs ----
+    # Run the PyTorch forward pass on the same inputs.
     obs_t = torch.from_numpy(np.array(obs)).float()
     acts_t = torch.from_numpy(np.array(acts)).float()
     agent_id_t = torch.from_numpy(np.array(agent_id)).float()
@@ -373,8 +391,9 @@ def main():
     mu_t = dist_t.mean  # [T,B,A]
     std_t = dist_t.stddev  # [T,B,A]
 
-    # ---- Compare ----
+    # Compare.
     def max_abs(a, b):
+        """Return the maximum absolute difference between two tensors."""
         return float(np.max(np.abs(np.array(a) - np.array(b))))
 
     print("== Actor ==")
@@ -386,7 +405,7 @@ def main():
     print("Δ final hidden:", max_abs(hF_critic, hF_critic_t))
     print("Δ values:", max_abs(v_jax, v_t))
 
-    # Optional strict assertions (tolerances for float32)
+    # Optional strict assertions use float32 tolerances.
     atol = 1e-5
     assert np.allclose(np.array(hF_actor), np.array(hF_actor_t), atol=atol)
     assert np.allclose(np.array(mu_jax), np.array(mu_t), atol=atol)

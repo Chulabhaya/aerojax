@@ -1,3 +1,5 @@
+"""Render a saved checkpoint policy against a learned opponent policy."""
+
 import hydra
 import jax
 import jax.numpy as jnp
@@ -27,6 +29,7 @@ from aerojax import ScenarioBuilder
 
 
 def _to_uint8(frames: np.ndarray) -> np.ndarray:
+    """Convert a floating-point RGB frame to uint8 image data."""
     frames = np.asarray(frames)
     if frames.dtype == np.uint8:
         return frames
@@ -38,17 +41,18 @@ def _to_uint8(frames: np.ndarray) -> np.ndarray:
 
 def save_animation(
     frames: np.ndarray,
-    path: str = "episode.gif",  # ".mp4" also works
+    path: str = "episode.gif",
     fps: int = 30,
-    start_t: int = 0,  # used only if dones=None
+    start_t: int = 0,
     dpi: int = 100,
-    dones: np.ndarray | None = None,  # <-- add this
+    dones: np.ndarray | None = None,
 ):
+    """Save collected RGB frames as an animated GIF or video file."""
     frames = _to_uint8(frames)
     T, H, W, C = frames.shape
     assert C == 3
 
-    # Build per-frame labels
+    # Build per-frame labels.
     if dones is None:
         labels = np.arange(start_t, start_t + T, dtype=int)
     else:
@@ -57,17 +61,17 @@ def save_animation(
         labels = np.empty(T, dtype=int)
         counter = 0
         for i in range(T):
-            # show 0 on frames where done[i] is True; otherwise keep counting
+            # Show 0 on terminal frames; otherwise keep counting elapsed steps.
             labels[i] = 0 if dones[i] else counter
             counter = 0 if dones[i] else (counter + 1)
 
-    # Figure exactly sized to the frame, no padding/margins
+    # Size the figure to the frame with no padding or margins.
     fig = plt.figure(figsize=(W / dpi, H / dpi), dpi=dpi, frameon=False)
-    ax = fig.add_axes([0, 0, 1, 1])  # fill entire figure
+    ax = fig.add_axes([0, 0, 1, 1])
     ax.set_axis_off()
     im = ax.imshow(frames[0], animated=True, interpolation="nearest", aspect="equal")
 
-    # readable timestep label with black outline
+    # Use a readable timestep label with a black outline.
     txt = ax.text(
         0.02,
         0.98,
@@ -81,11 +85,13 @@ def save_animation(
     )
 
     def init():
+        """Initialize the matplotlib artists used by the animation."""
         im.set_data(frames[0])
         txt.set_text(f"t={labels[0]:04d}")
         return im, txt
 
     def update(i):
+        """Update matplotlib artists for a single animation frame."""
         im.set_data(frames[i])
         txt.set_text(f"t={labels[i]:04d}")
         return im, txt
@@ -94,7 +100,7 @@ def save_animation(
         fig, update, init_func=init, frames=T, interval=1000 / fps, blit=True
     )
 
-    # choose writer based on extension; also ensure no extra padding on save
+    # Choose writer from extension and avoid extra save padding.
     ext = path.split(".")[-1].lower()
     if ext in {"mp4", "m4v", "mov"}:
         writer = animation.FFMpegWriter(
@@ -113,7 +119,8 @@ def save_animation(
 
 
 def render(config: DictConfig):
-    # --- Initialize environment --- #
+    """Run a rollout, collect render frames, and save visualization outputs."""
+    # Rendering is intentionally outside the JAX hot path.
     scenario = ScenarioBuilder.from_config(config.env.scenario.task_config)
     base_env = scenario.make(**config.env.kwargs)
 
@@ -135,9 +142,9 @@ def render(config: DictConfig):
         )
     )
 
-    # --- Initialize actor and critic --- #
-    # We don't actually need the critic for inference, just doing it right now
-    # because of the existing checkpoint loading process expecting both networks
+    # Initialize actor and critic.
+    # The critic is not used for inference, but checkpoint loading expects both networks.
+
     actor_pre_torso = hydra.utils.instantiate(config.network.actor_network.pre_torso)
     actor_post_torso = hydra.utils.instantiate(config.network.actor_network.post_torso)
     action_head, _ = get_action_head(env.action_spec)
@@ -157,7 +164,7 @@ def render(config: DictConfig):
         centralised_critic=True,
     )
 
-    # Initialise observation with obs of all agents.
+    # Initialize observation with obs of all agents.
     num_agents = env.num_agents
     init_obs = env.observation_spec.generate_value()
     init_obs = tree.map(
@@ -170,7 +177,7 @@ def render(config: DictConfig):
     init_done = jnp.zeros((1, 1, num_agents), dtype=bool)
     init_obs_done = (init_obs, init_done)
 
-    # Initialise hidden state.
+    # Initialize hidden state.
     init_policy_hstate = ScannedRNN.initialize_carry(
         (1, num_agents), config.network.hidden_state_dim
     )
@@ -184,21 +191,21 @@ def render(config: DictConfig):
     critic_params = critic_network.init(critic_net_key, init_critic_hstate, init_obs_done)
     params = Params(actor_params, critic_params)
 
-    # --- Load pre-trained weights of actor --- #
+    # Load pre-trained weights of actor.
     config.logger.system_name = "rec_mappo"
-    # Need to provide specific checkpoint UID to load from
+    # Provide the checkpoint UID to load.
     loaded_checkpoint = Checkpointer(
         model_name=config.logger.system_name,
         rel_dir="checkpoints",
         checkpoint_uid="fixed_probability_cone_180_view_depth_2.45_damage_depth_1.0_selfplay",
     )
-    # Restore the learner state from the checkpoint
+    # Restore the learner state from the checkpoint.
     restored_params, _ = loaded_checkpoint.restore_params(
         input_params=params, restore_hstates=False, THiddenState=HiddenStates
     )
     actor_params = restored_params.actor_params
 
-    # --- Run an episode with loaded policy --- #
+    # Run an episode with loaded policy.
     key, env_key, learner_key = jax.random.split(key, 3)
     env_states, timesteps = jax.vmap(env.reset, in_axes=(0))(
         env_key[jnp.newaxis, :],
@@ -246,15 +253,15 @@ def render(config: DictConfig):
         return learner_state, metrics
 
     def _run_episode(learner_state):
+        """Roll out one episode and collect render snapshots for visualization."""
         learner_state, metrics = jax.lax.scan(_env_step, learner_state, None, 500)
         return metrics
 
     run_episode_jit = jax.jit(_run_episode)
     frames, dones = run_episode_jit(learner_state)
-    frames = np.asarray(frames.squeeze(1))  # Get rid of fake batch dimension
-    dones = np.asarray(dones.squeeze(1))[
-        :, 0
-    ]  # Get done of just single agent since there's a shared environment done
+    # Remove the fake batch dimension introduced for vmapped rollout collection.
+    frames = np.asarray(frames.squeeze(1))
+    dones = np.asarray(dones.squeeze(1))[:, 0]
     _ = save_animation(frames, "episode.gif", fps=30, dpi=100, dones=dones)
 
 
@@ -268,7 +275,7 @@ def hydra_entry_point(cfg: DictConfig) -> float:
     # Allow dynamic attributes.
     OmegaConf.set_struct(cfg, False)
 
-    # Run renderer
+    # Run renderer.
     render(cfg)
 
 

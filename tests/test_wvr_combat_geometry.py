@@ -10,6 +10,7 @@ from tests.helpers import agent_feature_rows, make_env, make_state
 
 
 def _visible_to_agent0(env, state):
+    """Return whether agent 0 observes agent 1 after one deterministic WVR step."""
     obs, next_state, reward, dones, done = env.step(
         state, jnp.zeros((env.n_agents, 3), dtype=jnp.float32), jax.random.PRNGKey(123)
     )
@@ -18,6 +19,7 @@ def _visible_to_agent0(env, state):
 
 
 def test_view_cone_horizontal_boundary_uses_inclusive_half_angle():
+    """Verify horizontal WVR cone boundaries are inclusive at the half angle."""
     half_angle = jnp.deg2rad(20.0)
     eps = jnp.deg2rad(0.25)
     env = make_env(
@@ -50,6 +52,7 @@ def test_view_cone_horizontal_boundary_uses_inclusive_half_angle():
 
 
 def test_view_cone_vertical_boundary_uses_inclusive_half_angle():
+    """Verify vertical WVR cone boundaries are inclusive at the half angle."""
     half_angle = jnp.deg2rad(15.0)
     eps = jnp.deg2rad(0.25)
     env = make_env(
@@ -82,6 +85,7 @@ def test_view_cone_vertical_boundary_uses_inclusive_half_angle():
 
 
 def test_damage_cone_boundary_controls_lock_even_when_view_cone_is_wider():
+    """Verify the damage cone controls lock when the visual cone is wider."""
     half_angle = jnp.deg2rad(10.0)
     eps = jnp.deg2rad(0.25)
     env = make_env(
@@ -127,6 +131,7 @@ def test_damage_cone_boundary_controls_lock_even_when_view_cone_is_wider():
 
 
 def test_roll_rotates_sensor_frame_for_vertical_cone_geometry():
+    """Verify roll rotates the vertical sensor frame consistently."""
     env = make_env(
         cone_depth=6.0,
         cone_horizontal_angle=jnp.deg2rad(30.0),
@@ -160,6 +165,7 @@ def test_roll_rotates_sensor_frame_for_vertical_cone_geometry():
 
 
 def test_detection_and_damage_are_global_yaw_rotation_invariant():
+    """Verify detection and damage are invariant to global yaw rotation."""
     env = make_env(
         cone_depth=6.0,
         cone_horizontal_angle=jnp.deg2rad(70.0),
@@ -203,6 +209,7 @@ def test_detection_and_damage_are_global_yaw_rotation_invariant():
 
 
 def test_damage_tracking_has_min_time_reset_and_max_saturation():
+    """Verify WVR tracking respects min-time, reset, and saturation behavior."""
     env = make_env(
         cone_depth=6.0,
         cone_horizontal_angle=jnp.deg2rad(90.0),
@@ -262,6 +269,7 @@ def test_damage_tracking_has_min_time_reset_and_max_saturation():
 
 
 def test_observation_body_frame_forward_right_up_and_sort_order():
+    """Verify WVR observation rows use body-frame axes and stable sort order."""
     env = make_env(
         n_agents=4,
         per_agent_team=jnp.array([0, 1, 1, 1], dtype=jnp.int32),
@@ -294,6 +302,7 @@ def test_observation_body_frame_forward_right_up_and_sort_order():
 
 
 def test_collision_cylinder_edges_require_xy_and_altitude_overlap():
+    """Verify collision cylinders require both XY and altitude overlap."""
     env = make_env(
         collision_range=1.0,
         collision_altitude=0.5,

@@ -1,8 +1,11 @@
 # AeroJAX
 
-AeroJAX is a JAX-based multi-agent aerial combat reinforcement-learning environment with simplified 3D flight dynamics, cone-based sensing, lock-on damage, optional obstacles, and heterogeneous agent capabilities.
+AeroJAX is a JAX-based multi-agent aerial environment with simplified 3D flight
+dynamics and task-specific environments for within-visual-range combat,
+beyond-visual-range missile combat, BVR capture-the-flag, and waypoint navigation.
 
-The project is based on [Gigastep](https://github.com/mlech26l/gigastep) and is designed for fast vectorized simulation in MARL experiments.
+The project is based on [Gigastep](https://github.com/mlech26l/gigastep) and is
+designed for fast vectorized simulation in MARL experiments.
 
 ## Install
 
@@ -17,41 +20,70 @@ import jax
 import jax.numpy as jnp
 from aerojax import make_scenario
 
-# Built-in scenarios use the pattern:
-# <base>_<fobs|pobs>_vec_<maps|void>_cont
-env = make_scenario("identical_2_vs_2_pobs_vec_void_cont")
+# Built-in scenarios are task-explicit: wvr_*, bvr_*, or waypoint_*.
+env = make_scenario("wvr_2_vs_2")
 
 key = jax.random.PRNGKey(0)
 obs, state = env.reset(key)
 
-actions = jnp.zeros((env.n_agents, 3), dtype=jnp.float32)
+actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
 obs, state, reward, dones, episode_done = env.step(state, actions, key)
 ```
 
-Actions are continuous triples in `[-1, 1]` per agent:
+## Environments
 
-- `aileron`: roll-rate command
-- `elevator`: angle-of-attack-rate command
-- `throttle`: thrust command mapped to `[0, 1]`
+AeroJAX exposes four concrete environments:
 
-## Scenarios
+- `AeroJAXWVR`: 3D aircraft controls with visual/cone sensing and direct lock-on damage.
+- `AeroJAXBVR`: 4D action space `[aileron, elevator, throttle, fire]` with radar tracks,
+  fixed missile slots, and missile flyout physics.
+- `AeroJAXBVRCaptureFlag`: BVR radar/missile combat with a team-0 flag-capture
+  objective and shared attacker/defender observations.
+- `AeroJAXWaypoint`: 3D aircraft controls with waypoint-specific state, observations, and
+  waypoint-hit rewards.
 
-Use `aerojax.list_scenarios()` to inspect available built-in scenario names, or build custom scenarios with `ScenarioBuilder`.
+All four reuse the shared aircraft dynamics, map sampling, collision geometry, rendering
+metadata, and vectorized API setup from `AeroJAXBase`.
+
+## Built-in scenarios
+
+Use `aerojax.list_scenarios()` to inspect available built-in scenario names. The default
+registry is intentionally small and task-explicit:
+
+```text
+wvr_1_vs_1
+wvr_2_vs_2
+wvr_4_vs_4
+bvr_1_vs_1
+bvr_2_vs_2
+bvr_4_vs_4
+bvr_ctf_1_vs_1
+bvr_ctf_2_vs_2
+bvr_ctf_4_vs_4
+waypoint_single_agent
+waypoint_formation
+waypoint_multi_agent
+```
+
+Custom scenarios can be built with `ScenarioBuilder`:
 
 ```python
 from aerojax import ScenarioBuilder
 
 builder = ScenarioBuilder()
+builder.set_environment("bvr")
 builder.add_type(team=0, agent_type="default")
 builder.add_type(team=1, agent_type="faster")
-builder.set_map("empty")
+builder.set_map("empty", map_size=(100, 100))
 
-env = builder.make(max_episode_length=500)
+env = builder.make(limit_z=25.0, max_episode_length=800)
 ```
 
 ## Testing
 
-AeroJAX includes a pytest suite covering core reset/step behavior, physics control responses, sensor visibility, communication filtering, damage, collision/out-of-bounds rewards, waypoint stepping, and scenario construction.
+AeroJAX includes a pytest suite covering reset/step behavior, shared aircraft physics,
+WVR combat geometry and rewards, BVR radar/missile logic, BVR CTF objectives,
+waypoint observations and rewards, scenario construction, and JIT/vectorization invariants.
 
 ```bash
 pip install -e .[dev]

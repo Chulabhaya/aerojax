@@ -7,9 +7,7 @@ for various tactical scenarios in the AeroJAX environment.
 import jax.numpy as jnp
 from jax import Array
 
-# ============================================================================ #
-# --- Helper Functions --- #
-# ============================================================================ #
+# Helper functions.
 
 
 def flip_start_pos(map: dict[str, Array]) -> dict[str, Array]:
@@ -34,14 +32,12 @@ def flip_start_pos(map: dict[str, Array]) -> dict[str, Array]:
     return map
 
 
-# ============================================================================ #
-# --- Built-in Map Definitions --- #
-# ============================================================================ #
+# Built-in map definitions.
 
 
 _builtin_maps = {}
 
-# --- Empty Map --- #
+# Empty map.
 _builtin_maps["empty"] = {
     "boxes": jnp.zeros((0, 4), dtype=jnp.float32),
     "start_pos_team_a": jnp.array([1, 1, 4, 9], dtype=jnp.float32),
@@ -53,7 +49,7 @@ _builtin_maps["empty"] = {
 }
 _builtin_maps["empty_flipped"] = flip_start_pos(_builtin_maps["empty"])
 
-# --- Two Rooms Map --- #
+# Two-room map.
 _builtin_maps["two_rooms1"] = {
     "boxes": jnp.array(
         [
@@ -71,7 +67,7 @@ _builtin_maps["two_rooms1"] = {
 }
 _builtin_maps["two_rooms2_flipped"] = flip_start_pos(_builtin_maps["two_rooms1"])
 
-# --- Four Rooms Map --- #
+# Four-room map.
 _builtin_maps["four_rooms"] = {
     "boxes": jnp.array(
         [
@@ -91,7 +87,7 @@ _builtin_maps["four_rooms"] = {
 }
 _builtin_maps["four_rooms_flipped"] = flip_start_pos(_builtin_maps["four_rooms"])
 
-# --- Center Block Map --- #
+# Center-block map.
 _builtin_maps["center_block"] = {
     "boxes": jnp.array(
         [
@@ -109,9 +105,7 @@ _builtin_maps["center_block"] = {
 _builtin_maps["center_block_flipped"] = flip_start_pos(_builtin_maps["center_block"])
 
 
-# ============================================================================ #
-# --- Map Processing Functions --- #
-# ============================================================================ #
+# Map processing functions.
 
 
 def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str, Array]:
@@ -142,7 +136,7 @@ def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str,
     Raises:
         ValueError: If unknown map name is specified.
     """
-    # --- Select Maps --- #
+    # Select maps.
     if maps == "all":
         list_of_maps = _builtin_maps
     elif maps == "empty":
@@ -155,8 +149,8 @@ def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str,
     else:
         raise ValueError(f"Unknown map name {maps}")
 
-    # --- Pad Maps to Same Size --- #
-    # Required for vmapping across different maps
+    # Pad maps to the same size.
+    # Padding keeps map tensors compatible with vmap.
     max_map_size = max([m["boxes"].shape[0] for m in list_of_maps.values()])
     maps_boxes = []
     maps_start_pos_a = []
@@ -175,7 +169,7 @@ def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str,
         maps_start_height_a.append(v["start_height_team_a"])
         maps_start_height_b.append(v["start_height_team_b"])
 
-    # --- Stack Arrays --- #
+    # Stack map arrays.
     maps_boxes = jnp.stack(maps_boxes, axis=0)
     maps_start_pos_a = jnp.stack(maps_start_pos_a, axis=0)
     maps_start_pos_b = jnp.stack(maps_start_pos_b, axis=0)
@@ -184,12 +178,12 @@ def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str,
     maps_start_height_a = jnp.stack(maps_start_height_a, axis=0)
     maps_start_height_b = jnp.stack(maps_start_height_b, axis=0)
 
-    # --- Scale Maps from [0, 10] to [0, limits] --- #
+    # Scale maps from [0, 10] to [0, limits].
     normalizer = jnp.array([[[10, 10, 10, 10]]])
     de_normalizer = jnp.array([[limits[0], limits[1], limits[0], limits[1]]])
     maps_boxes = maps_boxes / normalizer * de_normalizer
 
-    # Scale start positions (one less dimension than boxes)
+    # Start-position boxes have one less spatial dimension than obstacle boxes.
     maps_start_pos_a = maps_start_pos_a / normalizer[0] * de_normalizer[0]
     maps_start_pos_b = maps_start_pos_b / normalizer[0] * de_normalizer[0]
 

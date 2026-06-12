@@ -1,3 +1,5 @@
+"""Render a saved checkpoint policy against scripted heuristic opponents."""
+
 import hydra
 import jax
 import jax.numpy as jnp
@@ -23,13 +25,14 @@ from aerojax import ScenarioBuilder
 def animate_topdown_and_altitude(
     render_seq, env_limits, fps=30, out_path="episode.mp4", show_labels=True, show_altitude=True
 ):
-    # --- Unpack time-varying arrays (T, N) ---
+    """Build and save a top-down plus altitude animation from recorded frames."""
+    # Convert traced/JAX frame arrays to NumPy once before matplotlib work.
     x = np.asarray(render_seq["x"])  # (T, N)
     y = np.asarray(render_seq["y"])  # (T, N)
     z = np.asarray(render_seq["z"])  # (T, N)
     alive = np.asarray(render_seq["alive"]) > 0  # (T, N) bool
 
-    # --- Collapse time for constant arrays ---
+    # Collapse time for constant arrays.
     team = np.asarray(render_seq["team"])  # (T, N) or (N,)
     agent_id = np.asarray(render_seq["agent_id"])  # (T, N) or (N,)
 
@@ -42,15 +45,15 @@ def animate_topdown_and_altitude(
     t_vals = np.arange(T)
     x_max, y_max = env_limits[0], env_limits[1]
 
-    # Mask dead agents in altitude so lines break at death
+    # Mask dead agents in altitude so lines break at death.
     z_plot = z.astype(float).copy()
     z_plot[~alive] = np.nan
 
-    # Team masks (constant across time)
+    # Team masks are constant across time.
     blue_mask = team == 0
     red_mask = team == 1
 
-    # Figure & axes
+    # Figure and axes.
     if show_altitude:
         fig = plt.figure(figsize=(10, 5), dpi=140)
         ax_top = fig.add_subplot(1, 2, 1)
@@ -59,7 +62,7 @@ def animate_topdown_and_altitude(
         fig = plt.figure(figsize=(6, 5), dpi=140)
         ax_top = fig.add_subplot(1, 1, 1)
 
-    # --- Top-down setup ---
+    # Top-down plot setup.
     ax_top.set_title("Top-down (X–Y)")
     ax_top.set_xlim(0, x_max)
     ax_top.set_ylim(0, y_max)
@@ -71,7 +74,7 @@ def animate_topdown_and_altitude(
     scat_red = ax_top.scatter([], [], s=20, label="Red", alpha=0.9, marker="s")
     ax_top.legend(loc="upper right", fontsize=8)
 
-    # --- Agent labels for top-down view ---
+    # Agent labels for the top-down view.
     labels = [f"{'B' if int(team[j]) == 0 else 'R'}{int(agent_id[j])}" for j in range(N)]
     text_annotations = []
     if show_labels:
@@ -80,7 +83,7 @@ def animate_topdown_and_altitude(
             txt.set_visible(False)
             text_annotations.append(txt)
 
-    # --- Altitude setup ---
+    # Altitude plot setup.
     if show_altitude:
         ax_alt.set_title("Altitudes")
         ax_alt.set_xlim(0, T - 1)
@@ -101,8 +104,9 @@ def animate_topdown_and_altitude(
         )
         ax_alt.legend(ncol=2, fontsize=7, frameon=True)
 
-    # --- Animation funcs ---
+    # Animation callbacks.
     def init():
+        """Initialize the matplotlib artists used by the animation."""
         b0 = alive[0, blue_mask]
         r0 = alive[0, red_mask]
         scat_blue.set_offsets(
@@ -116,7 +120,7 @@ def animate_topdown_and_altitude(
             else np.empty((0, 2))
         )
 
-        # Update text labels
+        # Update text labels.
         if show_labels:
             for j in range(N):
                 if alive[0, j]:
@@ -133,6 +137,7 @@ def animate_topdown_and_altitude(
         return artists
 
     def update(i):
+        """Update matplotlib artists for a single animation frame."""
         bb = alive[i, blue_mask]
         rr = alive[i, red_mask]
         scat_blue.set_offsets(
@@ -146,7 +151,7 @@ def animate_topdown_and_altitude(
             else np.empty((0, 2))
         )
 
-        # Update text labels
+        # Update text labels.
         if show_labels:
             for j in range(N):
                 if alive[i, j]:
@@ -172,7 +177,8 @@ def animate_topdown_and_altitude(
 
 
 def render(config: DictConfig):
-    # --- Initialize environment --- #
+    """Run a rollout, collect render frames, and save visualization outputs."""
+    # Rendering is intentionally outside the JAX hot path.
     scenario = ScenarioBuilder.from_config(config.env.scenario.task_config)
     env = AutoResetWrapper(
         AgentIDWrapper(
@@ -180,9 +186,9 @@ def render(config: DictConfig):
         )
     )
 
-    # --- Initialize actor and critic --- #
-    # We don't actually need the critic for inference, just doing it right now
-    # because of the existing checkpoint loading process expecting both networks
+    # Initialize actor and critic.
+    # The critic is not used for inference, but checkpoint loading expects both networks.
+
     actor_pre_torso = hydra.utils.instantiate(config.network.actor_network.pre_torso)
     actor_post_torso = hydra.utils.instantiate(config.network.actor_network.post_torso)
     action_head, _ = get_action_head(env.action_spec)
@@ -202,7 +208,7 @@ def render(config: DictConfig):
         centralised_critic=True,
     )
 
-    # Initialise observation with obs of all agents.
+    # Initialize observation with obs of all agents.
     num_agents = env.num_agents
     init_obs = env.observation_spec.generate_value()
     init_obs = tree.map(
@@ -215,7 +221,7 @@ def render(config: DictConfig):
     init_done = jnp.zeros((1, 1, num_agents), dtype=bool)
     init_obs_done = (init_obs, init_done)
 
-    # Initialise hidden state.
+    # Initialize hidden state.
     init_policy_hstate = ScannedRNN.initialize_carry(
         (1, num_agents), config.network.hidden_state_dim
     )
@@ -229,21 +235,21 @@ def render(config: DictConfig):
     critic_params = critic_network.init(critic_net_key, init_critic_hstate, init_obs_done)
     params = Params(actor_params, critic_params)
 
-    # --- Load pre-trained weights of actor --- #
+    # Load pre-trained weights of actor.
     config.logger.system_name = "rec_mappo"
-    # Need to provide specific checkpoint UID to load from
+    # Provide the checkpoint UID to load.
     loaded_checkpoint = Checkpointer(
         model_name=config.logger.system_name,
         rel_dir="/is12/air/staff/cwa0423/phd/code/gigastep/gigastep_debug_checkpoints",
         checkpoint_uid="20260102000659",
     )
-    # Restore the learner state from the checkpoint
+    # Restore the learner state from the checkpoint.
     restored_params, _ = loaded_checkpoint.restore_params(
         input_params=params, restore_hstates=False, THiddenState=HiddenStates
     )
     actor_params = restored_params.actor_params
 
-    # --- Run an episode with loaded policy --- #
+    # Run an episode with loaded policy.
     key, env_key, learner_key = jax.random.split(key, 3)
     env_states, timesteps = jax.vmap(env.reset, in_axes=(0))(
         env_key[jnp.newaxis, :],
@@ -291,6 +297,7 @@ def render(config: DictConfig):
         return learner_state, metrics
 
     def _run_episode(learner_state):
+        """Roll out one episode and collect render snapshots for visualization."""
         learner_state, metrics = jax.lax.scan(
             _env_step, learner_state, None, env.max_episode_length
         )
@@ -298,18 +305,15 @@ def render(config: DictConfig):
 
     run_episode_jit = jax.jit(_run_episode)
     frames, dones = run_episode_jit(learner_state)
-    frames = jax.tree.map(
-        lambda a: np.asarray(a).squeeze(1), frames
-    )  # Get rid of fake batch dimension
-    dones = np.asarray(dones.squeeze(1))[
-        :, 0
-    ]  # Get done of just single agent since there's a shared environment done
+    # Remove the fake batch dimension introduced for vmapped rollout collection.
+    frames = jax.tree.map(lambda a: np.asarray(a).squeeze(1), frames)
+    dones = np.asarray(dones.squeeze(1))[:, 0]
 
-    # Find first terminal step; if none, use full T
+    # Find the first terminal step; if none exists, render the full rollout.
     done_idxs = np.flatnonzero(dones)
     ep_T = int(done_idxs[0]) if done_idxs.size > 0 else len(dones)
 
-    # Slice every per-step array to the first episode only
+    # Slice every per-step array to the first episode only.
     frames = {k: v[:ep_T] for k, v in frames.items()}
 
     x_max, y_max = float(env.limits[0]), float(env.limits[1])
@@ -328,7 +332,7 @@ def hydra_entry_point(cfg: DictConfig) -> float:
     # Allow dynamic attributes.
     OmegaConf.set_struct(cfg, False)
 
-    # Run renderer
+    # Run renderer.
     render(cfg)
 
 
