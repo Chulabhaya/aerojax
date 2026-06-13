@@ -7,73 +7,110 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_COLOR: "1"
+  PYTHONUNBUFFERED: "1"
+  JAX_PLATFORM_NAME: cpu
+  JAX_PLATFORMS: cpu
+  XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+
 jobs:
   ruff:
-    name: ruff
+    name: Ruff
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
-      - uses: actions/checkout@v6
+      - name: Check out repository
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-          cache: "pip"
+          cache: pip
 
-      - name: Install Ruff
+      - name: Install development dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install ruff
-
-      - name: Check Ruff version
-        run: ruff --version
+          python -m pip install -e ".[dev]"
 
       - name: Run Ruff linter
-        run: ruff check --output-format=github .
+        run: python -m ruff check --output-format=github .
 
       - name: Check Ruff formatting
-        run: ruff format --check .
+        run: python -m ruff format --check .
 
-  tests:
-    name: tests
+  test-collection:
+    name: Compile and collect tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    env:
-      JAX_PLATFORM_NAME: cpu
-      XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+    timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@v6
+      - name: Check out repository
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-          cache: "pip"
+          cache: pip
 
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e .
-          python -m pip install pytest
+          python -m pip install -e ".[dev]"
 
-      - name: Run core tests
-        run: pytest -q tests/test_core_env.py
+      - name: Compile source and tests
+        run: python -m compileall -q aerojax tests
 
-      - name: Run physics tests
-        run: pytest -q tests/test_physics.py
+      - name: Collect pytest suite
+        run: python -m pytest --collect-only -q
 
-      - name: Run sensor and reward tests
-        run: pytest -q tests/test_sensors_rewards.py
+  tests:
+    name: Tests (${{ matrix.test_file }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: test-collection
+    strategy:
+      fail-fast: false
+      matrix:
+        test_file:
+          - tests/test_environment_split.py
+          - tests/test_scenarios.py
+          - tests/test_physics.py
+          - tests/test_physics_oracle.py
+          - tests/test_wvr_core_env.py
+          - tests/test_wvr_combat_geometry.py
+          - tests/test_wvr_sensors_rewards.py
+          - tests/test_bvr_env.py
+          - tests/test_bvr_sensors_tracking.py
+          - tests/test_bvr_observations_rewards.py
+          - tests/test_bvr_jit_invariants.py
+          - tests/test_bvr_missile_lifecycle.py
+          - tests/test_bvr_missile_physics.py
+          - tests/test_bvr_ctf_env.py
+          - tests/test_waypoint_env.py
 
-      - name: Run scenario tests
-        run: pytest -q tests/test_scenarios.py
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
 
-      - name: Run physics oracle tests
-        run: pytest -q tests/test_physics_oracle.py
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
 
-      - name: Run combat geometry tests
-        run: pytest -q tests/test_combat_geometry.py
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run pytest file
+        run: python -m pytest -q --tb=short --maxfail=1 ${{ matrix.test_file }}
