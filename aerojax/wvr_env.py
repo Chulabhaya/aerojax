@@ -1,6 +1,5 @@
 """Within-visual-range AeroJAX environment."""
 
-import chex
 import jax
 import jax.numpy as jnp
 
@@ -22,7 +21,7 @@ class AeroJAXWVR(AeroJAXBase):
             observation_vmap_in_axes=(None, None, 0, 0, 0),
         )
 
-    def reset(self, key: chex.PRNGKey) -> tuple[jax.Array, tuple[dict, dict]]:
+    def reset(self, key: jax.Array) -> tuple[jax.Array, tuple[dict, dict]]:
         """Reset aircraft/map state and build initial direct-visibility observations."""
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
         state = (agent_state, map_state)
@@ -50,7 +49,7 @@ class AeroJAXWVR(AeroJAXBase):
         )
         return obs, state
 
-    def step(self, states: tuple[dict, dict], actions: jax.Array | int, key: chex.PRNGKey):
+    def step(self, states: tuple[dict, dict], actions: jax.Array | int, key: jax.Array):
         """Execute one timestep of the environment dynamics.
 
         This method advances the environment by one timestep, updating agent physics,
@@ -358,7 +357,7 @@ class AeroJAXWVR(AeroJAXBase):
         has_detected: jax.Array,
         alive: jax.Array,
         distance: jax.Array,
-        rng: chex.PRNGKey,
+        rng: jax.Array,
         agent_id: int | jax.Array,
     ) -> jax.Array:
         """Return targets known to ``agent_id`` after applying communication rules.

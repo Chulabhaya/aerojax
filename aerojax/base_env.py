@@ -11,7 +11,6 @@ Based on Gigastep: https://github.com/mlech26l/gigastep
 
 from abc import ABC, abstractmethod
 
-import chex
 import jax
 import jax.numpy as jnp
 
@@ -1239,11 +1238,11 @@ class AeroJAXBase(ABC):
     # Abstract environment API.
 
     @abstractmethod
-    def reset(self, key: chex.PRNGKey):
+    def reset(self, key: jax.Array):
         """Reset a concrete task environment."""
 
     @abstractmethod
-    def step(self, states, actions: jax.Array | int, key: chex.PRNGKey):
+    def step(self, states, actions: jax.Array | int, key: jax.Array):
         """Step a concrete task environment."""
 
     @abstractmethod
@@ -1258,9 +1257,7 @@ class AeroJAXBase(ABC):
             "episode_length": jnp.int32(episode_length),
         }
 
-    def _sample_initial_agent_and_map_state(
-        self, key: chex.PRNGKey
-    ) -> tuple[chex.PRNGKey, dict, dict]:
+    def _sample_initial_agent_and_map_state(self, key: jax.Array) -> tuple[jax.Array, dict, dict]:
         """Sample shared aircraft and map state without building combat observations.
 
         Concrete environments add their own task-specific state and observations on

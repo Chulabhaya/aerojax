@@ -6,7 +6,6 @@ from WVR and BVR so those combat environments do not carry unrelated branches in
 their hot paths.
 """
 
-import chex
 import jax
 import jax.numpy as jnp
 
@@ -55,7 +54,7 @@ class AeroJAXWaypoint(AeroJAXBase):
             observation_vmap_in_axes=(None, None, None, 0, 0),
         )
 
-    def _sample_waypoint_state(self, key: chex.PRNGKey) -> dict:
+    def _sample_waypoint_state(self, key: jax.Array) -> dict:
         """Sample an always-active square waypoint inside map bounds."""
         lower_left = jax.random.uniform(
             key,
@@ -77,7 +76,7 @@ class AeroJAXWaypoint(AeroJAXBase):
             "enabled": jnp.float32(1.0),
         }
 
-    def reset(self, key: chex.PRNGKey) -> tuple[jax.Array, tuple[dict, dict, dict]]:
+    def reset(self, key: jax.Array) -> tuple[jax.Array, tuple[dict, dict, dict]]:
         """Reset aircraft, map, and waypoint state, then build observations."""
         key, waypoint_key = jax.random.split(key)
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
@@ -93,7 +92,7 @@ class AeroJAXWaypoint(AeroJAXBase):
         )
         return obs, state
 
-    def step(self, states: tuple[dict, dict, dict], actions: jax.Array, key: chex.PRNGKey):
+    def step(self, states: tuple[dict, dict, dict], actions: jax.Array, key: jax.Array):
         """Advance aircraft, score waypoint hits, and respawn the waypoint after a hit."""
         actions = jnp.clip(actions, -1.0, 1.0)
         agent_states, map_state, waypoint_state = states

@@ -1,6 +1,5 @@
 """Beyond-visual-range AeroJAX environment with radar tracks and missiles."""
 
-import chex
 import jax
 import jax.numpy as jnp
 
@@ -393,7 +392,7 @@ class AeroJAXBVR(AeroJAXBase):
         ).astype(jnp.float32)
         return next_state, hit_by_agent, miss_by_owner
 
-    def reset(self, key: chex.PRNGKey) -> tuple[jax.Array, tuple[dict, dict, dict]]:
+    def reset(self, key: jax.Array) -> tuple[jax.Array, tuple[dict, dict, dict]]:
         """Reset aircraft, map, radar, and missile state for a BVR episode."""
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
         bvr_state = self._empty_bvr_state()
@@ -408,7 +407,7 @@ class AeroJAXBVR(AeroJAXBase):
         )
         return obs, state
 
-    def step(self, states: tuple[dict, dict, dict], actions: jax.Array | int, key: chex.PRNGKey):
+    def step(self, states: tuple[dict, dict, dict], actions: jax.Array | int, key: jax.Array):
         """Advance aircraft, radar tracks, missile lifecycle, rewards, and observations."""
         actions = jnp.clip(actions, -1.0, 1.0)
         flight_actions = actions[:, :3]

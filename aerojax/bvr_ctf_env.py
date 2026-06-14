@@ -8,7 +8,6 @@ team-0 aircraft are eliminated.
 
 from __future__ import annotations
 
-import chex
 import jax
 import jax.numpy as jnp
 
@@ -188,7 +187,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             dtype=jnp.float32,
         )
 
-    def reset(self, key: chex.PRNGKey) -> tuple[jax.Array, tuple[dict, dict, dict, dict]]:
+    def reset(self, key: jax.Array) -> tuple[jax.Array, tuple[dict, dict, dict, dict]]:
         """Reset aircraft, BVR missile/radar state, and the CTF flag state."""
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
         bvr_state = self._empty_bvr_state()
@@ -204,9 +203,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         )
         return obs, state
 
-    def step(
-        self, states: tuple[dict, dict, dict, dict], actions: jax.Array | int, key: chex.PRNGKey
-    ):
+    def step(self, states: tuple[dict, dict, dict, dict], actions: jax.Array | int, key: jax.Array):
         """Advance the BVR CTF game by one fixed JAX-friendly timestep."""
         actions = jnp.clip(actions, -1.0, 1.0)
         flight_actions = actions[:, :3]

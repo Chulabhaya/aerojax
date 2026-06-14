@@ -13,6 +13,9 @@ designed for fast vectorized simulation in MARL experiments.
 pip install -e .
 ```
 
+The core package intentionally depends only on JAX. Test and lint tooling live in the
+optional `dev` extra.
+
 ## Quick start
 
 ```python
