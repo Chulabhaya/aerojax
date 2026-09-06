@@ -7,6 +7,11 @@ for various tactical scenarios in the AeroJAX environment.
 import jax.numpy as jnp
 from jax import Array
 
+# The altitude bands below (start_height_team_*) are authored in km against this
+# reference ceiling. get_builtin_maps rescales them to the actual limit_z so the
+# spawn altitude stays at a consistent fraction of the vertical box on every map.
+_REFERENCE_CEILING_KM = 15.0
+
 # Helper functions.
 
 
@@ -186,6 +191,15 @@ def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str,
     # Start-position boxes have one less spatial dimension than obstacle boxes.
     maps_start_pos_a = maps_start_pos_a / normalizer[0] * de_normalizer[0]
     maps_start_pos_b = maps_start_pos_b / normalizer[0] * de_normalizer[0]
+
+    # Spawn-altitude bands are authored in km against the base 15 km ceiling
+    # (roughly 47-53% of ceiling). Scale them by the actual ceiling so aircraft
+    # spawn at the same *fraction* of the vertical box on every map, keeping the
+    # altitude relative rather than a fixed absolute band (e.g. on a 25 km BVR
+    # ceiling the band becomes ~11.7-13.3 km instead of a low 7-8 km).
+    height_scale = limits[2] / _REFERENCE_CEILING_KM
+    maps_start_height_a = maps_start_height_a * height_scale
+    maps_start_height_b = maps_start_height_b * height_scale
 
     return {
         "boxes": maps_boxes,

@@ -11,6 +11,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
+from aerojax.action_spec import ActionBlock, ActionSpec
 from aerojax.bvr_env import AeroJAXBVR
 
 
@@ -26,7 +27,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
     def __init__(
         self,
         *args,
-        flag_zone_center_x_frac: float = 0.9,
+        flag_zone_center_x_frac: float = 0.1,
         flag_zone_center_y_frac: float = 0.5,
         flag_zone_half_width: float = 6.0,
         flag_zone_half_height: float = 18.0,
@@ -51,17 +52,37 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         kwargs.setdefault("episode_ends_one_team_dead", False)
         super().__init__(*args, **kwargs)
 
-        center_x = flag_zone_center_x_frac * self.limits[0]
+        # CTF is asymmetric: the flag belongs on the defenders' side, but the
+        # mirrored spawn variants that WVR/BVR use for data augmentation swap
+        # which physical side each team spawns on. Rather than restrict CTF to a
+        # single map, anchor the flag to the defenders' spawn box per map variant
+        # so both left-spawn and right-spawn maps stay valid CTF layouts (flag
+        # always behind the defenders, attackers always crossing to reach it).
         center_y = flag_zone_center_y_frac * self.limits[1]
-        self.flag_zone = jnp.array(
+        # Defenders (team 1) always spawn in the team-A box, so its x-center tells
+        # us which side is the defended side for each map variant.
+        team_a_box = self._maps["start_pos_team_a"]  # (n_maps, 4) in km
+        defender_center_x = 0.5 * (team_a_box[:, 0] + team_a_box[:, 2])
+        center_x_low = flag_zone_center_x_frac * self.limits[0]
+        center_x_high = (1.0 - flag_zone_center_x_frac) * self.limits[0]
+        center_x = jnp.where(
+            defender_center_x > 0.5 * self.limits[0], center_x_high, center_x_low
+        )  # (n_maps,)
+        # Per-map flag zones as [x_min, y_min, x_max, y_max] rows.
+        self._flag_zones = jnp.stack(
             [
                 jnp.maximum(center_x - flag_zone_half_width, 0.0),
-                jnp.maximum(center_y - flag_zone_half_height, 0.0),
+                jnp.full_like(center_x, jnp.maximum(center_y - flag_zone_half_height, 0.0)),
                 jnp.minimum(center_x + flag_zone_half_width, self.limits[0]),
-                jnp.minimum(center_y + flag_zone_half_height, self.limits[1]),
+                jnp.full_like(
+                    center_x, jnp.minimum(center_y + flag_zone_half_height, self.limits[1])
+                ),
             ],
-            dtype=jnp.float32,
+            axis=1,
         )
+        # Retain scalar attributes for the first map variant so tests and helpers
+        # that reference a canonical flag position keep working.
+        self.flag_zone = self._flag_zones[0]
         self.flag_zone_center = jnp.array(
             [
                 0.5 * (self.flag_zone[0] + self.flag_zone[2]),
@@ -90,18 +111,22 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             + self.obs_var_obstacle_count
         )
         self._configure_environment_api(
-            action_dim=4,
+            action_spec=ActionSpec.of(
+                ActionBlock.continuous("flight_controls", 3),
+                ActionBlock.categorical("fire", num_categories=2),
+            ),
             observation_dim=observation_dim,
             observation_vmap_in_axes=(None, None, None, 0, 0),
         )
 
-    def _empty_ctf_state(self) -> dict:
-        """Return fixed flag-zone state for reset.
+    def _empty_ctf_state(self, map_idx: jax.Array | int = 0) -> dict:
+        """Return the flag-zone state for the sampled map variant.
 
-        The zone is deterministic by default, but keeping it in state makes the
-        observation and tests independent of Python-side attributes.
+        The flag is anchored to the defenders' side of the selected map, so
+        keeping it in state (rather than reading a Python-side attribute) makes
+        the observation and terminal logic correct under mirrored spawn maps.
         """
-        return {"flag_zone": self.flag_zone}
+        return {"flag_zone": self._flag_zones[map_idx]}
 
     def _inside_flag_zone(self, agent_states: dict, ctf_state: dict) -> jax.Array:
         """Return a per-agent mask for aircraft inside the defended flag zone."""
@@ -112,6 +137,16 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             & (agent_states["y"] >= flag[1])
             & (agent_states["y"] <= flag[3])
         )
+
+    def flag_captured(self, states: tuple[dict, ...]) -> jax.Array:
+        """Whether a live attacker (team 0) occupies the defended flag zone.
+
+        This is the environment's win condition, so a training harness can read the
+        objective from a state instead of inferring a winner from attrition.
+        """
+        agent_states, _, _, ctf_state = states
+        inside = self._inside_flag_zone(agent_states, ctf_state)
+        return jnp.any(inside & (self._per_agent_team == 0) & (agent_states["alive"] == 1))
 
     def _build_ctf_observation(
         self, agent_states: dict, map_state: dict, ctf_state: dict, agent_id
@@ -191,7 +226,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         """Reset aircraft, BVR missile/radar state, and the CTF flag state."""
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
         bvr_state = self._empty_bvr_state()
-        ctf_state = self._empty_ctf_state()
+        ctf_state = self._empty_ctf_state(map_state["map_idx"])
         state = (agent_state, map_state, bvr_state, ctf_state)
         obs_key = jax.random.split(key, self.n_agents)
         obs = self.v_get_observation(
@@ -205,8 +240,8 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
 
     def step(self, states: tuple[dict, dict, dict, dict], actions: jax.Array | int, key: jax.Array):
         """Advance the BVR CTF game by one fixed JAX-friendly timestep."""
-        actions = jnp.clip(actions, -1.0, 1.0)
-        flight_actions = actions[:, :3]
+        actions = self.action_spec.sanitize(actions)
+        flight_actions = actions[:, self.action_spec.slots("flight_controls")]
         agent_states, map_state, bvr_state, ctf_state = states
 
         # Fire requests use pre-movement tracks, matching the observation that produced
@@ -317,13 +352,16 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         reward = reward - self.reward_missile_fire * launch_count_by_agent
         reward = reward - self.reward_missile_miss * miss_by_owner
 
+        # Terminal CTF win/loss rewards are the objective signal and stay outside the
+        # auxiliary shaping scale, matching how BVR keeps `reward_game_won` unscaled.
         attacker_win_reward = flag_captured * (teams == 0) * alive_pre
         attacker_loss_penalty = defender_win * (teams == 0) * alive_pre
         defender_win_reward = defender_win * (teams == 1) * alive_pre
         defender_loss_penalty = flag_captured * (teams == 1) * alive_pre
-        reward = reward + self.reward_ctf_win * (attacker_win_reward + defender_win_reward)
-        reward = reward - self.reward_ctf_loss * (attacker_loss_penalty + defender_loss_penalty)
-        reward = map_state["aux_rewards_factor"] * reward
+        terminal_reward = self.reward_ctf_win * (
+            attacker_win_reward + defender_win_reward
+        ) - self.reward_ctf_loss * (attacker_loss_penalty + defender_loss_penalty)
+        reward = map_state["aux_rewards_factor"] * reward + terminal_reward
         if self.divide_reward_by_team_size:
             reward = reward / num_agents
         reward = reward * alive_pre

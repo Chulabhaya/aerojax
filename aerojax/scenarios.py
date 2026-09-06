@@ -156,7 +156,7 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": _team(1),
         "map": "empty",
         "map_size": (20, 20),
-        "kwargs": {"max_episode_length": 500},
+        "kwargs": {"max_episode_length": 5000},
     },
     "wvr_2_vs_2": {
         "environment": "wvr",
@@ -164,7 +164,7 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": _team(2),
         "map": "empty",
         "map_size": (20, 20),
-        "kwargs": {"max_episode_length": 500},
+        "kwargs": {"max_episode_length": 5000},
     },
     "wvr_4_vs_4": {
         "environment": "wvr",
@@ -172,7 +172,25 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": _team(4),
         "map": "empty",
         "map_size": (20, 20),
-        "kwargs": {"max_episode_length": 500},
+        "kwargs": {"max_episode_length": 5000},
+    },
+    "wvr_8_vs_8": {
+        "environment": "wvr",
+        "team_0": _team(8),
+        "team_1": _team(8),
+        "map": "empty",
+        "map_size": (30, 30),
+        # 16 aircraft exceed the default 15-agent observation cap, so widen it to
+        # keep every teammate and opponent visible in the observation vector.
+        "kwargs": {"max_episode_length": 10000, "max_agent_in_vec_obs": 16},
+    },
+    "wvr_12_vs_12": {
+        "environment": "wvr",
+        "team_0": _team(12),
+        "team_1": _team(12),
+        "map": "empty",
+        "map_size": (30, 30),
+        "kwargs": {"max_episode_length": 10000, "max_agent_in_vec_obs": 24},
     },
     "bvr_1_vs_1": {
         "environment": "bvr",
@@ -180,7 +198,7 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": _team(1),
         "map": "empty",
         "map_size": (100, 100),
-        "kwargs": {"limit_z": 25.0, "max_episode_length": 800},
+        "kwargs": {"max_episode_length": 5000},
     },
     "bvr_2_vs_2": {
         "environment": "bvr",
@@ -188,7 +206,7 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": _team(2),
         "map": "empty",
         "map_size": (100, 100),
-        "kwargs": {"limit_z": 25.0, "max_episode_length": 800},
+        "kwargs": {"max_episode_length": 5000},
     },
     "bvr_4_vs_4": {
         "environment": "bvr",
@@ -196,7 +214,25 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": _team(4),
         "map": "empty",
         "map_size": (100, 100),
-        "kwargs": {"limit_z": 25.0, "max_episode_length": 800},
+        "kwargs": {"max_episode_length": 5000},
+    },
+    "bvr_8_vs_8": {
+        "environment": "bvr",
+        "team_0": _team(8),
+        "team_1": _team(8),
+        "map": "empty",
+        "map_size": (100, 100),
+        # 16 aircraft exceed the default 15-agent observation cap, so widen it to
+        # keep every teammate and opponent visible in the observation vector.
+        "kwargs": {"max_episode_length": 10000, "max_agent_in_vec_obs": 16},
+    },
+    "bvr_12_vs_12": {
+        "environment": "bvr",
+        "team_0": _team(12),
+        "team_1": _team(12),
+        "map": "empty",
+        "map_size": (100, 100),
+        "kwargs": {"max_episode_length": 10000, "max_agent_in_vec_obs": 24},
     },
     "bvr_ctf_1_vs_1": {
         "environment": "bvr_ctf",
@@ -204,7 +240,7 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": _team(1),
         "map": "empty",
         "map_size": (100, 100),
-        "kwargs": {"limit_z": 25.0, "max_episode_length": 800},
+        "kwargs": {"max_episode_length": 5000},
     },
     "bvr_ctf_2_vs_2": {
         "environment": "bvr_ctf",
@@ -212,7 +248,7 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": _team(2),
         "map": "empty",
         "map_size": (100, 100),
-        "kwargs": {"limit_z": 25.0, "max_episode_length": 800},
+        "kwargs": {"max_episode_length": 5000},
     },
     "bvr_ctf_4_vs_4": {
         "environment": "bvr_ctf",
@@ -220,7 +256,25 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": _team(4),
         "map": "empty",
         "map_size": (100, 100),
-        "kwargs": {"limit_z": 25.0, "max_episode_length": 800},
+        "kwargs": {"max_episode_length": 5000},
+    },
+    "bvr_ctf_8_vs_8": {
+        "environment": "bvr_ctf",
+        "team_0": _team(8),
+        "team_1": _team(8),
+        "map": "empty",
+        "map_size": (100, 100),
+        # 16 aircraft exceed the default 15-agent observation cap, so widen it to
+        # keep every teammate and opponent visible in the observation vector.
+        "kwargs": {"max_episode_length": 10000, "max_agent_in_vec_obs": 16},
+    },
+    "bvr_ctf_12_vs_12": {
+        "environment": "bvr_ctf",
+        "team_0": _team(12),
+        "team_1": _team(12),
+        "map": "empty",
+        "map_size": (100, 100),
+        "kwargs": {"max_episode_length": 10000, "max_agent_in_vec_obs": 24},
     },
     "waypoint_single_agent": {
         "environment": "waypoint",
@@ -228,7 +282,7 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": {},
         "map": "empty",
         "map_size": (20, 20),
-        "kwargs": {"max_episode_length": 500, "reward_hit_waypoint": 10.0},
+        "kwargs": {"max_episode_length": 5000, "reward_hit_waypoint": 10.0},
     },
     "waypoint_formation": {
         "environment": "waypoint",
@@ -236,7 +290,7 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": {},
         "map": "empty",
         "map_size": (20, 20),
-        "kwargs": {"max_episode_length": 500, "reward_hit_waypoint": 10.0},
+        "kwargs": {"max_episode_length": 5000, "reward_hit_waypoint": 10.0},
     },
     "waypoint_multi_agent": {
         "environment": "waypoint",
@@ -244,7 +298,7 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": {},
         "map": "empty",
         "map_size": (30, 30),
-        "kwargs": {"max_episode_length": 500, "reward_hit_waypoint": 10.0},
+        "kwargs": {"max_episode_length": 10000, "reward_hit_waypoint": 10.0},
     },
 }
 

@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 import jax
 import jax.numpy as jnp
 
+from aerojax.action_spec import ActionSpec
 from aerojax.builtin_maps import get_builtin_maps
 from aerojax.jax_utils import Box
 
@@ -200,6 +201,10 @@ class AeroJAXBase(ABC):
         # Basic environment parameters.
         self.n_agents = n_agents
         self.max_agent_in_vec_obs = min(self.n_agents, max_agent_in_vec_obs)
+        # AeroJAX tasks are episodic, not continual: every environment must have a
+        # finite horizon so episodes always terminate for bootstrapping and returns.
+        if max_episode_length is None:
+            raise ValueError("max_episode_length must be a positive integer, not None.")
         self.max_episode_length = max_episode_length
         self.episode_ends_one_team_dead = episode_ends_one_team_dead
         self.debug_reward = debug_reward
@@ -444,7 +449,7 @@ class AeroJAXBase(ABC):
     def _configure_environment_api(
         self,
         *,
-        action_dim: int,
+        action_spec: ActionSpec,
         observation_dim: int,
         observation_vmap_in_axes: tuple,
         jit_vectorized: bool = True,
@@ -454,13 +459,15 @@ class AeroJAXBase(ABC):
         The base class owns shared dimensions and kernels, while WVR/BVR subclasses own
         their action/observation semantics. Keeping this configuration explicit avoids
         hidden mode branches in the JAX hot path.
+
+        ``action_spec`` names the blocks of the flat action vector and marks which of them
+        are categorical, so bounds come from the declared structure rather than a blanket
+        ``[-1, 1]`` and learners can distribute each block appropriately.
         """
-        self.action_dim = action_dim
+        self.action_spec = action_spec
+        self.action_dim = action_spec.size
         self.obs_var_count = observation_dim
-        self.action_space = Box(
-            low=-jnp.ones(action_dim, dtype=jnp.float32),
-            high=jnp.ones(action_dim, dtype=jnp.float32),
-        )
+        self.action_space = Box(low=action_spec.low, high=action_spec.high)
         self.observation_space = Box(
             low=-jnp.inf * jnp.ones(observation_dim, dtype=jnp.float32),
             high=jnp.inf * jnp.ones(observation_dim, dtype=jnp.float32),
@@ -746,6 +753,11 @@ class AeroJAXBase(ABC):
             alive * angle_of_attack_next + (1.0 - alive) * state["angle_of_attack"]
         )
         throttle_cmd = alive * throttle_cmd + (1.0 - alive) * throttle_prev
+        # Freeze the velocity vector too, mirroring the learned model, so a dead
+        # aircraft's frozen position and reported velocity stay consistent.
+        vx_ms = alive * vx_ms + (1.0 - alive) * state["vx"]
+        vy_ms = alive * vy_ms + (1.0 - alive) * state["vy"]
+        vz_ms = alive * vz_ms + (1.0 - alive) * state["vz"]
 
         # Return the updated fixed-key aircraft state.
         return {
@@ -1248,6 +1260,24 @@ class AeroJAXBase(ABC):
     @abstractmethod
     def get_observation(self, states, sensor_state, auxiliary_state, rng, agent_id):
         """Build one concrete environment observation."""
+
+    def action_availability(self, states) -> jax.Array:
+        """Per-agent, per-slot legality of the action taken from ``states``.
+
+        A ``False`` entry marks a slot whose command the environment would ignore on
+        the next step, so a policy can be masked away from it instead of spending
+        probability mass on a no-op. Every slot of a purely continuous action space is
+        always live; environments with conditional actions (such as a missile-fire
+        request that needs ammunition and a radar track) override this.
+
+        Args:
+            states: Full environment state tuple, as returned by ``reset``/``step``.
+
+        Returns:
+            Boolean array of shape ``(n_agents, action_dim)``.
+        """
+        del states
+        return jnp.ones((self.n_agents, self.action_dim), dtype=jnp.bool_)
 
     def _build_map_state(self, map_idx: jax.Array, episode_length: int = 0) -> dict:
         """Create the shared fixed-shape map state."""

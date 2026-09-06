@@ -189,6 +189,50 @@ def test_capture_takes_precedence_over_same_step_attacker_death(key):
     assert reward[1] < 0.0
 
 
+def test_flag_captured_reports_the_objective_rather_than_attrition(key):
+    """Verify the public capture predicate tracks the zone, not who is still alive."""
+    env = make_ctf_env()
+    flag = env.flag_zone_center
+
+    outside = make_ctf_state(
+        env,
+        x=jnp.array([10.0, 40.0]),
+        y=jnp.array([10.0, 10.0]),
+        z=jnp.array([5.0, 5.0]),
+        alive=jnp.array([1.0, 0.0], dtype=jnp.float32),
+        health=jnp.array([1.0, 0.0], dtype=jnp.float32),
+    )
+    inside = make_ctf_state(
+        env,
+        x=jnp.array([flag[0], 10.0]),
+        y=jnp.array([flag[1], 10.0]),
+        z=jnp.array([flag[2], 5.0]),
+    )
+    dead_inside = make_ctf_state(
+        env,
+        x=jnp.array([flag[0], 10.0]),
+        y=jnp.array([flag[1], 10.0]),
+        z=jnp.array([flag[2], 5.0]),
+        alive=jnp.array([0.0, 1.0], dtype=jnp.float32),
+        health=jnp.array([0.0, 1.0], dtype=jnp.float32),
+    )
+    defender_inside = make_ctf_state(
+        env,
+        x=jnp.array([10.0, flag[0]]),
+        y=jnp.array([10.0, flag[1]]),
+        z=jnp.array([5.0, flag[2]]),
+    )
+
+    # Wiping out the defenders is not a capture, and only live attackers count.
+    assert not bool(env.flag_captured(outside))
+    assert bool(env.flag_captured(inside))
+    assert not bool(env.flag_captured(dead_inside))
+    assert not bool(env.flag_captured(defender_inside))
+    # The predicate agrees with the environment's own terminal condition.
+    _, _, _, _, episode_done = env.step(inside, jnp.zeros((2, 4)), key)
+    assert bool(episode_done)
+
+
 def test_ctf_observation_schema_matches_for_attackers_and_defenders(key):
     """Verify attacker and defender observations share the same feature layout."""
     env = make_ctf_env(n_agents=4, per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32))
@@ -244,6 +288,8 @@ def test_bvr_ctf_scenarios_construct_capture_flag_environment():
         "bvr_ctf_1_vs_1": 2,
         "bvr_ctf_2_vs_2": 4,
         "bvr_ctf_4_vs_4": 8,
+        "bvr_ctf_8_vs_8": 16,
+        "bvr_ctf_12_vs_12": 24,
     }.items():
         env = make_scenario(name)
         assert isinstance(env, AeroJAXBVRCaptureFlag)

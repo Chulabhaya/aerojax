@@ -147,8 +147,9 @@ def test_proximity_hit_deactivates_missile_and_reports_target_hit():
     assert miss_by_owner[0] == 0.0
 
 
-def test_timeout_and_dead_target_count_as_misses_for_owner():
-    """Verify timeouts and dead targets count as missile misses for the owner."""
+def test_timeout_counts_as_miss_but_dead_target_does_not():
+    """A wasted shot (timeout/out-of-bounds) is a miss; a target killed by another
+    cause deactivates the missile without charging the owner a miss."""
     env = make_bvr_env(missile_max_flight_time=1.0)
     state = make_bvr_state(env, x=[10.0, 30.0], y=[10.0, 10.0], z=[5.0, 5.0])
     agent_state, _, bvr_state = state
@@ -170,10 +171,12 @@ def test_timeout_and_dead_target_count_as_misses_for_owner():
         {**agent_state, "alive": agent_state["alive"].at[1].set(0.0)},
     )
 
+    # Timeout is a wasted shot: missile deactivates and the owner is charged a miss.
     assert not bool(timed_out_state["missile_alive"][0])
     assert timeout_miss[0] == 1.0
+    # Target died to another cause: missile deactivates but the owner is not charged.
     assert not bool(dead_target_state["missile_alive"][0])
-    assert dead_target_miss[0] == 1.0
+    assert dead_target_miss[0] == 0.0
 
 
 def test_missiles_only_hit_their_assigned_target_not_nearby_friendly_aircraft():
@@ -230,3 +233,48 @@ def test_out_of_bounds_missile_deactivates_and_charges_owner_miss():
     assert not bool(stepped_state["missile_alive"][0])
     assert not bool(jnp.any(hit_by_agent))
     assert miss_by_owner[0] == 1.0
+
+
+def test_action_availability_closes_the_fire_slot_exactly_when_a_launch_is_impossible(key):
+    """The fire mask must agree with the launch gate, and never touch flight slots."""
+    env = make_bvr_env(missiles_per_agent=1)
+    _, reset_state = env.reset(key)
+    agent_state, map_state, bvr_state = set_head_on_state(reset_state)
+    fire_slot = env.action_spec.slot("fire")
+
+    # Head-on with a full magazine: both shooters hold a track, so fire is live.
+    available = env.action_availability((agent_state, map_state, bvr_state))
+    assert available.shape == (env.n_agents, env.action_dim)
+    assert bool(jnp.all(available[:, env.action_spec.slots("flight_controls")]))
+    assert bool(jnp.all(available[:, fire_slot]))
+
+    # A dead shooter, an empty magazine, and no radar track each close the slot.
+    dead = {**agent_state, "alive": agent_state["alive"].at[0].set(0.0)}
+    assert not bool(env.action_availability((dead, map_state, bvr_state))[0, fire_slot])
+
+    spent = {**bvr_state, "missile_spent": bvr_state["missile_spent"].at[0].set(True)}
+    assert not bool(env.action_availability((agent_state, map_state, spent))[0, fire_slot])
+
+    cold = {**bvr_state, "radar_track": jnp.zeros_like(bvr_state["radar_track"])}
+    assert not bool(jnp.any(env.action_availability((agent_state, map_state, cold))[:, fire_slot]))
+
+
+def test_masked_fire_slot_marks_requests_the_environment_would_discard(key):
+    """A closed fire slot must coincide with a fire request that launches nothing."""
+    env = make_bvr_env(missiles_per_agent=1)
+    _, reset_state = env.reset(key)
+    agent_state, map_state, bvr_state = set_head_on_state(reset_state)
+    fire_slot = env.action_spec.slot("fire")
+    fire_all = jnp.ones((env.n_agents, env.action_dim), dtype=jnp.float32)
+
+    # Empty every magazine, so no request can be honoured however hard the policy fires.
+    empty = {**bvr_state, "missile_spent": jnp.ones_like(bvr_state["missile_spent"])}
+    available = env.action_availability((agent_state, map_state, empty))
+    assert not bool(jnp.any(available[:, fire_slot]))
+
+    _, states_next, *_ = env.step((agent_state, map_state, empty), fire_all, key)
+    assert jnp.sum(states_next[2]["missile_alive"]) == 0
+
+    # With ammo the slot is open and the same request does put missiles in the air.
+    _, states_open, *_ = env.step((agent_state, map_state, bvr_state), fire_all, key)
+    assert jnp.sum(states_open[2]["missile_alive"]) == env.n_agents

@@ -3,6 +3,7 @@
 import jax
 import jax.numpy as jnp
 
+from aerojax.action_spec import ActionBlock, ActionSpec
 from aerojax.base_env import AeroJAXBase, _pairwise_agent_geometry, _wrap_pi
 
 
@@ -16,7 +17,7 @@ class AeroJAXWVR(AeroJAXBase):
             self.obs_var_shared_count + self.obs_var_ego_count + self.obs_var_obstacle_count
         )
         self._configure_environment_api(
-            action_dim=3,
+            action_spec=ActionSpec.of(ActionBlock.continuous("flight_controls", 3)),
             observation_dim=observation_dim,
             observation_vmap_in_axes=(None, None, 0, 0, 0),
         )
@@ -71,7 +72,7 @@ class AeroJAXWVR(AeroJAXBase):
                 - episode_done: Boolean scalar indicating episode termination
         """
         # Pre-process actions.
-        actions = jnp.clip(actions, -1.0, 1.0)
+        actions = self.action_spec.sanitize(actions)
 
         # Step through agent physics models.
         agent_states, map_state = states
@@ -211,8 +212,7 @@ class AeroJAXWVR(AeroJAXBase):
         episode_done = (alive_team0 == 0) & (alive_team1 == 0)
         if self.episode_ends_one_team_dead:
             episode_done = episode_done | (alive_team0 == 0) | (alive_team1 == 0)
-        if self.max_episode_length is not None:
-            episode_done = episode_done | (map_state["episode_length"] >= self.max_episode_length)
+        episode_done = episode_done | (map_state["episode_length"] >= self.max_episode_length)
 
         # Reward terms stay local to WVR because BVR has separate missile-fire and
         # missile-miss costs. The dictionary is only attached to state in debug mode.

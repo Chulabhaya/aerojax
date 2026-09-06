@@ -9,6 +9,7 @@ their hot paths.
 import jax
 import jax.numpy as jnp
 
+from aerojax.action_spec import ActionBlock, ActionSpec
 from aerojax.base_env import AeroJAXBase, _wrap_pi
 
 
@@ -49,7 +50,7 @@ class AeroJAXWaypoint(AeroJAXBase):
             + self.obs_var_obstacle_count
         )
         self._configure_environment_api(
-            action_dim=3,
+            action_spec=ActionSpec.of(ActionBlock.continuous("flight_controls", 3)),
             observation_dim=observation_dim,
             observation_vmap_in_axes=(None, None, None, 0, 0),
         )
@@ -94,7 +95,7 @@ class AeroJAXWaypoint(AeroJAXBase):
 
     def step(self, states: tuple[dict, dict, dict], actions: jax.Array, key: jax.Array):
         """Advance aircraft, score waypoint hits, and respawn the waypoint after a hit."""
-        actions = jnp.clip(actions, -1.0, 1.0)
+        actions = self.action_spec.sanitize(actions)
         agent_states, map_state, waypoint_state = states
         agent_states = self._step_agent_models(agent_states, actions)
 
@@ -188,8 +189,7 @@ class AeroJAXWaypoint(AeroJAXBase):
         )
         dones = (1.0 - alive).astype(jnp.bool_)
         episode_done = jnp.all(dones)
-        if self.max_episode_length is not None:
-            episode_done = episode_done | (map_state["episode_length"] >= self.max_episode_length)
+        episode_done = episode_done | (map_state["episode_length"] >= self.max_episode_length)
         return obs, next_states, reward, dones, episode_done
 
     def _observation_tail(

@@ -8,6 +8,7 @@ waypoint navigation, and BVR capture-the-flag tasks.
 Based on Gigastep: https://github.com/mlech26l/gigastep
 """
 
+from .action_spec import ActionBlock, ActionSpec
 from .bvr_ctf_env import AeroJAXBVRCaptureFlag
 from .bvr_env import AeroJAXBVR
 from .scenarios import ScenarioBuilder, list_scenarios, make_scenario
@@ -15,6 +16,8 @@ from .waypoint_env import AeroJAXWaypoint
 from .wvr_env import AeroJAXWVR
 
 __all__ = [
+    "ActionBlock",
+    "ActionSpec",
     "AeroJAXWVR",
     "AeroJAXBVR",
     "AeroJAXBVRCaptureFlag",
