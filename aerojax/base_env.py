@@ -1504,7 +1504,7 @@ class AeroJAXBase(ABC):
         Returns:
             Array of alive flags for all agents.
         """
-        return states[0]["alive"]
+        return states[0]["alive"] <= 0
 
     def get_render_data(self, states: tuple[dict, dict]):
         """Extract lightweight snapshot of agent states for visualization.

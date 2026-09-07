@@ -166,8 +166,6 @@ class AeroJAXWaypoint(AeroJAXBase):
             reward = reward - self.reward_collision_agent * collided.astype(jnp.float32)
         if self.reward_collision_obstacle > 0:
             reward = reward - self.reward_collision_obstacle * (out_of_bounds + hit_box) * alive_pre
-        if self.divide_reward_by_team_size:
-            reward = reward / self.n_agents
         reward = reward * alive_pre
 
         map_state = {
@@ -271,7 +269,7 @@ class AeroJAXWaypoint(AeroJAXBase):
         speed_denominator = jnp.maximum(self.v_max - self.v_min, 1e-6)
         speed_values = selected_seen * relative_v[selected_indices] / speed_denominator
         speed_values = speed_values.at[0].set(
-            (selected_seen[0] * relative_v[selected_indices][0] - self.v_min) / speed_denominator
+            selected_seen[0] * (relative_v[selected_indices][0] - self.v_min) / speed_denominator
         )
         aircraft_rows = jnp.concatenate(
             [

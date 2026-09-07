@@ -126,7 +126,10 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         keeping it in state (rather than reading a Python-side attribute) makes
         the observation and terminal logic correct under mirrored spawn maps.
         """
-        return {"flag_zone": self._flag_zones[map_idx]}
+        return {
+            "flag_zone": self._flag_zones[map_idx],
+            "capture_occurred": jnp.bool_(False),
+        }
 
     def _inside_flag_zone(self, agent_states: dict, ctf_state: dict) -> jax.Array:
         """Return a per-agent mask for aircraft inside the defended flag zone."""
@@ -146,7 +149,8 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         """
         agent_states, _, _, ctf_state = states
         inside = self._inside_flag_zone(agent_states, ctf_state)
-        return jnp.any(inside & (self._per_agent_team == 0) & (agent_states["alive"] == 1))
+        capture_now = jnp.any(inside & (self._per_agent_team == 0) & (agent_states["alive"] == 1))
+        return ctf_state["capture_occurred"] | capture_now
 
     def _build_ctf_observation(
         self, agent_states: dict, map_state: dict, ctf_state: dict, agent_id
@@ -246,13 +250,13 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
 
         # Fire requests use pre-movement tracks, matching the observation that produced
         # the action. Capture is checked after aircraft movement but before missile kills.
-        radar_track_pre = self._compute_radar_track(agent_states, bvr_state["radar_track"])
+        radar_track_pre = bvr_state["radar_track"]
         target_for_agent, has_target, _ = self._select_auto_targets(agent_states, radar_track_pre)
-        bvr_state = {**bvr_state, "radar_track": radar_track_pre}
         bvr_state, launch_count_by_agent = self._launch_missiles(
             agent_states, bvr_state, actions, target_for_agent, has_target
         )
 
+        agent_states_before_motion = agent_states
         agent_states = self._step_agent_models(agent_states, flight_actions)
         num_agents = agent_states["x"].shape[0]
         x = agent_states["x"]
@@ -303,14 +307,16 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             "alive": alive,
             "health": agent_states["health"] * alive,
         }
-        flag_captured = jnp.any(
+        capture_now = jnp.any(
             self._inside_flag_zone(pre_missile_agent_states, ctf_state)
             & (teams == 0)
             & (alive == 1)
         )
+        flag_captured = ctf_state["capture_occurred"] | capture_now
+        ctf_state = {**ctf_state, "capture_occurred": flag_captured}
 
         bvr_state, hit_by_missile, miss_by_owner = self._step_missiles(
-            bvr_state, pre_missile_agent_states
+            bvr_state, pre_missile_agent_states, agent_states_before_motion
         )
         alive = alive * (1 - hit_by_missile.astype(jnp.float32))
         health = jnp.where(hit_by_missile, 0.0, agent_states["health"]) * alive
@@ -318,7 +324,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         alive_team1 = jnp.sum(alive * (teams == 1))
 
         radar_track_next = self._compute_radar_track(
-            {**agent_states, "alive": alive}, bvr_state["radar_track"]
+            {**agent_states, "alive": alive}, radar_track_pre
         )
         map_state = {
             "map_idx": map_state["map_idx"],
@@ -334,12 +340,17 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
 
         reward = jnp.zeros(num_agents, dtype=jnp.float32)
         if self.reward_defeat_one_opponent > 0:
-            reward_defeat_one_opponent = (
-                (alive_team0 - alive_team0_pre) * (teams == 0) * alive / (alive_team0 + 1)
-                - (alive_team1 - alive_team1_pre) * (teams == 0) * alive / (alive_team0 + 1)
-                - (alive_team0 - alive_team0_pre) * (teams == 1) * alive / (alive_team1 + 1)
-                + (alive_team1 - alive_team1_pre) * (teams == 1) * alive / (alive_team1 + 1)
+            team0_losses = alive_team0_pre - alive_team0
+            team1_losses = alive_team1_pre - alive_team1
+            team0_scale = (
+                1.0 / max(self.n_agents_team0, 1) if self.divide_reward_by_team_size else 1.0
             )
+            team1_scale = (
+                1.0 / max(self.n_agents_team1, 1) if self.divide_reward_by_team_size else 1.0
+            )
+            reward_defeat_one_opponent = (team1_losses - team0_losses) * team0_scale * (
+                teams == 0
+            ) * alive + (team0_losses - team1_losses) * team1_scale * (teams == 1) * alive
             reward = reward + self.reward_defeat_one_opponent * reward_defeat_one_opponent
         if self.reward_idle > 0:
             reward = reward - self.reward_idle * 0.01 * self.time_delta * alive
@@ -358,15 +369,22 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         attacker_loss_penalty = defender_win * (teams == 0) * alive_pre
         defender_win_reward = defender_win * (teams == 1) * alive_pre
         defender_loss_penalty = flag_captured * (teams == 1) * alive_pre
-        terminal_reward = self.reward_ctf_win * (
-            attacker_win_reward + defender_win_reward
-        ) - self.reward_ctf_loss * (attacker_loss_penalty + defender_loss_penalty)
+        terminal_team_scale = jnp.where(
+            teams == 0,
+            1.0 / max(self.n_agents_team0, 1),
+            1.0 / max(self.n_agents_team1, 1),
+        )
+        if not self.divide_reward_by_team_size:
+            terminal_team_scale = jnp.ones_like(alive)
+        terminal_reward = terminal_team_scale * (
+            self.reward_ctf_win * (attacker_win_reward + defender_win_reward)
+            - self.reward_ctf_loss * (attacker_loss_penalty + defender_loss_penalty)
+        )
         reward = map_state["aux_rewards_factor"] * reward + terminal_reward
-        if self.divide_reward_by_team_size:
-            reward = reward / num_agents
         reward = reward * alive_pre
 
         agent_states = {
+            **agent_states,
             "x": x,
             "y": y,
             "z": z,
