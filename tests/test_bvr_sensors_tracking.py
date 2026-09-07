@@ -229,7 +229,7 @@ def test_datalink_shares_allied_tracks_without_enemy_track_leakage():
 
     assert rows[2, 0] == 1.0  # Enemy 2 is visible through allied datalink.
     assert rows[2, 1] == 0.0  # The shared track is still identified as hostile.
-    assert rows[1, 0] == 0.0  # Enemy observer tracks do not reveal unrelated ally rows.
+    assert rows[1, 0] == 1.0  # The in-range live ally itself is known on datalink.
 
 
 def test_bvr_radar_tracks_are_global_yaw_rotation_invariant():

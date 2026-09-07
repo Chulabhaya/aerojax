@@ -231,12 +231,17 @@ class AeroJAXWVR(AeroJAXBase):
         reward = reward + self._per_agent_idle_reward
 
         if self.reward_defeat_one_opponent > 0:
-            reward_defeat_one_opponent = (
-                (alive_team0 - alive_team0_pre) * (teams == 0) * alive / (alive_team0 + 1)
-                - (alive_team1 - alive_team1_pre) * (teams == 0) * alive / (alive_team0 + 1)
-                - (alive_team0 - alive_team0_pre) * (teams == 1) * alive / (alive_team1 + 1)
-                + (alive_team1 - alive_team1_pre) * (teams == 1) * alive / (alive_team1 + 1)
+            team0_losses = alive_team0_pre - alive_team0
+            team1_losses = alive_team1_pre - alive_team1
+            team0_scale = (
+                1.0 / max(self.n_agents_team0, 1) if self.divide_reward_by_team_size else 1.0
             )
+            team1_scale = (
+                1.0 / max(self.n_agents_team1, 1) if self.divide_reward_by_team_size else 1.0
+            )
+            reward_defeat_one_opponent = (team1_losses - team0_losses) * team0_scale * (
+                teams == 0
+            ) * alive + (team0_losses - team1_losses) * team1_scale * (teams == 1) * alive
             reward = reward + self.reward_defeat_one_opponent * reward_defeat_one_opponent
             reward_info["reward_defeat_one_opponent"] = (
                 self.reward_defeat_one_opponent * reward_defeat_one_opponent
@@ -298,13 +303,21 @@ class AeroJAXWVR(AeroJAXBase):
         ) * alive
         # Auxiliary reward scaling supports sparse-to-shaped curriculum experiments.
         # Setting the factor to zero leaves only terminal win rewards active.
-        reward = map_state["aux_rewards_factor"] * reward + self.reward_game_won * game_won_reward
+        terminal_team_scale = jnp.where(
+            teams == 0,
+            1.0 / max(self.n_agents_team0, 1),
+            1.0 / max(self.n_agents_team1, 1),
+        )
+        if not self.divide_reward_by_team_size:
+            terminal_team_scale = jnp.ones_like(alive)
+        reward = (
+            map_state["aux_rewards_factor"] * reward
+            + self.reward_game_won * game_won_reward * terminal_team_scale
+        )
         reward_info["reward_game_won"] = self.reward_game_won * game_won_reward
 
         # Normalize rewards so scenario size does not dominate scale.
 
-        if self.divide_reward_by_team_size:
-            reward = reward / num_agents
         reward = reward * alive_pre  # if agent was already dead, reward is zero
 
         agent_states = {
@@ -369,26 +382,26 @@ class AeroJAXWVR(AeroJAXBase):
         """
         teams = self._per_agent_team
 
+        direct_seen = has_detected[:, agent_id] > 0
+        ego_seen = self._agent_indices == agent_id
+        observer_distance = distance[agent_id]
+        allied_observer = (
+            (teams == teams[agent_id]) & (alive > 0) & (self._agent_indices != agent_id)
+        )
+
         if self.use_stochastic_comm:
-            # Scale distance by max communication range, can be greater than 1 which is clipped.
-            rescaled_distance = jnp.clip(distance / self.max_communication_range, 0, 1)
-
-            # Dead and enemy agents are out of communication range (their distance is
-            # always > rand).
-            rescaled_distance = (
-                rescaled_distance + (1 - alive[None, :]) * 2 + (teams[agent_id] != teams[None, :])
-            )
-            rand = jax.random.uniform(rng, shape=rescaled_distance.shape, dtype=jnp.float32)
-            communicate = rescaled_distance <= rand
-
-            visible_matrix = (has_detected + self._eye_agents) * communicate
+            safe_range = jnp.maximum(self.max_communication_range, 1e-6)
+            comm_probability = jnp.clip(1.0 - observer_distance / safe_range, 0.0, 1.0)
+            comm_probability = jnp.where(self.max_communication_range > 0, comm_probability, 0.0)
+            rand = jax.random.uniform(rng, shape=observer_distance.shape, dtype=jnp.float32)
+            communicate = allied_observer & (rand <= comm_probability)
         else:
-            # Deterministic communication has no range/dropout, but the agent
-            # should still only receive detections from itself and live allies.
-            allied_observer = (teams[agent_id] == teams[None, :]) & (alive[None, :] > 0)
-            visible_matrix = (has_detected + self._eye_agents) * allied_observer
+            communicate = allied_observer & (observer_distance <= self.max_communication_range)
 
-        return jnp.sum(visible_matrix, axis=1) > 0
+        shared_seen = jnp.any((has_detected > 0) & communicate[None, :], axis=1)
+        # A communicating teammate also reveals its own aircraft row, matching the
+        # previous eye-matrix semantics without coupling local sensing to comms.
+        return direct_seen | shared_seen | communicate | ego_seen
 
     def _observation_tail(self, map_state: dict) -> list[jax.Array]:
         """Return obstacle-map features for WVR observations."""
@@ -466,7 +479,7 @@ class AeroJAXWVR(AeroJAXBase):
         speed_denominator = jnp.maximum(self.v_max - self.v_min, 1e-6)
         speed_values = selected_seen * selected_relative_v / speed_denominator
         speed_values = speed_values.at[0].set(
-            (selected_seen[0] * selected_relative_v[0] - self.v_min) / speed_denominator
+            selected_seen[0] * (selected_relative_v[0] - self.v_min) / speed_denominator
         )
 
         aircraft_rows = jnp.concatenate(
