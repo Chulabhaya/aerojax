@@ -163,6 +163,7 @@ def test_out_of_bounds_penalty_uses_pre_step_alive_status():
     """Verify out-of-bounds penalties use pre-step alive status."""
     env = make_env(
         reward_collision_obstacle=6.0,
+        divide_reward_by_team_size=True,
         episode_ends_one_team_dead=False,
         collision_range=0.05,
     )
@@ -212,7 +213,7 @@ def test_wvr_game_win_reward_and_episode_done_after_final_kill():
 
     assert next_state[0]["alive"][1] == 0.0
     assert reward[0] == 10.0
-    assert reward[1] == 0.0
+    assert reward[1] == -10.0
     assert bool(dones[1])
     assert bool(episode_done)
 
@@ -261,3 +262,36 @@ def test_wvr_max_episode_length_sets_episode_done_on_limit():
 
     assert next_state[1]["episode_length"] == 1
     assert bool(episode_done)
+
+
+def test_wvr_sparse_safety_event_is_common_payoff_and_dead_agents_are_inert():
+    """One teammate's discrete failure is shared only by agents active at decision time."""
+    env = make_env(
+        n_agents=5,
+        per_agent_team=jnp.array([0, 0, 0, 1, 1], dtype=jnp.int32),
+        reward_game_won=0.0,
+        reward_defeat_one_opponent=0.0,
+        reward_collision_obstacle=6.0,
+        divide_reward_by_team_size=True,
+        episode_ends_one_team_dead=False,
+        collision_range=0.01,
+    )
+    state = make_state(
+        env,
+        x=[-0.1, 8.0, 9.0, 14.0, 16.0],
+        y=[5.0, 6.0, 7.0, 12.0, 14.0],
+        z=[5.0] * 5,
+        alive=[1.0, 1.0, 0.0, 1.0, 1.0],
+        health=[1.0, 1.0, 0.0, 1.0, 1.0],
+    )
+
+    _, _, reward, _, _ = env.step(
+        state, jnp.zeros((5, 3), dtype=jnp.float32), jax.random.PRNGKey(31)
+    )
+
+    # One team-0 obstacle event / initial team size 3 -> -2 for active teammates.
+    assert reward[0] == -2.0
+    assert reward[1] == -2.0
+    assert reward[2] == 0.0
+    assert reward[3] == 0.0
+    assert reward[4] == 0.0

@@ -40,13 +40,33 @@ AeroJAX exposes four concrete environments:
 - `AeroJAXWVR`: 3D aircraft controls with visual/cone sensing and direct lock-on damage.
 - `AeroJAXBVR`: 4D action space `[aileron, elevator, throttle, fire]` with
   continuous body-frame radar tracks, fixed missile slots, and missile flyout physics.
-- `AeroJAXBVRCaptureFlag`: BVR radar/missile combat with a team-0 flag-capture
-  objective and shared attacker/defender observations.
-- `AeroJAXWaypoint`: 3D aircraft controls with waypoint-specific state, observations, and
-  waypoint-hit rewards.
+- `AeroJAXBVRCaptureFlag`: BVR radar/missile combat with a cooperative team-0
+  quorum-and-hold capture objective and shared attacker/defender observation schema.
+- `AeroJAXWaypoint`: one-team cooperative checkpoint navigation in which every aircraft
+  must safely check in before the sparse team reward is issued.
 
 All four reuse the shared aircraft dynamics, map sampling, collision geometry, rendering
 metadata, and vectorized API setup from `AeroJAXBase`.
+
+
+### Cooperative reward semantics
+
+The canonical multi-agent tasks use sparse common-payoff rewards. WVR and BVR reward
+discrete team attrition events plus the terminal outcome; CTF uses the same small combat
+events with a dominant terminal objective reward; Waypoint rewards completed team
+checkpoints and discrete team failures. Dense detection, damage, progress, heading,
+formation, missile-fire, missile-miss, and per-step shaping coefficients are zero by
+default.
+
+Aircraft that were already inactive when a joint action was chosen are absorbing and
+receive zero reward thereafter. An aircraft can still receive the reward for the
+transition on which it becomes inactive, preserving the consequence of its final action.
+This convention keeps the learner-controlled side naturally interpretable as a
+cooperative Dec-POMDP with a fixed scripted opponent in the combat benchmarks.
+
+BVR engagements are adjudicated by surviving force strength when both sides are out of
+usable missiles (or at the time limit), so a side with an attrition deficit cannot turn a
+clearly lost engagement into a draw by disengaging indefinitely.
 
 ## Built-in scenarios
 
@@ -72,6 +92,7 @@ bvr_ctf_12_vs_12
 waypoint_single_agent
 waypoint_formation
 waypoint_multi_agent
+waypoint_large_team
 ```
 
 Custom scenarios can be built with `ScenarioBuilder`:

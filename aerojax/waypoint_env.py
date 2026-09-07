@@ -22,6 +22,7 @@ class AeroJAXWaypoint(AeroJAXBase):
         waypoint_size: float = 1.2,
         reward_hit_waypoint: float = 10.0,
         reward_step: float = 0.0,
+        reward_team_failure: float = 5.0,
         **kwargs,
     ):
         """Initialize the 3D aircraft-control waypoint environment.
@@ -29,8 +30,9 @@ class AeroJAXWaypoint(AeroJAXBase):
         Args:
             *args: Positional arguments forwarded to :class:`AeroJAXBase`.
             waypoint_size: Width/height of each square waypoint in km.
-            reward_hit_waypoint: Per-agent reward for entering the active waypoint.
-            reward_step: Optional per-step reward added to living agents.
+            reward_hit_waypoint: Shared sparse reward when the team completes a checkpoint.
+            reward_step: Optional shared per-step shaping reward. Defaults to zero.
+            reward_team_failure: Sparse team penalty when any aircraft is lost.
             **kwargs: Shared aircraft/map/reward arguments forwarded to the base class.
         """
         kwargs.setdefault("episode_ends_one_team_dead", False)
@@ -38,7 +40,12 @@ class AeroJAXWaypoint(AeroJAXBase):
         self.waypoint_size = waypoint_size
         self.reward_hit_waypoint = reward_hit_waypoint
         self.reward_step = reward_step
-        self.obs_var_waypoint_count = 5
+        self.reward_team_failure = reward_team_failure
+        if self.n_agents_team1 != 0:
+            raise ValueError(
+                "AeroJAXWaypoint is a single-team cooperative task; all aircraft must be team 0."
+            )
+        self.obs_var_waypoint_count = 6
         self._waypoint_normalizer = jnp.array(
             [self.limits[0], self.limits[1], self.limits[0], self.limits[1]],
             dtype=jnp.float32,
@@ -75,6 +82,7 @@ class AeroJAXWaypoint(AeroJAXBase):
                 dtype=jnp.float32,
             ),
             "enabled": jnp.float32(1.0),
+            "reached": jnp.zeros((self.n_agents,), dtype=jnp.bool_),
         }
 
     def reset(self, key: jax.Array) -> tuple[jax.Array, tuple[dict, dict, dict]]:
@@ -94,16 +102,23 @@ class AeroJAXWaypoint(AeroJAXBase):
         return obs, state
 
     def step(self, states: tuple[dict, dict, dict], actions: jax.Array, key: jax.Array):
-        """Advance aircraft, score waypoint hits, and respawn the waypoint after a hit."""
+        """Advance one cooperative checkpoint-navigation transition.
+
+        By default a waypoint is a *team checkpoint*: every initial aircraft must
+        safely enter it once before the team receives reward and a new waypoint is
+        sampled. Check-ins may occur at different times, so the task scales to large
+        teams without requiring an unsafe simultaneous pile-up. Any aircraft loss
+        terminates the default cooperative benchmark.
+        """
         actions = self.action_spec.sanitize(actions)
         agent_states, map_state, waypoint_state = states
+        alive_pre = agent_states["alive"]
         agent_states = self._step_agent_models(agent_states, actions)
 
         x = agent_states["x"]
         y = agent_states["y"]
         z = agent_states["z"]
-        alive_pre = agent_states["alive"]
-        alive = alive_pre
+        alive = agent_states["alive"]
 
         out_of_bounds = (
             (x < 0)
@@ -142,31 +157,57 @@ class AeroJAXWaypoint(AeroJAXBase):
         alive = alive * (1.0 - hit_box)
 
         wp = waypoint_state["location"]
-        hit_waypoint = (
+        reached_pre = waypoint_state["reached"]
+        entered_waypoint = (
             (waypoint_state["enabled"] > 0)
             & (alive_pre == 1)
             & (alive == 1)
+            & (~reached_pre)
             & (x >= wp[0])
             & (x <= wp[2])
             & (y >= wp[1])
             & (y <= wp[3])
         )
-        any_hit = jnp.any(hit_waypoint)
+        reached_next = reached_pre | entered_waypoint
+        newly_dead = jnp.maximum(alive_pre - alive, 0.0)
+        any_new_death = jnp.any(newly_dead > 0)
+
+        checkpoint_complete = jnp.all(reached_next) & (~any_new_death)
+
         key, waypoint_key = jax.random.split(key)
         sampled_waypoint = self._sample_waypoint_state(waypoint_key)
         waypoint_state = {
-            "location": jnp.where(any_hit, sampled_waypoint["location"], wp),
+            "location": jnp.where(checkpoint_complete, sampled_waypoint["location"], wp),
             "enabled": jnp.float32(1.0),
+            "reached": jnp.where(
+                checkpoint_complete,
+                jnp.zeros_like(reached_next),
+                reached_next,
+            ),
         }
 
-        reward = self.reward_step * alive + self.reward_hit_waypoint * hit_waypoint.astype(
-            jnp.float32
-        )
+        # Sparse common reward for the cooperative benchmark. A checkpoint only
+        # pays after every initial team member has safely checked in. Real safety
+        # failures are shared discrete events; already-dead agents remain inert.
+        team_scalar = self.reward_hit_waypoint * checkpoint_complete.astype(jnp.float32)
+        if self.reward_step != 0.0:
+            team_scalar = team_scalar + self.reward_step
+        team_scalar = team_scalar - self.reward_team_failure * any_new_death.astype(jnp.float32)
+        reward = self._share_team_scalars(team_scalar, 0.0, alive_pre)
+
         if self.reward_collision_agent > 0:
-            reward = reward - self.reward_collision_agent * collided.astype(jnp.float32)
+            collision_count = self._team_sum(
+                collided.astype(jnp.float32), 0
+            ) * self._team_event_scale(0)
+            reward = reward - self.reward_collision_agent * self._share_team_scalars(
+                collision_count, 0.0, alive_pre
+            )
         if self.reward_collision_obstacle > 0:
-            reward = reward - self.reward_collision_obstacle * (out_of_bounds + hit_box) * alive_pre
-        reward = reward * alive_pre
+            obstacle_events = (out_of_bounds + hit_box) * alive_pre
+            obstacle_count = self._team_sum(obstacle_events, 0) * self._team_event_scale(0)
+            reward = reward - self.reward_collision_obstacle * self._share_team_scalars(
+                obstacle_count, 0.0, alive_pre
+            )
 
         map_state = {
             "map_idx": map_state["map_idx"],
@@ -181,13 +222,12 @@ class AeroJAXWaypoint(AeroJAXBase):
         obs = self.v_get_observation(
             next_states,
             jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32),
-            hit_waypoint.astype(jnp.float32),
+            entered_waypoint.astype(jnp.float32),
             obs_keys,
             self._agent_indices,
         )
         dones = (1.0 - alive).astype(jnp.bool_)
-        episode_done = jnp.all(dones)
-        episode_done = episode_done | (map_state["episode_length"] >= self.max_episode_length)
+        episode_done = any_new_death | (map_state["episode_length"] >= self.max_episode_length)
         return obs, next_states, reward, dones, episode_done
 
     def _observation_tail(
@@ -208,7 +248,12 @@ class AeroJAXWaypoint(AeroJAXBase):
             dtype=jnp.float32,
         )
         waypoint_obs = (waypoint_state["location"] - waypoint_origin) / self._waypoint_normalizer
-        additional_obs = [waypoint_obs, jnp.array([waypoint_state["enabled"]], dtype=jnp.float32)]
+        reached = waypoint_state["reached"]
+        own_reached = reached[agent_id].astype(jnp.float32)
+        additional_obs = [
+            waypoint_obs,
+            jnp.array([waypoint_state["enabled"], own_reached], dtype=jnp.float32),
+        ]
         if self._maps_names != "empty":
             boxes = self._maps["boxes"][map_state["map_idx"]]
             additional_obs.append((boxes / self._box_normalizer).flatten())
@@ -304,14 +349,24 @@ class AeroJAXWaypoint(AeroJAXBase):
         self, states: tuple[dict, dict, dict], sensor_state, auxiliary_state, rng, agent_id
     ):
         """Generate one waypoint observation with aircraft rows and waypoint geometry."""
-        del sensor_state, auxiliary_state, rng
+        del sensor_state, auxiliary_state
         agent_states, map_state, waypoint_state = states
         distance = jnp.sqrt(
             jnp.square(agent_states["x"][agent_id] - agent_states["x"])
             + jnp.square(agent_states["y"][agent_id] - agent_states["y"])
             + jnp.square(agent_states["z"][agent_id] - agent_states["z"])
         )
-        seen = agent_states["alive"] == 1
+        alive = agent_states["alive"] == 1
+        in_comm_range = distance <= self.max_communication_range
+        if self.use_stochastic_comm:
+            safe_range = jnp.maximum(self.max_communication_range, 1e-6)
+            comm_probability = jnp.clip(1.0 - distance / safe_range, 0.0, 1.0)
+            comm_probability = jnp.where(self.max_communication_range > 0, comm_probability, 0.0)
+            communicate = jax.random.uniform(rng, shape=(self.n_agents,)) < comm_probability
+            seen = alive & in_comm_range & communicate
+        else:
+            seen = alive & in_comm_range
+        seen = seen.at[agent_id].set(alive[agent_id])
         ranking = jnp.where(seen, distance, self._far_distance)
         ranking = jnp.where(self._agent_indices == agent_id, -1.0, ranking)
         ranking = ranking + self._agent_indices.astype(jnp.float32) * jnp.finfo(jnp.float32).eps
@@ -330,4 +385,5 @@ class AeroJAXWaypoint(AeroJAXBase):
         meta = super().get_render_data((agent_states, map_state))
         meta["waypoint_location"] = waypoint_state["location"].astype(jnp.float32)
         meta["waypoint_enabled"] = waypoint_state["enabled"].astype(jnp.float32)
+        meta["waypoint_reached"] = waypoint_state["reached"].astype(jnp.uint8)
         return meta

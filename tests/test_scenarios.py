@@ -34,6 +34,7 @@ EXPECTED_SCENARIOS = [
     "waypoint_single_agent",
     "waypoint_formation",
     "waypoint_multi_agent",
+    "waypoint_large_team",
 ]
 
 
@@ -88,3 +89,38 @@ def test_scenario_builder_can_select_waypoint_environment():
 
     assert isinstance(env, AeroJAXWaypoint)
     assert env.n_agents == 1
+
+
+def test_large_builtin_scenarios_expose_every_aircraft_row():
+    """Large-N built-ins widen fixed observations instead of silently dropping agents."""
+    for name, expected_agents in [
+        ("wvr_8_vs_8", 16),
+        ("wvr_12_vs_12", 24),
+        ("bvr_8_vs_8", 16),
+        ("bvr_12_vs_12", 24),
+        ("bvr_ctf_8_vs_8", 16),
+        ("bvr_ctf_12_vs_12", 24),
+        ("waypoint_multi_agent", 8),
+        ("waypoint_large_team", 12),
+    ]:
+        env = make_scenario(name)
+        assert env.n_agents == expected_agents
+        assert env.max_agent_in_vec_obs >= expected_agents
+
+
+def test_builtin_reward_defaults_are_sparse_and_event_driven():
+    """Canonical tasks avoid dense per-step shaping by default."""
+    wvr = make_scenario("wvr_4_vs_4")
+    bvr = make_scenario("bvr_4_vs_4")
+    ctf = make_scenario("bvr_ctf_4_vs_4")
+    waypoint = make_scenario("waypoint_formation")
+
+    for env in (wvr, bvr, ctf):
+        assert env.reward_detection == 0
+        assert env.reward_damage == 0
+        assert env.reward_idle == 0
+    assert bvr.reward_missile_fire == 0
+    assert bvr.reward_missile_miss == 0
+    assert ctf.reward_missile_fire == 0
+    assert ctf.reward_missile_miss == 0
+    assert waypoint.reward_step == 0

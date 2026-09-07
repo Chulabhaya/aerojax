@@ -35,6 +35,7 @@ def add_waypoint_state(state, location, enabled: float = 1.0):
     waypoint_state = {
         "location": jnp.asarray(location, dtype=jnp.float32),
         "enabled": jnp.float32(enabled),
+        "reached": jnp.zeros_like(agent_state["alive"], dtype=jnp.bool_),
     }
     return agent_state, map_state, waypoint_state
 
@@ -54,12 +55,12 @@ def test_waypoint_reset_uses_separate_state_and_observation_schema():
     assert env.obs_var_count == env.observation_space.shape[0]
 
 
-def test_waypoint_hit_pays_reward_and_respawns_inside_bounds():
-    """Verify entering the waypoint pays reward and samples a new waypoint box."""
+def test_waypoint_team_checkpoint_pays_shared_reward_and_respawns_inside_bounds():
+    """A waypoint pays only when the whole team has safely checked in."""
     env = make_waypoint_env(waypoint_size=1.0)
     env.time_delta = 0.0
     state = add_waypoint_state(
-        make_state(env, x=[5.0, 10.0], y=[5.0, 10.0], z=[5.0, 5.0]),
+        make_state(env, x=[5.0, 5.0], y=[5.0, 5.0], z=[5.0, 6.0]),
         [4.5, 4.5, 5.5, 5.5],
     )
 
@@ -70,10 +71,10 @@ def test_waypoint_hit_pays_reward_and_respawns_inside_bounds():
     )
 
     waypoint = next_state[2]["location"]
-    assert reward[0] == 10.0
-    assert reward[1] == 0.0
-    assert not bool(dones[0])
+    assert jnp.all(reward == 10.0)
+    assert not bool(jnp.any(dones))
     assert not bool(episode_done)
+    assert not bool(jnp.any(next_state[2]["reached"]))
     assert waypoint.shape == (4,)
     assert jnp.all(waypoint[:2] >= 0.0)
     assert jnp.all(waypoint[2:] <= jnp.array(env.limits[:2], dtype=jnp.float32))
@@ -97,7 +98,7 @@ def test_waypoint_observation_contains_relative_waypoint_geometry():
 
     start = env.obs_var_shared_count + env.obs_var_ego_count
     waypoint_obs = obs[start : start + env.obs_var_waypoint_count]
-    expected = jnp.array([0.05, 0.10, 0.15, 0.20, 1.0], dtype=jnp.float32)
+    expected = jnp.array([0.05, 0.10, 0.15, 0.20, 1.0, 0.0], dtype=jnp.float32)
     assert jnp.allclose(waypoint_obs, expected)
 
 
@@ -138,3 +139,100 @@ def test_waypoint_builtin_scenario_constructs_waypoint_env():
     assert env.n_agents == 1
     assert env.action_dim == 3
     assert env.n_agents_team1 == 0
+
+
+def test_cooperative_waypoint_requires_every_aircraft_before_shared_reward():
+    """Default team checkpoints only pay after every aircraft has checked in."""
+    env = make_waypoint_env(waypoint_size=1.0)
+    env.time_delta = 0.0
+    state = add_waypoint_state(
+        make_state(env, x=[5.0, 10.0], y=[5.0, 10.0], z=[5.0, 5.0]),
+        [4.5, 4.5, 5.5, 5.5],
+    )
+    _, state1, reward1, _, done1 = env.step(
+        state, jnp.zeros((2, 3), dtype=jnp.float32), jax.random.PRNGKey(10)
+    )
+    assert jnp.all(reward1 == 0.0)
+    assert bool(state1[2]["reached"][0])
+    assert not bool(state1[2]["reached"][1])
+    assert not bool(done1)
+
+    # Move the second aircraft into the still-active checkpoint; both active agents
+    # receive exactly the same sparse team reward and the check-in mask resets.
+    agents = {
+        **state1[0],
+        "x": state1[0]["x"].at[1].set(5.0),
+        "y": state1[0]["y"].at[1].set(5.0),
+        # Waypoint check-in is XY-only; keep vertical separation so this fixture
+        # tests cooperative checkpoint logic rather than the collision model.
+        "z": state1[0]["z"].at[1].set(6.0),
+    }
+    _, state2, reward2, _, _ = env.step(
+        (agents, state1[1], state1[2]),
+        jnp.zeros((2, 3), dtype=jnp.float32),
+        jax.random.PRNGKey(11),
+    )
+    assert jnp.all(reward2 == env.reward_hit_waypoint)
+    assert not bool(jnp.any(state2[2]["reached"]))
+
+
+def test_waypoint_team_failure_is_shared_only_by_agents_active_at_decision_time():
+    """A loss transition is shared, while already-dead agents stay reward-inert."""
+    env = make_waypoint_env(
+        n_agents=3,
+        per_agent_team=jnp.array([0, 0, 0], dtype=jnp.int32),
+        reward_team_failure=5.0,
+    )
+    state = add_waypoint_state(
+        make_state(
+            env,
+            x=[-0.1, 10.0, 12.0],
+            y=[5.0, 10.0, 12.0],
+            z=[5.0, 5.0, 5.0],
+            alive=[1.0, 1.0, 0.0],
+            health=[1.0, 1.0, 0.0],
+        ),
+        [15.0, 15.0, 16.0, 16.0],
+    )
+    _, _, reward, _, done = env.step(
+        state, jnp.zeros((3, 3), dtype=jnp.float32), jax.random.PRNGKey(12)
+    )
+    assert reward[0] == -5.0
+    assert reward[1] == -5.0
+    assert reward[2] == 0.0
+    assert bool(done)
+
+
+def test_waypoint_rejects_opponent_team_configuration():
+    """Waypoint is defined as one cooperative team, not a mixed-reward two-team mode."""
+    try:
+        make_waypoint_env(per_agent_team=jnp.array([0, 1], dtype=jnp.int32))
+    except ValueError as exc:
+        assert "single-team cooperative" in str(exc)
+    else:  # pragma: no cover - failure path
+        raise AssertionError("Waypoint accepted a team-1 aircraft")
+
+
+def test_waypoint_aircraft_observations_are_range_limited():
+    """Waypoint exposes local teammates only, leaving the joint state partially observed."""
+    env = make_waypoint_env(
+        n_agents=3,
+        per_agent_team=jnp.array([0, 0, 0], dtype=jnp.int32),
+        communication_range=2.0,
+        use_stochastic_comm=False,
+    )
+    state = add_waypoint_state(
+        make_state(
+            env,
+            x=[5.0, 6.0, 15.0],
+            y=[5.0, 5.0, 15.0],
+            z=[5.0, 5.0, 5.0],
+        ),
+        [10.0, 10.0, 11.0, 11.0],
+    )
+    obs = env.get_observation(state, None, None, jax.random.PRNGKey(13), jnp.int32(0))
+    row_width = 8 + env._num_agent_types
+    rows = obs[: env.max_agent_in_vec_obs * row_width].reshape(env.max_agent_in_vec_obs, row_width)
+    assert rows[0, 0] == 1.0  # ego
+    assert rows[1, 0] == 1.0  # nearby teammate
+    assert rows[2, 0] == 0.0  # distant teammate is hidden

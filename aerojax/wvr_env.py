@@ -74,8 +74,10 @@ class AeroJAXWVR(AeroJAXBase):
         # Pre-process actions.
         actions = self.action_spec.sanitize(actions)
 
-        # Step through agent physics models.
+        # Step through agent physics models. Keep the pre-transition alive mask so
+        # agents that were already inactive remain reward-inert.
         agent_states, map_state = states
+        alive_pre = agent_states["alive"]
         agent_states = self._step_agent_models(agent_states, actions)
 
         num_agents = agent_states["x"].shape[0]
@@ -87,9 +89,8 @@ class AeroJAXWVR(AeroJAXBase):
         tracked = agent_states["tracked"]
 
         # Cache pre-combat alive counts for kill/death reward deltas.
-        alive_pre = agent_states["alive"]
-        alive_team0_pre = jnp.sum(alive * (teams == 0))
-        alive_team1_pre = jnp.sum(alive * (teams == 1))
+        alive_team0_pre = jnp.sum(alive_pre * (teams == 0))
+        alive_team1_pre = jnp.sum(alive_pre * (teams == 1))
 
         # Check if any agents are out of bounds.
         out_of_bounds = (
@@ -227,98 +228,111 @@ class AeroJAXWVR(AeroJAXBase):
             "reward_collision_obstacle": jnp.zeros((num_agents,)),
         }
 
-        reward = jnp.zeros(num_agents)
-        reward = reward + self._per_agent_idle_reward
+        # Cooperative Dec-POMDP reward: every aircraft that was active when the
+        # joint action was chosen receives the same scalar reward as its teammates.
+        # Already-dead aircraft are absorbing and receive zero forever. Defaults are
+        # sparse: only attrition and the terminal outcome are non-zero.
+        auxiliary_reward = jnp.zeros(num_agents, dtype=jnp.float32)
 
+        # Optional static idle biases are aggregated into one team scalar so even
+        # custom scenarios retain common-payoff semantics. Built-ins leave them zero.
+        team0_idle_bias = self._team_sum(
+            self._per_agent_idle_reward * alive_pre, 0
+        ) * self._team_event_scale(0)
+        team1_idle_bias = self._team_sum(
+            self._per_agent_idle_reward * alive_pre, 1
+        ) * self._team_event_scale(1)
+        auxiliary_reward = auxiliary_reward + self._share_team_scalars(
+            team0_idle_bias, team1_idle_bias, alive_pre
+        )
+
+        team0_losses = alive_team0_pre - alive_team0
+        team1_losses = alive_team1_pre - alive_team1
         if self.reward_defeat_one_opponent > 0:
-            team0_losses = alive_team0_pre - alive_team0
-            team1_losses = alive_team1_pre - alive_team1
-            team0_scale = (
-                1.0 / max(self.n_agents_team0, 1) if self.divide_reward_by_team_size else 1.0
+            team0_attrition = (team1_losses - team0_losses) * self._team_event_scale(0)
+            team1_attrition = (team0_losses - team1_losses) * self._team_event_scale(1)
+            attrition_reward = self.reward_defeat_one_opponent * self._share_team_scalars(
+                team0_attrition, team1_attrition, alive_pre
             )
-            team1_scale = (
-                1.0 / max(self.n_agents_team1, 1) if self.divide_reward_by_team_size else 1.0
-            )
-            reward_defeat_one_opponent = (team1_losses - team0_losses) * team0_scale * (
-                teams == 0
-            ) * alive + (team0_losses - team1_losses) * team1_scale * (teams == 1) * alive
-            reward = reward + self.reward_defeat_one_opponent * reward_defeat_one_opponent
-            reward_info["reward_defeat_one_opponent"] = (
-                self.reward_defeat_one_opponent * reward_defeat_one_opponent
-            )
+            auxiliary_reward = auxiliary_reward + attrition_reward
+            reward_info["reward_defeat_one_opponent"] = attrition_reward
 
         if self.reward_detection > 0:
-            # Reward seeing enemies and lightly penalize being seen.
-            # The being-detected penalty is smaller so exploration is not suppressed.
-
-            reward_detection = (
-                0.5 * enemies_detected_count * self.time_delta * alive
-                - 0.2 * detected_by_count * self.time_delta * alive
+            detection_raw = (
+                0.5 * enemies_detected_count * self.time_delta
+                - 0.2 * detected_by_count * self.time_delta
             )
-            reward = reward + self.reward_detection * reward_detection
-            reward_info["reward_detection"] = self.reward_detection * reward_detection
+            team0_detection = self._team_sum(detection_raw, 0) * self._team_event_scale(0)
+            team1_detection = self._team_sum(detection_raw, 1) * self._team_event_scale(1)
+            detection_reward = self.reward_detection * self._share_team_scalars(
+                team0_detection, team1_detection, alive_pre
+            )
+            auxiliary_reward = auxiliary_reward + detection_reward
+            reward_info["reward_detection"] = detection_reward
 
         if self.reward_damage > 0:
-            # Reward damage dealt and penalize damage received.
-
-            reward_damage = (
-                damage_dealt_to_enemies * self.time_delta * alive
-                - 0.5 * damage_received_per_agent * self.time_delta * alive
+            damage_raw = (
+                damage_dealt_to_enemies * self.time_delta
+                - 0.5 * damage_received_per_agent * self.time_delta
             )
-            reward = reward + self.reward_damage * reward_damage
-            reward_info["reward_damage"] = self.reward_damage * reward_damage
+            team0_damage = self._team_sum(damage_raw, 0) * self._team_event_scale(0)
+            team1_damage = self._team_sum(damage_raw, 1) * self._team_event_scale(1)
+            damage_reward = self.reward_damage * self._share_team_scalars(
+                team0_damage, team1_damage, alive_pre
+            )
+            auxiliary_reward = auxiliary_reward + damage_reward
+            reward_info["reward_damage"] = damage_reward
 
-        # Idle reward is usually disabled; keep it as a small optional shaping term.
         if self.reward_idle > 0:
-            reward_idle = 0.01 * self.time_delta * alive
-            reward = reward - self.reward_idle * reward_idle
-            reward_info["reward_idle"] = -self.reward_idle * reward_idle
+            idle_scalar = -self.reward_idle * 0.01 * self.time_delta
+            idle_reward = self._share_team_scalars(idle_scalar, idle_scalar, alive_pre)
+            auxiliary_reward = auxiliary_reward + idle_reward
+            reward_info["reward_idle"] = idle_reward
 
-        # Safety penalties are optional and remain separate for reward debugging.
-
+        # Optional safety penalties remain sparse discrete events, but are team-shared.
         if self.reward_collision_agent > 0:
-            reward_collision_agent = collided
-            reward = reward - self.reward_collision_agent * reward_collision_agent
-            reward_info["reward_collision_agent"] = (
-                -self.reward_collision_agent * reward_collision_agent
+            team0_collisions = self._team_sum(
+                collided.astype(jnp.float32), 0
+            ) * self._team_event_scale(0)
+            team1_collisions = self._team_sum(
+                collided.astype(jnp.float32), 1
+            ) * self._team_event_scale(1)
+            collision_reward = -self.reward_collision_agent * self._share_team_scalars(
+                team0_collisions, team1_collisions, alive_pre
             )
+            auxiliary_reward = auxiliary_reward + collision_reward
+            reward_info["reward_collision_agent"] = collision_reward
 
         if self.reward_collision_obstacle > 0:
-            reward_collision_obstacle = (out_of_bounds + hit_box) * alive_pre
-            reward = reward - self.reward_collision_obstacle * reward_collision_obstacle
-            reward_info["reward_collision_obstacle"] = (
-                -self.reward_collision_obstacle * reward_collision_obstacle
+            obstacle_events = (out_of_bounds + hit_box) * alive_pre
+            team0_obstacles = self._team_sum(obstacle_events, 0) * self._team_event_scale(0)
+            team1_obstacles = self._team_sum(obstacle_events, 1) * self._team_event_scale(1)
+            obstacle_reward = -self.reward_collision_obstacle * self._share_team_scalars(
+                team0_obstacles, team1_obstacles, alive_pre
             )
+            auxiliary_reward = auxiliary_reward + obstacle_reward
+            reward_info["reward_collision_obstacle"] = obstacle_reward
 
         if self.reward_agent_disabled > 0:
-            reward_agent_disabled = (1 - alive) * alive_pre
-            reward = reward - self.reward_agent_disabled * reward_agent_disabled
-            reward_info["reward_agent_disabled"] = (
-                -self.reward_agent_disabled * reward_agent_disabled
+            team0_disabled = team0_losses * self._team_event_scale(0)
+            team1_disabled = team1_losses * self._team_event_scale(1)
+            disabled_reward = -self.reward_agent_disabled * self._share_team_scalars(
+                team0_disabled, team1_disabled, alive_pre
             )
+            auxiliary_reward = auxiliary_reward + disabled_reward
+            reward_info["reward_agent_disabled"] = disabled_reward
 
-        # Terminal win reward is weighted by surviving agents.
-        game_won_reward = (alive_team1 == 0) * (teams == 0) * alive + (alive_team0 == 0) * (
-            teams == 1
-        ) * alive
-        # Auxiliary reward scaling supports sparse-to-shaped curriculum experiments.
-        # Setting the factor to zero leaves only terminal win rewards active.
-        terminal_team_scale = jnp.where(
-            teams == 0,
-            1.0 / max(self.n_agents_team0, 1),
-            1.0 / max(self.n_agents_team1, 1),
+        # Zero-sum terminal outcome. A time-limit or simultaneous elimination is a draw.
+        team0_won = (alive_team1 == 0) & (alive_team0 > 0)
+        team1_won = (alive_team0 == 0) & (alive_team1 > 0)
+        team0_terminal = self.reward_game_won * (
+            team0_won.astype(jnp.float32) - team1_won.astype(jnp.float32)
         )
-        if not self.divide_reward_by_team_size:
-            terminal_team_scale = jnp.ones_like(alive)
-        reward = (
-            map_state["aux_rewards_factor"] * reward
-            + self.reward_game_won * game_won_reward * terminal_team_scale
-        )
-        reward_info["reward_game_won"] = self.reward_game_won * game_won_reward
+        team1_terminal = -team0_terminal
+        terminal_reward = self._share_team_scalars(team0_terminal, team1_terminal, alive_pre)
+        reward_info["reward_game_won"] = terminal_reward
 
-        # Normalize rewards so scenario size does not dominate scale.
-
-        reward = reward * alive_pre  # if agent was already dead, reward is zero
+        reward = map_state["aux_rewards_factor"] * auxiliary_reward + terminal_reward
 
         agent_states = {
             "x": x,
