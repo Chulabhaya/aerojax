@@ -1,3 +1,5 @@
+"""Render scripted heuristic teams against each other for environment debugging."""
+
 import hydra
 import jax
 import jax.numpy as jnp
@@ -13,8 +15,6 @@ from omegaconf import DictConfig, OmegaConf
 
 from aerojax import ScenarioBuilder
 
-# jax.config.update("jax_disable_jit", True)
-
 
 def animate_topdown_and_altitude(
     render_seq,
@@ -24,13 +24,14 @@ def animate_topdown_and_altitude(
     show_labels=True,
     show_altitude=True,
 ):
-    # --- Unpack time-varying arrays (T, N) ---
+    """Build and save a top-down plus altitude animation from recorded frames."""
+    # Convert traced/JAX frame arrays to NumPy once before matplotlib work.
     x = np.asarray(render_seq["x"])  # (T, N)
     y = np.asarray(render_seq["y"])  # (T, N)
     z = np.asarray(render_seq["z"])  # (T, N)
     alive = np.asarray(render_seq["alive"]) > 0  # (T, N) bool
 
-    # --- Collapse time for constant arrays ---
+    # Collapse time for constant arrays.
     team = np.asarray(render_seq["team"])  # (T, N) or (N,)
     agent_id = np.asarray(render_seq["agent_id"])  # (T, N) or (N,)
 
@@ -43,15 +44,15 @@ def animate_topdown_and_altitude(
     t_vals = np.arange(T)
     x_max, y_max = env_limits[0], env_limits[1]
 
-    # Mask dead agents in altitude so lines break at death
+    # Mask dead agents in altitude so lines break at death.
     z_plot = z.astype(float).copy()
     z_plot[~alive] = np.nan
 
-    # Team masks (constant across time)
+    # Team masks are constant across time.
     blue_mask = team == 0
     red_mask = team == 1
 
-    # Figure & axes
+    # Figure and axes.
     if show_altitude:
         fig = plt.figure(figsize=(10, 5), dpi=140)
         ax_top = fig.add_subplot(1, 2, 1)
@@ -60,7 +61,7 @@ def animate_topdown_and_altitude(
         fig = plt.figure(figsize=(6, 5), dpi=140)
         ax_top = fig.add_subplot(1, 1, 1)
 
-    # --- Top-down setup ---
+    # Top-down plot setup.
     ax_top.set_title("Top-down (X–Y)")
     ax_top.set_xlim(0, x_max)
     ax_top.set_ylim(0, y_max)
@@ -72,7 +73,7 @@ def animate_topdown_and_altitude(
     scat_red = ax_top.scatter([], [], s=20, label="Red", alpha=0.9, marker="s")
     ax_top.legend(loc="upper right", fontsize=8)
 
-    # --- Agent labels for top-down view ---
+    # Agent labels for the top-down view.
     labels = [f"{'B' if int(team[j]) == 0 else 'R'}{int(agent_id[j])}" for j in range(N)]
     text_annotations = []
     if show_labels:
@@ -81,7 +82,7 @@ def animate_topdown_and_altitude(
             txt.set_visible(False)
             text_annotations.append(txt)
 
-    # --- Altitude setup ---
+    # Altitude plot setup.
     if show_altitude:
         ax_alt.set_title("Altitudes")
         ax_alt.set_xlim(0, T - 1)
@@ -102,8 +103,9 @@ def animate_topdown_and_altitude(
         )
         ax_alt.legend(ncol=2, fontsize=7, frameon=True)
 
-    # --- Animation funcs ---
+    # Animation callbacks.
     def init():
+        """Initialize the matplotlib artists used by the animation."""
         b0 = alive[0, blue_mask]
         r0 = alive[0, red_mask]
         scat_blue.set_offsets(
@@ -117,7 +119,7 @@ def animate_topdown_and_altitude(
             else np.empty((0, 2))
         )
 
-        # Update text labels
+        # Update text labels.
         if show_labels:
             for j in range(N):
                 if alive[0, j]:
@@ -134,6 +136,7 @@ def animate_topdown_and_altitude(
         return artists
 
     def update(i):
+        """Update matplotlib artists for a single animation frame."""
         bb = alive[i, blue_mask]
         rr = alive[i, red_mask]
         scat_blue.set_offsets(
@@ -147,7 +150,7 @@ def animate_topdown_and_altitude(
             else np.empty((0, 2))
         )
 
-        # Update text labels
+        # Update text labels.
         if show_labels:
             for j in range(N):
                 if alive[i, j]:
@@ -173,7 +176,8 @@ def animate_topdown_and_altitude(
 
 
 def render(config: DictConfig):
-    # --- Initialize environment --- #
+    """Run a rollout, collect render frames, and save visualization outputs."""
+    # Rendering is intentionally outside the JAX hot path.
     scenario = ScenarioBuilder.from_config(config.env.scenario.task_config)
     env = AutoResetWrapper(
         AgentIDWrapper(
@@ -185,7 +189,7 @@ def render(config: DictConfig):
 
     num_agents = env.num_agents
 
-    # --- Run an episode with loaded policy --- #
+    # Run an episode with loaded policy.
     key, env_key, learner_key = jax.random.split(jax.random.PRNGKey(config.system.seed), num=3)
     env_states, timesteps = jax.vmap(env.reset, in_axes=(0))(
         env_key[jnp.newaxis, :],
@@ -214,17 +218,15 @@ def render(config: DictConfig):
         return learner_state, metrics
 
     def _run_episode(learner_state):
+        """Roll out one episode and collect render snapshots for visualization."""
         learner_state, metrics = jax.lax.scan(_env_step, learner_state, None, 500)
         return metrics
 
     run_episode_jit = jax.jit(_run_episode)
     frames, dones = run_episode_jit(learner_state)
-    frames = jax.tree.map(
-        lambda a: np.asarray(a).squeeze(1), frames
-    )  # Get rid of fake batch dimension
-    dones = np.asarray(dones.squeeze(1))[
-        :, 0
-    ]  # Get done of just single agent since there's a shared environment done
+    # Remove the fake batch dimension introduced for vmapped rollout collection.
+    frames = jax.tree.map(lambda a: np.asarray(a).squeeze(1), frames)
+    dones = np.asarray(dones.squeeze(1))[:, 0]
     x_max, y_max = float(env.limits[0]), float(env.limits[1])
     _ = animate_topdown_and_altitude(
         frames,
@@ -237,7 +239,6 @@ def render(config: DictConfig):
 
 
 @hydra.main(
-    # config_path="/is12/air/staff/cwa0423/maniacs_home/mava/mava/configs/default",
     config_path="../../Mava/mava/configs/default/mars",
     config_name="rec_mappo.yaml",
     version_base="1.2",
@@ -247,7 +248,7 @@ def hydra_entry_point(cfg: DictConfig) -> float:
     # Allow dynamic attributes.
     OmegaConf.set_struct(cfg, False)
 
-    # Run renderer
+    # Run renderer.
     render(cfg)
 
 

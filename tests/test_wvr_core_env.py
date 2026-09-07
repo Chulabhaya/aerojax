@@ -6,12 +6,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from aerojax import AeroJAX
+from aerojax import AeroJAXWVR
 from tests.helpers import assert_tree_allclose, make_env
 
 
 def test_reset_is_deterministic_and_within_declared_bounds(key):
-    env = AeroJAX(
+    """Verify reset is deterministic and stays within declared bounds."""
+    env = AeroJAXWVR(
         n_agents=4,
         maps="empty",
         use_stochastic_obs=False,
@@ -42,6 +43,7 @@ def test_reset_is_deterministic_and_within_declared_bounds(key):
 
 
 def test_zero_action_step_is_finite_and_increments_episode_length(key):
+    """Verify zero-action stepping remains finite and increments episode length."""
     env = make_env(n_agents=4, per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32))
     obs, state = env.reset(key)
     actions = jnp.zeros((env.n_agents, 3), dtype=jnp.float32)
@@ -61,6 +63,7 @@ def test_zero_action_step_is_finite_and_increments_episode_length(key):
 
 
 def test_reset_done_episodes_only_replaces_marked_batch_entries(key):
+    """Verify reset-done replaces only the marked batch entries."""
     env = make_env()
     keys = jax.random.split(key, 2)
     obs_batch, state_batch = env.v_reset(keys)

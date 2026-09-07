@@ -6,12 +6,9 @@ compatible with JAX's functional programming paradigm.
 
 import jax
 import jax.numpy as jnp
-from chex import PRNGKey
 from jax import Array
 
-# ============================================================================ #
-# --- Space Classes --- #
-# ============================================================================ #
+# Space classes.
 
 
 class Box:
@@ -53,7 +50,7 @@ class Box:
         """
         return self.low.dtype
 
-    def sample(self, rng: PRNGKey) -> Array:
+    def sample(self, rng: jax.Array) -> Array:
         """Sample uniformly from the box space.
 
         Args:
@@ -104,7 +101,7 @@ class Discrete:
         """
         return jnp.int32
 
-    def sample(self, rng: PRNGKey) -> Array:
+    def sample(self, rng: jax.Array) -> Array:
         """Sample uniformly from the discrete space.
 
         Args:

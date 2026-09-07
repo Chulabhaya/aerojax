@@ -1,4 +1,4 @@
-"""Sensor, damage, collision, reward, and waypoint tests."""
+"""WVR sensor, damage, collision, and reward tests."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from tests.helpers import agent_feature_rows, make_env, make_state
 
 
 def test_forward_cone_detection_populates_enemy_observation():
+    """Verify forward-cone detection populates enemy observations."""
     env = make_env(
         cone_depth=5.0,
         cone_horizontal_angle=jnp.pi / 4,
@@ -40,6 +41,7 @@ def test_forward_cone_detection_populates_enemy_observation():
 
 
 def test_enemy_behind_view_cone_is_not_detected_without_ally_comm():
+    """Verify enemies behind the view cone remain hidden without ally comms."""
     env = make_env(
         cone_depth=5.0,
         cone_horizontal_angle=jnp.pi / 4,
@@ -65,6 +67,7 @@ def test_enemy_behind_view_cone_is_not_detected_without_ally_comm():
 
 
 def test_deterministic_comm_does_not_leak_enemy_observer_detections():
+    """Verify deterministic comms do not leak enemy observer detections."""
     env = make_env(
         n_agents=3,
         per_agent_team=jnp.array([0, 0, 1], dtype=jnp.int32),
@@ -106,6 +109,7 @@ def test_deterministic_comm_does_not_leak_enemy_observer_detections():
 
 
 def test_damage_reduces_health_when_lock_is_in_weapon_cone():
+    """Verify WVR lock-on damage reduces health inside the weapon cone."""
     env = make_env(
         cone_depth=5.0,
         cone_horizontal_angle=jnp.pi,
@@ -137,6 +141,7 @@ def test_damage_reduces_health_when_lock_is_in_weapon_cone():
 
 
 def test_collision_kills_overlapping_agents_and_applies_collision_penalty():
+    """Verify overlapping agents die and receive collision penalties."""
     env = make_env(
         collision_range=1.0,
         collision_altitude=1.0,
@@ -155,6 +160,7 @@ def test_collision_kills_overlapping_agents_and_applies_collision_penalty():
 
 
 def test_out_of_bounds_penalty_uses_pre_step_alive_status():
+    """Verify out-of-bounds penalties use pre-step alive status."""
     env = make_env(
         reward_collision_obstacle=6.0,
         episode_ends_one_team_dead=False,
@@ -172,20 +178,86 @@ def test_out_of_bounds_penalty_uses_pre_step_alive_status():
     assert reward[1] == 0.0
 
 
-def test_waypoint_step_uses_2d_sampling_bounds_without_shape_errors():
+def test_wvr_game_win_reward_and_episode_done_after_final_kill():
+    """Verify eliminating the last WVR opponent pays win reward and ends episode."""
     env = make_env(
-        enable_waypoints=True,
-        reward_hit_waypoint=5.0,
-        episode_ends_one_team_dead=False,
+        cone_depth=6.0,
+        cone_horizontal_angle=jnp.deg2rad(90.0),
+        cone_vertical_angle=jnp.deg2rad(90.0),
+        damage_cone_depth=6.0,
+        damage_cone_horizontal_angle=jnp.deg2rad(90.0),
+        damage_cone_vertical_angle=jnp.deg2rad(90.0),
+        min_tracking_time=0.0,
+        max_tracking_time=1.0,
+        damage_per_second=200.0,
+        healing_per_second=0.0,
+        reward_game_won=10.0,
+        reward_defeat_one_opponent=0.0,
+        episode_ends_one_team_dead=True,
         collision_range=0.05,
     )
-    state = make_state(env, x=[5.0, 7.0], y=[5.0, 7.0], z=[5.0, 5.0])
-
-    _, next_state, _, _, _ = env.step(
-        state, jnp.zeros((2, 3), dtype=jnp.float32), jax.random.PRNGKey(7)
+    state = make_state(
+        env,
+        x=[5.0, 7.0],
+        y=[5.0, 5.0],
+        z=[5.0, 5.0],
+        heading=[0.0, 0.0],
     )
 
-    waypoint = next_state[1]["waypoint_location"]
-    assert waypoint.shape == (4,)
-    assert jnp.all(waypoint[:2] <= jnp.array(env.limits[:2], dtype=jnp.float32))
-    assert jnp.all(waypoint[2:] <= jnp.array(env.limits[:2], dtype=jnp.float32))
+    _, next_state, reward, dones, episode_done = env.step(
+        state,
+        jnp.zeros((env.n_agents, 3), dtype=jnp.float32),
+        jax.random.PRNGKey(11),
+    )
+
+    assert next_state[0]["alive"][1] == 0.0
+    assert reward[0] == 10.0
+    assert reward[1] == 0.0
+    assert bool(dones[1])
+    assert bool(episode_done)
+
+
+def test_wvr_healing_is_capped_at_agent_max_health_without_combat_damage():
+    """Verify passive healing cannot exceed each agent's configured max health."""
+    env = make_env(
+        cone_depth=0.01,
+        damage_cone_depth=0.01,
+        healing_per_second=5.0,
+        collision_range=0.05,
+    )
+    state = make_state(
+        env,
+        x=[5.0, 15.0],
+        y=[5.0, 15.0],
+        z=[5.0, 5.0],
+        health=[0.99, 1.0],
+    )
+
+    _, next_state, _, _, _ = env.step(
+        state,
+        jnp.zeros((env.n_agents, 3), dtype=jnp.float32),
+        jax.random.PRNGKey(12),
+    )
+
+    assert next_state[0]["health"][0] == env._per_agent_max_health[0]
+    assert next_state[0]["health"][1] == env._per_agent_max_health[1]
+
+
+def test_wvr_max_episode_length_sets_episode_done_on_limit():
+    """Verify WVR episodes terminate exactly when the configured time limit is reached."""
+    env = make_env(max_episode_length=1, collision_range=0.05)
+    state = make_state(
+        env,
+        x=[5.0, 15.0],
+        y=[5.0, 15.0],
+        z=[5.0, 5.0],
+    )
+
+    _, next_state, _, _, episode_done = env.step(
+        state,
+        jnp.zeros((env.n_agents, 3), dtype=jnp.float32),
+        jax.random.PRNGKey(13),
+    )
+
+    assert next_state[1]["episode_length"] == 1
+    assert bool(episode_done)

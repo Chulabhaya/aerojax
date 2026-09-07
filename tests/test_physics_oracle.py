@@ -10,12 +10,12 @@ from __future__ import annotations
 import jax.numpy as jnp
 import numpy as np
 
-from aerojax.aerojax_env import _normalize, _wrap_pi
+from aerojax.base_env import _normalize, _wrap_pi
 from tests.helpers import make_env, make_state
 
 
 def _learned_physics_oracle(env, state, action, max_thrust=1.0):
-    """Independent one-step oracle for ``AeroJAX._step_agents``.
+    """Independent one-step oracle for ``AeroJAXWVR._step_agents``.
 
     The oracle duplicates the public equations using only JAX primitives and
     environment constants. It deliberately does not call ``_step_agents``.
@@ -250,6 +250,7 @@ def _learned_physics_oracle(env, state, action, max_thrust=1.0):
 
 
 def test_learned_physics_one_step_matches_independent_oracle():
+    """Verify learned aircraft physics matches the independent one-step oracle."""
     env = make_env(n_agents=1, per_agent_team=jnp.array([0], dtype=jnp.int32))
     state = make_state(
         env,
@@ -274,6 +275,7 @@ def test_learned_physics_one_step_matches_independent_oracle():
 
 
 def test_learned_physics_long_rollout_preserves_core_invariants():
+    """Verify long learned-physics rollouts preserve core invariants."""
     env = make_env(n_agents=1, per_agent_team=jnp.array([0], dtype=jnp.int32))
     state = make_state(env, x=[10.0], y=[10.0], z=[7.0], heading=[0.2], speed=[300.0])[0]
     actions = [
@@ -310,6 +312,7 @@ def test_learned_physics_long_rollout_preserves_core_invariants():
 
 
 def test_mixed_team_physics_dispatch_uses_configured_model_per_team():
+    """Verify per-team physics dispatch uses the configured model."""
     env = make_env(
         n_agents=2,
         per_agent_team=jnp.array([0, 1], dtype=jnp.int32),

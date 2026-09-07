@@ -6,10 +6,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from aerojax import AeroJAX
+from aerojax import AeroJAXWVR
 
 
-def make_env(**kwargs) -> AeroJAX:
+def make_env(**kwargs) -> AeroJAXWVR:
     """Create a small deterministic environment with test-friendly defaults."""
     defaults = dict(
         n_agents=2,
@@ -25,15 +25,14 @@ def make_env(**kwargs) -> AeroJAX:
         reward_agent_disabled=0.0,
         reward_collision_agent=0.0,
         reward_collision_obstacle=0.0,
-        reward_hit_waypoint=0.0,
         divide_reward_by_team_size=False,
     )
     defaults.update(kwargs)
-    return AeroJAX(**defaults)
+    return AeroJAXWVR(**defaults)
 
 
 def make_state(
-    env: AeroJAX,
+    env: AeroJAXWVR,
     *,
     x,
     y,
@@ -112,15 +111,13 @@ def make_state(
     }
     map_state = {
         "map_idx": jnp.int32(0),
-        "waypoint_location": jnp.zeros(4, dtype=jnp.float32),
-        "waypoint_enabled": jnp.float32(0.0),
         "aux_rewards_factor": jnp.float32(1.0),
         "episode_length": jnp.int32(episode_length),
     }
     return agent_state, map_state
 
 
-def agent_feature_rows(env: AeroJAX, obs: jax.Array) -> jax.Array:
+def agent_feature_rows(env: AeroJAXWVR, obs: jax.Array) -> jax.Array:
     """Return the repeated per-agent portion of one observation as rows.
 
     Row layout is:
