@@ -37,7 +37,7 @@ jobs:
         run: python -m pytest -q
 
       - name: Run final behavioral validation suite
-        run: python tools/final_behavioral_validation.py
+        run: PYTHONPATH=. python tools/final_behavioral_validation.py
 
       - name: Upload behavioral validation results
         if: always()
