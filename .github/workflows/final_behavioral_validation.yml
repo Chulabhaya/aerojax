@@ -32,6 +32,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
+          python -m pip install matplotlib pillow
 
       - name: Run unit tests first
         run: python -m pytest -q
