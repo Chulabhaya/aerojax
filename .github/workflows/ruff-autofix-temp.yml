@@ -17,10 +17,12 @@ jobs:
           python-version: "3.11"
       - name: Install Ruff
         run: python -m pip install ruff
-      - name: Apply Ruff fixes and formatting
+      - name: Apply Ruff formatting and fixes
         run: |
+          python -m ruff format .
           python -m ruff check --fix .
           python -m ruff format .
+          python -m ruff check .
       - name: Commit fixes
         run: |
           if git diff --quiet; then
