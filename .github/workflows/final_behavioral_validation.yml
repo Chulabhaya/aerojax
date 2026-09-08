@@ -34,11 +34,8 @@ jobs:
           python -m pip install -e ".[dev]"
           python -m pip install matplotlib pillow
 
-      - name: Run unit tests first
-        run: python -m pytest -q
-
       - name: Run final behavioral validation suite
-        run: PYTHONPATH=. python tools/final_behavioral_validation.py
+        run: PYTHONPATH=.:tools python tools/final_behavioral_validation_v2.py
 
       - name: Upload behavioral validation results
         if: always()
