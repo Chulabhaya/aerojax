@@ -1,0 +1,48 @@
+name: Final behavioral validation
+
+on:
+  push:
+    branches: [behavioral-validation-2026-09-08]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  JAX_PLATFORM_NAME: cpu
+  JAX_PLATFORMS: cpu
+  XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: behavioral-validation-2026-09-08
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install AeroJAX
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run unit tests first
+        run: python -m pytest -q
+
+      - name: Run final behavioral validation suite
+        run: python tools/final_behavioral_validation.py
+
+      - name: Upload behavioral validation results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aerojax-final-behavioral-validation
+          path: behavioral_validation_results/
+          if-no-files-found: warn
