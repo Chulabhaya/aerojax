@@ -1,11 +1,214 @@
 # AeroJAX
 
-AeroJAX is a JAX-based multi-agent aerial environment with simplified 3D flight
-dynamics and task-specific environments for within-visual-range combat,
-beyond-visual-range missile combat, BVR capture-the-flag, and waypoint navigation.
+AeroJAX is a **JAX-based multi-agent aerial environment** for fast, vectorized reinforcement-learning experiments in simplified 3D flight and aerial tactics. It is derived from [Gigastep](https://github.com/mlech26l/gigastep) and is designed around static-shape, `jit`/`vmap`-friendly simulation.
 
-The project is based on [Gigastep](https://github.com/mlech26l/gigastep) and is
-designed for fast vectorized simulation in MARL experiments.
+The repository exposes four concrete task families:
+
+- **WVR** (`AeroJAXWVR`) — within-visual-range dogfighting.
+- **BVR** (`AeroJAXBVR`) — radar-and-missile combat.
+- **BVR Capture-the-Flag** (`AeroJAXBVRCaptureFlag`) — asymmetric objective play with cooperative attackers.
+- **Waypoint** (`AeroJAXWaypoint`) — single-team cooperative checkpoint navigation.
+
+The task families intentionally remain separate classes because their observations, state schemas, rewards, terminal conditions, and tactical objectives differ.
+
+## Environment overview
+
+| Environment | Class | Core task | Action space | MAPX scripted opponent / baseline | Representative built-ins |
+| --- | --- | --- | --- | --- | --- |
+| WVR | `AeroJAXWVR` | Close-range dogfight with cone-based sensing and direct lock-on damage | 3 continuous flight controls | `WVRHeuristicEnemyAeroJAXWrapper`: pursuit + flanking | `wvr_1_vs_1` … `wvr_12_vs_12` |
+| BVR | `AeroJAXBVR` | Radar-track combat with explicit missiles | `[aileron, elevator, throttle, fire]` | `BVRHeuristicEnemyAeroJAXWrapper`: pursuit + flanking + disciplined missile firing | `bvr_1_vs_1` … `bvr_12_vs_12` |
+| BVR CTF | `AeroJAXBVRCaptureFlag` | Cooperative attackers penetrate and hold the defended flag zone | `[aileron, elevator, throttle, fire]` | `CTFHeuristicEnemyAeroJAXWrapper`: flag-leashed defensive interceptors | `bvr_ctf_1_vs_1` … `bvr_ctf_12_vs_12` |
+| Waypoint | `AeroJAXWaypoint` | One team cooperatively completes checkpoints | 3 continuous flight controls | No adversarial opponent; MAPX uses `WaypointAeroJAXWrapper` | `waypoint_single_agent`, `waypoint_formation`, `waypoint_multi_agent`, `waypoint_large_team` |
+
+> **Heuristic-controller location.** AeroJAX owns the environment dynamics and includes a separate high-level heuristic aircraft model for scripted controllers. The benchmark opponent tactics used in training/evaluation currently live in the MAPX integration at `mapx/wrappers/aerojax.py`.
+
+> **GIFs are illustrative rollouts, not benchmark scores.** They are included to make the task geometry and scripted behavior easy to understand at a glance.
+
+---
+
+## 1. WVR — Within-Visual-Range dogfighting
+
+`AeroJAXWVR` models close-range aerial combat with 3D aircraft motion, cone-based sensing, sustained tracking, and direct lock-on damage.
+
+### Task mechanics
+
+- Agents receive partial observations built from visible aircraft plus ego attitude.
+- Detection is controlled by visual range and horizontal/vertical view cones.
+- Weapon effectiveness uses a narrower damage cone and sustained tracking time.
+- Close-range contact, collisions, boundaries, and optional obstacle maps are handled directly in the environment.
+- The canonical benchmark reward is a **sparse common-payoff team signal**: discrete attrition events and the terminal outcome dominate, while dense detection/damage/progress shaping is disabled by default.
+
+### Scripted opponent
+
+**MAPX wrapper:** `WVRHeuristicEnemyAeroJAXWrapper`
+
+The heuristic team is deliberately more structured than a straight-line chaser:
+
+- **Pursuers** aggressively turn toward the nearest known enemy at higher speed.
+- **Flankers** maneuver on a wider oscillating arc around the enemy centroid.
+- Teammates use vertical deconfliction and boundary avoidance so the formation does not trivially self-destruct.
+
+This produces a maneuvering opponent that forces the learned team to solve both individual flight control and team-level positioning.
+
+### Representative rollout
+
+![WVR demo](docs/gifs/wvr_demo.gif)
+
+---
+
+## 2. BVR — Beyond-Visual-Range missile combat
+
+`AeroJAXBVR` extends the aerial-combat setting to long-range radar-and-missile engagements.
+
+### Task mechanics
+
+- Each aircraft maintains radar-track information rather than receiving omniscient enemy state.
+- Radar tracks have memory and quality, so launch opportunities depend on the information state available to the shooter.
+- Missiles are explicit fixed-slot simulation objects with guidance, seeker, fuse, lifetime/energy, and hit/miss logic.
+- The fire action is a **request**; the environment gates invalid launches using track quality, range, target availability, and remaining ammunition.
+- When neither surviving side has usable missiles left, or at the episode horizon, BVR adjudicates the engagement from surviving force strength so a clearly losing side cannot force an artificial draw by disengaging forever.
+- The default benchmark reward is sparse and shared within each team: attrition events plus the terminal outcome, with missile-fire/miss and other dense shaping terms disabled unless explicitly enabled.
+
+### Scripted opponent
+
+**MAPX wrapper:** `BVRHeuristicEnemyAeroJAXWrapper`
+
+The BVR heuristic reuses the WVR pursue/flank maneuver split and adds a disciplined missile policy:
+
+- launches inside a practical fraction of the environment's hard launch envelope,
+- prefers good nose-on/aspect opportunities,
+- permits shots in a closer no-escape region even with more marginal aspect,
+- staggers firing windows across teammates so the formation does not dump its magazine in one synchronized volley.
+
+### Representative rollout
+
+![BVR demo](docs/gifs/bvr_demo.gif)
+
+---
+
+## 3. BVR Capture-the-Flag
+
+`AeroJAXBVRCaptureFlag` reuses the BVR radar/missile subsystem but replaces pure elimination with an asymmetric objective.
+
+- **Team 0:** attackers.
+- **Team 1:** defenders.
+
+### Cooperative capture objective
+
+Capture is intentionally a **team objective**, not a one-aircraft flag rush.
+
+- A configurable fraction of the **initial attacker roster** must simultaneously occupy the flag zone.
+- Multi-aircraft teams require at least two attackers in the zone.
+- The quorum must hold the zone continuously for `capture_hold_time`.
+- Leaving the zone or dropping below quorum resets capture progress.
+- The flag is anchored to the defenders' side of each mirrored map variant.
+- Defenders win by preventing capture until all attackers are eliminated or the time limit is reached.
+
+The observation includes role information, flag-relative geometry, and normalized capture progress so both attacker and defender policies can use one shared observation schema.
+
+The default reward is a sparse common-payoff objective: combat attrition is a relatively small team event, while capture/prevention supplies the dominant terminal signal.
+
+### Scripted defender
+
+**MAPX wrapper:** `CTFHeuristicEnemyAeroJAXWrapper`
+
+The heuristic opponent is designed specifically as a **defender**, rather than reusing a generic BVR chase policy:
+
+- defenders stay leashed to the flag instead of pursuing attackers indefinitely,
+- they prioritize attackers threatening the defended zone,
+- they intercept and fire when an attacker is actionable,
+- otherwise they orbit/reposition around the flag to maintain a defensive screen.
+
+### Representative rollout
+
+![BVR CTF demo](docs/gifs/bvr_ctf_demo.gif)
+
+---
+
+## 4. Waypoint — Cooperative checkpoint navigation
+
+`AeroJAXWaypoint` is the non-combat environment family. It is a **single-team cooperative task**: all aircraft must belong to team 0.
+
+### Task mechanics
+
+Each sampled waypoint is a team checkpoint:
+
+- every initial aircraft must safely enter the waypoint once,
+- check-ins may happen at different times, avoiding an unrealistic requirement for the whole team to pile into the waypoint simultaneously,
+- once every aircraft has checked in, the team receives the sparse checkpoint reward and a new waypoint is sampled,
+- any aircraft loss is a shared failure event and terminates the default cooperative benchmark,
+- each agent observes whether it has already checked into the current waypoint.
+
+This makes Waypoint useful for cooperative navigation, scalable team coordination, curriculum experiments, and control research without an adversarial team.
+
+### MAPX baseline
+
+**Wrapper:** `WaypointAeroJAXWrapper`
+
+There is no heuristic enemy because the task contains no opponent team. The wrapper is a thin Jumanji-compatible adapter. The GIF below uses a small scripted waypoint-following controller purely to visualize the environment.
+
+### Representative rollout
+
+![Waypoint demo](docs/gifs/waypoint_demo.gif)
+
+---
+
+## Cooperative reward semantics
+
+The canonical multi-agent tasks use sparse **common-payoff** rewards.
+
+- **WVR/BVR:** discrete team attrition events plus terminal outcome.
+- **BVR CTF:** small combat events plus a dominant terminal objective reward.
+- **Waypoint:** completed team checkpoints and discrete team failures.
+
+Dense detection, damage, progress, heading, formation, missile-fire, missile-miss, and per-step shaping coefficients are zero by default.
+
+Aircraft that were already inactive when a joint action was selected are absorbing and receive zero reward thereafter. An aircraft can still receive the reward for the transition on which it becomes inactive, preserving the consequence of its final action.
+
+For the combat benchmarks, if team 1 is held fixed as a scripted opponent and team 0 is the learning side, the learner-facing problem is naturally interpreted as a cooperative decentralized partially observable control problem / Dec-POMDP over team 0.
+
+## Built-in scenarios
+
+Use `aerojax.list_scenarios()` to inspect the registry.
+
+### WVR
+
+```text
+wvr_1_vs_1
+wvr_2_vs_2
+wvr_4_vs_4
+wvr_8_vs_8
+wvr_12_vs_12
+```
+
+### BVR
+
+```text
+bvr_1_vs_1
+bvr_2_vs_2
+bvr_4_vs_4
+bvr_8_vs_8
+bvr_12_vs_12
+```
+
+### BVR Capture-the-Flag
+
+```text
+bvr_ctf_1_vs_1
+bvr_ctf_2_vs_2
+bvr_ctf_4_vs_4
+bvr_ctf_8_vs_8
+bvr_ctf_12_vs_12
+```
+
+### Waypoint
+
+```text
+waypoint_single_agent
+waypoint_formation
+waypoint_multi_agent
+waypoint_large_team
+```
 
 ## Install
 
@@ -13,8 +216,11 @@ designed for fast vectorized simulation in MARL experiments.
 pip install -e .
 ```
 
-The core package intentionally depends only on JAX. Test and lint tooling live in the
-optional `dev` extra.
+The core package intentionally depends only on JAX. Test and lint tooling live in the optional `dev` extra:
+
+```bash
+pip install -e .[dev]
+```
 
 ## Quick start
 
@@ -23,8 +229,7 @@ import jax
 import jax.numpy as jnp
 from aerojax import make_scenario
 
-# Built-in scenarios are task-explicit: wvr_*, bvr_*, or waypoint_*.
-env = make_scenario("wvr_2_vs_2")
+env = make_scenario("wvr_4_vs_4")
 
 key = jax.random.PRNGKey(0)
 obs, state = env.reset(key)
@@ -33,69 +238,7 @@ actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
 obs, state, reward, dones, episode_done = env.step(state, actions, key)
 ```
 
-## Environments
-
-AeroJAX exposes four concrete environments:
-
-- `AeroJAXWVR`: 3D aircraft controls with visual/cone sensing and direct lock-on damage.
-- `AeroJAXBVR`: 4D action space `[aileron, elevator, throttle, fire]` with
-  continuous body-frame radar tracks, fixed missile slots, and missile flyout physics.
-- `AeroJAXBVRCaptureFlag`: BVR radar/missile combat with a cooperative team-0
-  quorum-and-hold capture objective and shared attacker/defender observation schema.
-- `AeroJAXWaypoint`: one-team cooperative checkpoint navigation in which every aircraft
-  must safely check in before the sparse team reward is issued.
-
-All four reuse the shared aircraft dynamics, map sampling, collision geometry, rendering
-metadata, and vectorized API setup from `AeroJAXBase`.
-
-
-### Cooperative reward semantics
-
-The canonical multi-agent tasks use sparse common-payoff rewards. WVR and BVR reward
-discrete team attrition events plus the terminal outcome; CTF uses the same small combat
-events with a dominant terminal objective reward; Waypoint rewards completed team
-checkpoints and discrete team failures. Dense detection, damage, progress, heading,
-formation, missile-fire, missile-miss, and per-step shaping coefficients are zero by
-default.
-
-Aircraft that were already inactive when a joint action was chosen are absorbing and
-receive zero reward thereafter. An aircraft can still receive the reward for the
-transition on which it becomes inactive, preserving the consequence of its final action.
-This convention keeps the learner-controlled side naturally interpretable as a
-cooperative Dec-POMDP with a fixed scripted opponent in the combat benchmarks.
-
-BVR engagements are adjudicated by surviving force strength when both sides are out of
-usable missiles (or at the time limit), so a side with an attrition deficit cannot turn a
-clearly lost engagement into a draw by disengaging indefinitely.
-
-## Built-in scenarios
-
-Use `aerojax.list_scenarios()` to inspect available built-in scenario names. The default
-registry is intentionally small and task-explicit:
-
-```text
-wvr_1_vs_1
-wvr_2_vs_2
-wvr_4_vs_4
-wvr_8_vs_8
-wvr_12_vs_12
-bvr_1_vs_1
-bvr_2_vs_2
-bvr_4_vs_4
-bvr_8_vs_8
-bvr_12_vs_12
-bvr_ctf_1_vs_1
-bvr_ctf_2_vs_2
-bvr_ctf_4_vs_4
-bvr_ctf_8_vs_8
-bvr_ctf_12_vs_12
-waypoint_single_agent
-waypoint_formation
-waypoint_multi_agent
-waypoint_large_team
-```
-
-Custom scenarios can be built with `ScenarioBuilder`:
+## Custom scenarios
 
 ```python
 from aerojax import ScenarioBuilder
@@ -109,13 +252,20 @@ builder.set_map("empty", map_size=(100, 100))
 env = builder.make(limit_z=25.0, max_episode_length=800)
 ```
 
+## Core API
+
+- `aerojax.AeroJAXWVR`
+- `aerojax.AeroJAXBVR`
+- `aerojax.AeroJAXBVRCaptureFlag`
+- `aerojax.AeroJAXWaypoint`
+- `aerojax.ScenarioBuilder`
+- `aerojax.make_scenario(name, **kwargs)`
+- `aerojax.list_scenarios()`
+
 ## Testing
 
-AeroJAX includes a pytest suite covering reset/step behavior, shared aircraft physics,
-WVR combat geometry and rewards, BVR radar/missile logic, BVR CTF objectives,
-waypoint observations and rewards, scenario construction, and JIT/vectorization invariants.
+The test suite covers reset/step behavior, aircraft physics, WVR combat geometry and rewards, BVR radar/tracking/missile logic, CTF objective behavior, Waypoint cooperation, scenario construction, and JIT/vectorization invariants.
 
 ```bash
-pip install -e .[dev]
 pytest
 ```
