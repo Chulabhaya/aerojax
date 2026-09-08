@@ -3,6 +3,8 @@ name: Final behavioral validation
 on:
   push:
     branches: [behavioral-validation-2026-09-08]
+  pull_request:
+    branches: [cooperative-benchmark-redesign]
   workflow_dispatch:
 
 permissions:
@@ -20,8 +22,6 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
-        with:
-          ref: behavioral-validation-2026-09-08
 
       - uses: actions/setup-python@v6
         with:
