@@ -33,6 +33,7 @@ def make_ctf_env(**kwargs) -> AeroJAXBVRCaptureFlag:
         radar_range=100.0,
         missile_launch_max_range=100.0,
         max_episode_length=20,
+        capture_hold_time=0.0,
     )
     defaults.update(kwargs)
     return AeroJAXBVRCaptureFlag(**defaults)
@@ -160,8 +161,8 @@ def test_team1_elimination_does_not_end_pure_capture_the_flag_game(key):
     assert not bool(episode_done)
 
 
-def test_capture_takes_precedence_over_same_step_attacker_death(key):
-    """Verify flag capture wins ties when the attacker is killed on that step."""
+def test_same_step_attacker_death_prevents_capture(key):
+    """Only post-combat live attackers can satisfy the capture condition."""
     env = make_ctf_env(reward_ctf_win=4.0, reward_ctf_loss=4.0, missile_kill_radius=0.5)
     flag = env.flag_zone_center
     overrides = {
@@ -185,8 +186,8 @@ def test_capture_takes_precedence_over_same_step_attacker_death(key):
     assert bool(episode_done)
     assert bool(dones[0])
     assert next_state[0]["alive"][0] == 0.0
-    assert reward[0] > 0.0
-    assert reward[1] < 0.0
+    assert reward[0] < 0.0
+    assert reward[1] > 0.0
 
 
 def test_flag_captured_reports_the_objective_rather_than_attrition(key):
@@ -225,12 +226,13 @@ def test_flag_captured_reports_the_objective_rather_than_attrition(key):
 
     # Wiping out the defenders is not a capture, and only live attackers count.
     assert not bool(env.flag_captured(outside))
-    assert bool(env.flag_captured(inside))
+    assert not bool(env.flag_captured(inside))
     assert not bool(env.flag_captured(dead_inside))
     assert not bool(env.flag_captured(defender_inside))
-    # The predicate agrees with the environment's own terminal condition.
-    _, _, _, _, episode_done = env.step(inside, jnp.zeros((2, 4)), key)
+    # The predicate becomes true only after the environment latches a completed capture.
+    _, next_state, _, _, episode_done = env.step(inside, jnp.zeros((2, 4)), key)
     assert bool(episode_done)
+    assert bool(env.flag_captured(next_state))
 
 
 def test_ctf_observation_schema_matches_for_attackers_and_defenders(key):
@@ -295,3 +297,87 @@ def test_bvr_ctf_scenarios_construct_capture_flag_environment():
         assert isinstance(env, AeroJAXBVRCaptureFlag)
         assert env.n_agents == expected_agents
         assert env.action_dim == 4
+
+
+def test_ctf_capture_requires_scalable_quorum_and_hold_time():
+    """A lone rusher cannot solve multi-agent CTF; quorum scales with team size."""
+    env = make_ctf_env(
+        n_agents=4,
+        per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32),
+        capture_quorum_fraction=0.5,
+        capture_hold_time=0.2,
+        max_episode_length=50,
+    )
+    assert env.capture_quorum == 2  # Multi-aircraft CTF cannot collapse to a lone-rusher objective.
+
+    # Use four attackers to exercise true scaling: ceil(0.5 * 4) = 2.
+    env = make_ctf_env(
+        n_agents=8,
+        per_agent_team=jnp.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=jnp.int32),
+        capture_quorum_fraction=0.5,
+        capture_hold_time=0.2,
+        max_episode_length=50,
+    )
+    assert env.capture_quorum == 2
+    flag = env.flag_zone_center
+    state = make_ctf_state(
+        env,
+        x=jnp.array([flag[0], 30.0, 35.0, 40.0, 70.0, 72.0, 74.0, 76.0]),
+        y=jnp.array([flag[1], 20.0, 30.0, 40.0, 20.0, 30.0, 40.0, 50.0]),
+        # Keep aircraft vertically separated so quorum logic is isolated from collision handling.
+        z=jnp.array([4.0, 6.0, 8.0, 10.0, 5.0, 7.0, 9.0, 11.0]),
+    )
+    env.time_delta = 0.1
+    actions = jnp.zeros((8, 4), dtype=jnp.float32)
+    _, state1, _, _, done1 = env.step(state, actions, jax.random.PRNGKey(20))
+    assert not bool(done1)
+    assert state1[3]["capture_progress"] == 0.0
+
+    # Put a second attacker in the zone; the quorum must hold for two transitions.
+    agents = {
+        **state1[0],
+        "x": state1[0]["x"].at[1].set(flag[0]),
+        "y": state1[0]["y"].at[1].set(flag[1]),
+    }
+    _, state2, _, _, done2 = env.step(
+        (agents, state1[1], state1[2], state1[3]), actions, jax.random.PRNGKey(21)
+    )
+    assert not bool(done2)
+    assert jnp.isclose(state2[3]["capture_progress"], 0.1)
+    _, state3, _, _, done3 = env.step(state2, actions, jax.random.PRNGKey(22))
+    assert bool(done3)
+    assert bool(state3[3]["capture_occurred"])
+
+
+def test_ctf_terminal_objective_is_common_payoff_and_inactive_agents_stay_zero():
+    """Capture reward is shared by active teammates while already-dead agents remain inert."""
+    env = make_ctf_env(
+        n_agents=5,
+        per_agent_team=jnp.array([0, 0, 1, 1, 1], dtype=jnp.int32),
+        capture_quorum_fraction=1.0,
+        capture_hold_time=0.0,
+        reward_ctf_win=9.0,
+        reward_ctf_loss=9.0,
+        divide_reward_by_team_size=True,
+        reward_defeat_one_opponent=0.0,
+        max_episode_length=50,
+    )
+    env.time_delta = 0.0
+    flag = env.flag_zone_center
+    state = make_ctf_state(
+        env,
+        x=jnp.array([flag[0], flag[0], 70.0, 72.0, 74.0]),
+        y=jnp.array([flag[1], flag[1], 20.0, 30.0, 40.0]),
+        # Capture is an XY objective; use vertical separation so this fixture does not
+        # accidentally test the aircraft-collision model.
+        z=jnp.array([4.0, 6.0, 5.0, 7.0, 9.0]),
+        alive=jnp.array([1.0, 1.0, 1.0, 1.0, 0.0]),
+        health=jnp.array([1.0, 1.0, 1.0, 1.0, 0.0]),
+    )
+    _, _, reward, _, done = env.step(
+        state, jnp.zeros((5, 4), dtype=jnp.float32), jax.random.PRNGKey(33)
+    )
+    assert bool(done)
+    assert jnp.all(reward[:2] == 9.0)
+    assert jnp.all(reward[2:4] == -9.0)
+    assert reward[4] == 0.0

@@ -29,8 +29,10 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         *args,
         flag_zone_center_x_frac: float = 0.1,
         flag_zone_center_y_frac: float = 0.5,
-        flag_zone_half_width: float = 6.0,
-        flag_zone_half_height: float = 18.0,
+        flag_zone_half_width: float = 5.0,
+        flag_zone_half_height: float = 12.0,
+        capture_quorum_fraction: float = 0.5,
+        capture_hold_time: float = 1.0,
         reward_ctf_win: float = 10.0,
         reward_ctf_loss: float = 10.0,
         **kwargs,
@@ -42,6 +44,10 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             flag_zone_center_y_frac: Flag-zone y center as a fraction of map height.
             flag_zone_half_width: Half-width of the rectangular flag zone in km.
             flag_zone_half_height: Half-height of the rectangular flag zone in km.
+            capture_quorum_fraction: Fraction of the initial attacker roster that must
+                simultaneously occupy the flag zone. Rounded up; multi-aircraft attacker
+                teams always require at least two aircraft, while 1v1 requires one.
+            capture_hold_time: Seconds the quorum must continuously hold the flag zone.
             reward_ctf_win: Team-level terminal reward for satisfying a role objective.
             reward_ctf_loss: Team-level terminal penalty for failing a role objective.
             **kwargs: Forwarded to :class:`AeroJAXBVR` and then :class:`AeroJAXBase`.
@@ -98,9 +104,23 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             ],
             dtype=jnp.float32,
         )
+        if not (0.0 < capture_quorum_fraction <= 1.0):
+            raise ValueError("capture_quorum_fraction must be in (0, 1].")
+        if capture_hold_time < 0.0:
+            raise ValueError("capture_hold_time must be non-negative.")
+        self.capture_quorum_fraction = float(capture_quorum_fraction)
+        minimum_quorum = 1 if self.n_agents_team0 <= 1 else 2
+        self.capture_quorum = min(
+            self.n_agents_team0,
+            max(
+                minimum_quorum,
+                int(jnp.ceil(self.n_agents_team0 * self.capture_quorum_fraction)),
+            ),
+        )
+        self.capture_hold_time = float(capture_hold_time)
         self.reward_ctf_win = reward_ctf_win
         self.reward_ctf_loss = reward_ctf_loss
-        self.obs_var_ctf_ego_count = 9
+        self.obs_var_ctf_ego_count = 10
 
         observation_dim = (
             self.obs_var_shared_count
@@ -129,6 +149,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         return {
             "flag_zone": self._flag_zones[map_idx],
             "capture_occurred": jnp.bool_(False),
+            "capture_progress": jnp.float32(0.0),
         }
 
     def _inside_flag_zone(self, agent_states: dict, ctf_state: dict) -> jax.Array:
@@ -142,15 +163,8 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         )
 
     def flag_captured(self, states: tuple[dict, ...]) -> jax.Array:
-        """Whether a live attacker (team 0) occupies the defended flag zone.
-
-        This is the environment's win condition, so a training harness can read the
-        objective from a state instead of inferring a winner from attrition.
-        """
-        agent_states, _, _, ctf_state = states
-        inside = self._inside_flag_zone(agent_states, ctf_state)
-        capture_now = jnp.any(inside & (self._per_agent_team == 0) & (agent_states["alive"] == 1))
-        return ctf_state["capture_occurred"] | capture_now
+        """Whether the cooperative attacker capture objective has been completed."""
+        return states[3]["capture_occurred"]
 
     def _build_ctf_observation(
         self, agent_states: dict, map_state: dict, ctf_state: dict, agent_id
@@ -222,6 +236,11 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
                 inside_flag,
                 flag_size[0] / self.limits[0],
                 jnp.clip(time_remaining, 0.0, 1.0),
+                jnp.clip(
+                    ctf_state["capture_progress"] / jnp.maximum(self.capture_hold_time, 1e-6),
+                    0.0,
+                    1.0,
+                ),
             ],
             dtype=jnp.float32,
         )
@@ -247,6 +266,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         actions = self.action_spec.sanitize(actions)
         flight_actions = actions[:, self.action_spec.slots("flight_controls")]
         agent_states, map_state, bvr_state, ctf_state = states
+        alive_pre = agent_states["alive"]
 
         # Fire requests use pre-movement tracks, matching the observation that produced
         # the action. Capture is checked after aircraft movement but before missile kills.
@@ -264,9 +284,8 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         z = agent_states["z"]
         alive = agent_states["alive"]
         teams = self._per_agent_team
-        alive_pre = alive
-        alive_team0_pre = jnp.sum(alive * (teams == 0))
-        alive_team1_pre = jnp.sum(alive * (teams == 1))
+        alive_team0_pre = jnp.sum(alive_pre * (teams == 0))
+        alive_team1_pre = jnp.sum(alive_pre * (teams == 1))
 
         out_of_bounds = (
             (x < 0)
@@ -307,13 +326,6 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             "alive": alive,
             "health": agent_states["health"] * alive,
         }
-        capture_now = jnp.any(
-            self._inside_flag_zone(pre_missile_agent_states, ctf_state)
-            & (teams == 0)
-            & (alive == 1)
-        )
-        flag_captured = ctf_state["capture_occurred"] | capture_now
-        ctf_state = {**ctf_state, "capture_occurred": flag_captured}
 
         bvr_state, hit_by_missile, miss_by_owner = self._step_missiles(
             bvr_state, pre_missile_agent_states, agent_states_before_motion
@@ -322,6 +334,25 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         health = jnp.where(hit_by_missile, 0.0, agent_states["health"]) * alive
         alive_team0 = jnp.sum(alive * (teams == 0))
         alive_team1 = jnp.sum(alive * (teams == 1))
+
+        # Cooperative capture: a fixed fraction of the initial attacker roster must
+        # survive inside the zone continuously for the configured hold time. This
+        # scales with N and prevents a lone sacrificial flag rush from solving CTF.
+        post_combat_states = {**agent_states, "alive": alive, "health": health}
+        inside_attackers = (
+            self._inside_flag_zone(post_combat_states, ctf_state) & (teams == 0) & (alive == 1)
+        )
+        quorum_held = jnp.sum(inside_attackers.astype(jnp.int32)) >= self.capture_quorum
+        capture_progress = jnp.where(
+            quorum_held, ctf_state["capture_progress"] + self.time_delta, 0.0
+        )
+        capture_now = quorum_held & (capture_progress >= self.capture_hold_time)
+        flag_captured = ctf_state["capture_occurred"] | capture_now
+        ctf_state = {
+            **ctf_state,
+            "capture_occurred": flag_captured,
+            "capture_progress": capture_progress,
+        }
 
         radar_track_next = self._compute_radar_track(
             {**agent_states, "alive": alive}, radar_track_pre
@@ -338,50 +369,86 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         defender_win = (~flag_captured) & (team0_eliminated | time_limit_reached)
         episode_done = flag_captured | defender_win
 
-        reward = jnp.zeros(num_agents, dtype=jnp.float32)
+        # Sparse common-payoff CTF reward. Combat attrition is a small team event;
+        # objective completion/failure is the dominant terminal signal.
+        auxiliary_reward = jnp.zeros(num_agents, dtype=jnp.float32)
+        team0_losses = alive_team0_pre - alive_team0
+        team1_losses = alive_team1_pre - alive_team1
         if self.reward_defeat_one_opponent > 0:
-            team0_losses = alive_team0_pre - alive_team0
-            team1_losses = alive_team1_pre - alive_team1
-            team0_scale = (
-                1.0 / max(self.n_agents_team0, 1) if self.divide_reward_by_team_size else 1.0
+            team0_attrition = (team1_losses - team0_losses) * self._team_event_scale(0)
+            team1_attrition = (team0_losses - team1_losses) * self._team_event_scale(1)
+            auxiliary_reward = (
+                auxiliary_reward
+                + self.reward_defeat_one_opponent
+                * self._share_team_scalars(team0_attrition, team1_attrition, alive_pre)
             )
-            team1_scale = (
-                1.0 / max(self.n_agents_team1, 1) if self.divide_reward_by_team_size else 1.0
-            )
-            reward_defeat_one_opponent = (team1_losses - team0_losses) * team0_scale * (
-                teams == 0
-            ) * alive + (team0_losses - team1_losses) * team1_scale * (teams == 1) * alive
-            reward = reward + self.reward_defeat_one_opponent * reward_defeat_one_opponent
         if self.reward_idle > 0:
-            reward = reward - self.reward_idle * 0.01 * self.time_delta * alive
+            idle_scalar = -self.reward_idle * 0.01 * self.time_delta
+            auxiliary_reward = auxiliary_reward + self._share_team_scalars(
+                idle_scalar, idle_scalar, alive_pre
+            )
         if self.reward_collision_agent > 0:
-            reward = reward - self.reward_collision_agent * collided
+            team0_collisions = self._team_sum(
+                collided.astype(jnp.float32), 0
+            ) * self._team_event_scale(0)
+            team1_collisions = self._team_sum(
+                collided.astype(jnp.float32), 1
+            ) * self._team_event_scale(1)
+            auxiliary_reward = (
+                auxiliary_reward
+                - self.reward_collision_agent
+                * self._share_team_scalars(team0_collisions, team1_collisions, alive_pre)
+            )
         if self.reward_collision_obstacle > 0:
-            reward = reward - self.reward_collision_obstacle * (out_of_bounds + hit_box) * alive_pre
+            obstacle_events = (out_of_bounds + hit_box) * alive_pre
+            auxiliary_reward = (
+                auxiliary_reward
+                - self.reward_collision_obstacle
+                * self._share_team_scalars(
+                    self._team_sum(obstacle_events, 0) * self._team_event_scale(0),
+                    self._team_sum(obstacle_events, 1) * self._team_event_scale(1),
+                    alive_pre,
+                )
+            )
         if self.reward_agent_disabled > 0:
-            reward = reward - self.reward_agent_disabled * (1 - alive) * alive_pre
-        reward = reward - self.reward_missile_fire * launch_count_by_agent
-        reward = reward - self.reward_missile_miss * miss_by_owner
+            auxiliary_reward = (
+                auxiliary_reward
+                - self.reward_agent_disabled
+                * self._share_team_scalars(
+                    team0_losses * self._team_event_scale(0),
+                    team1_losses * self._team_event_scale(1),
+                    alive_pre,
+                )
+            )
+        if self.reward_missile_fire > 0:
+            auxiliary_reward = (
+                auxiliary_reward
+                - self.reward_missile_fire
+                * self._share_team_scalars(
+                    self._team_sum(launch_count_by_agent, 0) * self._team_event_scale(0),
+                    self._team_sum(launch_count_by_agent, 1) * self._team_event_scale(1),
+                    alive_pre,
+                )
+            )
+        if self.reward_missile_miss > 0:
+            auxiliary_reward = (
+                auxiliary_reward
+                - self.reward_missile_miss
+                * self._share_team_scalars(
+                    self._team_sum(miss_by_owner, 0) * self._team_event_scale(0),
+                    self._team_sum(miss_by_owner, 1) * self._team_event_scale(1),
+                    alive_pre,
+                )
+            )
 
-        # Terminal CTF win/loss rewards are the objective signal and stay outside the
-        # auxiliary shaping scale, matching how BVR keeps `reward_game_won` unscaled.
-        attacker_win_reward = flag_captured * (teams == 0) * alive_pre
-        attacker_loss_penalty = defender_win * (teams == 0) * alive_pre
-        defender_win_reward = defender_win * (teams == 1) * alive_pre
-        defender_loss_penalty = flag_captured * (teams == 1) * alive_pre
-        terminal_team_scale = jnp.where(
-            teams == 0,
-            1.0 / max(self.n_agents_team0, 1),
-            1.0 / max(self.n_agents_team1, 1),
-        )
-        if not self.divide_reward_by_team_size:
-            terminal_team_scale = jnp.ones_like(alive)
-        terminal_reward = terminal_team_scale * (
-            self.reward_ctf_win * (attacker_win_reward + defender_win_reward)
-            - self.reward_ctf_loss * (attacker_loss_penalty + defender_loss_penalty)
-        )
-        reward = map_state["aux_rewards_factor"] * reward + terminal_reward
-        reward = reward * alive_pre
+        team0_terminal = self.reward_ctf_win * flag_captured.astype(
+            jnp.float32
+        ) - self.reward_ctf_loss * defender_win.astype(jnp.float32)
+        team1_terminal = self.reward_ctf_win * defender_win.astype(
+            jnp.float32
+        ) - self.reward_ctf_loss * flag_captured.astype(jnp.float32)
+        terminal_reward = self._share_team_scalars(team0_terminal, team1_terminal, alive_pre)
+        reward = map_state["aux_rewards_factor"] * auxiliary_reward + terminal_reward
 
         agent_states = {
             **agent_states,

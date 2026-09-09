@@ -131,8 +131,8 @@ class AeroJAXBase(ABC):
         per_agent_team: jax.Array = None,
         per_agent_idle_reward: jax.Array = None,
         num_agent_types: int = None,
-        reward_game_won=10,
-        reward_defeat_one_opponent=100,
+        reward_game_won=5.0,
+        reward_defeat_one_opponent=2.0,
         reward_detection=0,
         reward_damage=0,
         reward_idle=0,
@@ -180,8 +180,10 @@ class AeroJAXBase(ABC):
             per_agent_idle_reward: Array of per-timestep idle rewards. Defaults to all 0.0.
             num_agent_types: Number of unique agent types for observation encoding.
                 Auto-detected if None.
-            reward_game_won: Reward for eliminating enemy team. Defaults to 10.
-            reward_defeat_one_opponent: Reward for destroying enemy agent. Defaults to 100.
+            reward_game_won: Sparse terminal team reward for winning. Defaults to 5.0.
+            reward_defeat_one_opponent: Sparse team attrition reward. The net number of
+                enemy losses minus friendly losses is normalized by the initial team
+                size when ``divide_reward_by_team_size`` is enabled. Defaults to 2.0.
             reward_detection: Dense reward for detecting enemies. Defaults to 0.0.
             reward_damage: Dense reward for dealing damage. Defaults to 0.0.
             reward_idle: Dense penalty per timestep for idle behavior. Defaults to 0.0.
@@ -189,8 +191,9 @@ class AeroJAXBase(ABC):
             reward_collision_agent: Sparse penalty for agent collisions. Defaults to 0.0.
             reward_collision_obstacle: Sparse penalty for obstacle/boundary collisions.
                 Defaults to 0.0.
-            divide_reward_by_team_size: Normalize rewards by total agent count.
-                This keeps reward magnitudes comparable across scenario sizes. Defaults to True.
+            divide_reward_by_team_size: Normalize team event counts by each team's initial
+                roster size. Shared team reward magnitudes therefore stay comparable as N
+                changes. Defaults to True.
             max_agent_in_vec_obs: Maximum agents in observation vector. Defaults to 15.
             max_episode_length: Maximum timesteps per episode. Defaults to 1000.
             episode_ends_one_team_dead: End episode when one team eliminated. Defaults to True.
@@ -489,6 +492,31 @@ class AeroJAXBase(ABC):
             Array of shape (n_agents,) with team IDs (0 or 1).
         """
         return self._per_agent_team
+
+    def _team_event_scale(self, team: int) -> float:
+        """Return the fixed initial-roster scale for sparse team event counts."""
+        if not self.divide_reward_by_team_size:
+            return 1.0
+        team_size = self.n_agents_team0 if team == 0 else self.n_agents_team1
+        return 1.0 / max(team_size, 1)
+
+    def _share_team_scalars(
+        self, team0_value: jax.Array | float, team1_value: jax.Array | float, eligible: jax.Array
+    ) -> jax.Array:
+        """Broadcast one scalar reward per team to agents active at decision time.
+
+        ``eligible`` is normally the pre-transition alive mask. An agent that was already
+        inactive when the action was chosen therefore receives exactly zero forever, while
+        an agent whose action leads into death still receives that transition's team reward.
+        This is the standard absorbing-agent treatment and preserves the terminal learning
+        signal without leaking rewards to agents that were already dead.
+        """
+        team_value = jnp.where(self._per_agent_team == 0, team0_value, team1_value)
+        return team_value.astype(jnp.float32) * eligible.astype(jnp.float32)
+
+    def _team_sum(self, values: jax.Array, team: int) -> jax.Array:
+        """Sum a per-agent event quantity over one team."""
+        return jnp.sum(values * (self._per_agent_team == team).astype(values.dtype))
 
     def set_heuristic_model_team0(self, enabled: bool = True) -> None:
         """Enable or disable heuristic physics model for team 0.

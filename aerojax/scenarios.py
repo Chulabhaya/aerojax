@@ -290,7 +290,11 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": {},
         "map": "empty",
         "map_size": (20, 20),
-        "kwargs": {"max_episode_length": 5000, "reward_hit_waypoint": 10.0},
+        "kwargs": {
+            "max_episode_length": 5000,
+            "reward_hit_waypoint": 10.0,
+            "max_agent_in_vec_obs": 4,
+        },
     },
     "waypoint_multi_agent": {
         "environment": "waypoint",
@@ -298,7 +302,23 @@ _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
         "team_1": {},
         "map": "empty",
         "map_size": (30, 30),
-        "kwargs": {"max_episode_length": 10000, "reward_hit_waypoint": 10.0},
+        "kwargs": {
+            "max_episode_length": 10000,
+            "reward_hit_waypoint": 10.0,
+            "max_agent_in_vec_obs": 8,
+        },
+    },
+    "waypoint_large_team": {
+        "environment": "waypoint",
+        "team_0": _team(12),
+        "team_1": {},
+        "map": "empty",
+        "map_size": (30, 30),
+        "kwargs": {
+            "max_episode_length": 10000,
+            "reward_hit_waypoint": 10.0,
+            "max_agent_in_vec_obs": 12,
+        },
     },
 }
 

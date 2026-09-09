@@ -18,7 +18,8 @@ class AeroJAXBVR(AeroJAXBase):
     The BVR environment intentionally exposes a different RL interface from WVR:
     actions are ``[aileron, elevator, throttle, fire]`` and kills come from fixed-slot
     missile flyout rather than direct cone damage. Target selection is automatic: a
-    firing aircraft shoots the nearest valid hostile radar track.
+    firing aircraft uses deterministic team-local track allocation across valid hostile
+    radar tracks.
     """
 
     def __init__(
@@ -31,22 +32,22 @@ class AeroJAXBVR(AeroJAXBase):
         radar_track_decay: float = 0.75,
         min_launch_track_quality: float = 0.25,
         datalink_range: float = 80.0,
-        missiles_per_agent: int = 2,
+        missiles_per_agent: int = 4,
         missile_fire_threshold: float = 0.0,
-        missile_launch_boost: float = 250.0,
-        missile_motor_accel: float = 120.0,
-        missile_burn_time: float = 4.0,
-        missile_max_flight_time: float = 45.0,
-        missile_max_speed: float = 1200.0,
+        missile_launch_boost: float = 300.0,
+        missile_motor_accel: float = 160.0,
+        missile_burn_time: float = 5.0,
+        missile_max_flight_time: float = 60.0,
+        missile_max_speed: float = 1400.0,
         missile_drag_k: float = 4.0e-5,
         missile_density_scale_km: float = 7.5,
-        missile_guidance_gain: float = 18.0,
-        missile_max_lateral_g: float = 30.0,
-        missile_kill_radius: float = 0.12,
+        missile_guidance_gain: float = 4.5,
+        missile_max_lateral_g: float = 25.0,
+        missile_kill_radius: float = 0.20,
         missile_launch_max_range: float = 70.0,
         missile_ceiling_z: float = 25.0,
-        reward_missile_fire: float = 0.05,
-        reward_missile_miss: float = 0.10,
+        reward_missile_fire: float = 0.0,
+        reward_missile_miss: float = 0.0,
         max_inbound_missiles_in_obs: int = 4,
         end_on_missiles_exhausted: bool = True,
         **kwargs,
@@ -55,7 +56,8 @@ class AeroJAXBVR(AeroJAXBase):
 
         BVR uses a deliberately compact 4D action space. The fire scalar is a
         request, not a target command; target selection is computed from the
-        current radar-track matrix to keep policy outputs simple and stable. All
+        current radar-track matrix to keep policy outputs simple and stable while distributing
+        team fire. All
         missile arrays are fixed-size so reset/step remain vmap- and jit-friendly.
         """
         kwargs.setdefault("limit_x", 100.0)
@@ -115,6 +117,12 @@ class AeroJAXBVR(AeroJAXBase):
         self._missile_slot_in_owner = jnp.tile(
             jnp.arange(self.missiles_per_agent, dtype=jnp.int32), self.n_agents
         )
+        # Deterministic rank inside each team. Fire control uses this rather than the
+        # global agent index so MAPX's per-team wrappers can mirror the exact target
+        # allocation without privileged information or extra target-action dimensions.
+        team0_rank = jnp.cumsum((self._per_agent_team == 0).astype(jnp.int32)) - 1
+        team1_rank = jnp.cumsum((self._per_agent_team == 1).astype(jnp.int32)) - 1
+        self._within_team_rank = jnp.where(self._per_agent_team == 0, team0_rank, team1_rank)
         self._enemy_matrix = self._per_agent_team[:, None] != self._per_agent_team[None, :]
         self._enemy_matrix_f32 = self._enemy_matrix.astype(jnp.float32)
         self._missile_owner_matrix = self._missile_owner[:, None] == self._agent_indices[None, :]
@@ -210,7 +218,16 @@ class AeroJAXBVR(AeroJAXBase):
     def _select_auto_targets(
         self, agent_states: dict, radar_track: jax.Array
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Select the nearest valid hostile radar track for each shooter."""
+        """Select a valid hostile track with scalable formation-level deconfliction.
+
+        The fire action intentionally stays binary for a compact policy interface. The
+        aircraft's onboard fire-control system therefore resolves the target among tracks
+        the *shooter itself* currently owns. Shooters use different ranks in their local
+        range-sorted track lists, bounded to the four nearest locally valid threats.
+        This avoids both pathological same-target salvo waste and the opposite large-N
+        failure where high-index shooters are sent toward very distant tracks, without exposing any
+        hidden target state or requiring an N-dependent target-selection action head.
+        """
         dx = agent_states["x"][:, None] - agent_states["x"][None, :]
         dy = agent_states["y"][:, None] - agent_states["y"][None, :]
         dz = agent_states["z"][:, None] - agent_states["z"][None, :]
@@ -225,8 +242,16 @@ class AeroJAXBVR(AeroJAXBase):
         )
         invalid_distance = jnp.square(self.limits[0] + self.limits[1] + self.limits[2]) + 1.0
         masked_dist = jnp.where(valid, dist_sq, invalid_distance)
-        target = jnp.argmin(masked_dist, axis=0).astype(jnp.int32)
-        has_target = jnp.min(masked_dist, axis=0) < invalid_distance
+
+        # Matrices use [target, shooter]. Sort each shooter's locally valid tracks, then
+        # choose a shooter-index-dependent rank. The target choice depends only on tracks
+        # already represented by that shooter's observation and static own identity.
+        shooter_sorted_targets = jnp.argsort(masked_dist.T, axis=1)
+        valid_count = jnp.sum(valid, axis=0).astype(jnp.int32)
+        task_width = jnp.minimum(jnp.maximum(valid_count, 1), 4)
+        shooter_rank = jnp.mod(self._within_team_rank, task_width)
+        target = shooter_sorted_targets[self._agent_indices, shooter_rank].astype(jnp.int32)
+        has_target = valid_count > 0
         return target, has_target, dist_sq
 
     def _spent_by_owner(self, bvr_state: dict) -> jax.Array:
@@ -329,7 +354,7 @@ class AeroJAXBVR(AeroJAXBase):
         """Advance every missile slot with loft-relevant point-mass dynamics.
 
         Active missiles receive thrust while fuel remains, density-scaled drag,
-        gravity, and capped pursuit guidance toward their assigned target. Higher
+        gravity, and capped proportional-navigation guidance toward their assigned target. Higher
         launch altitude reduces drag and upward/high-energy launches retain more
         range, which gives policies an incentive to learn lofting behavior.
         """
@@ -365,15 +390,40 @@ class AeroJAXBVR(AeroJAXBase):
         vel_y = mvy / speed
         vel_z = mvz / speed
 
-        # Convert desired direction error into a lateral acceleration and cap it.
-        guide_x = self.missile_guidance_gain * speed * (dir_x - vel_x)
-        guide_y = self.missile_guidance_gain * speed * (dir_y - vel_y)
-        guide_z = self.missile_guidance_gain * speed * (dir_z - vel_z)
-        guide_norm = jnp.sqrt(guide_x * guide_x + guide_y * guide_y + guide_z * guide_z + 1e-8)
+        # Proportional-navigation guidance. Positions are stored in km while velocities
+        # are m/s, so convert the relative position to metres for LOS-rate math. PN
+        # leads maneuvering targets instead of tail-chasing them with pure pursuit. A
+        # small boresight-acquisition term keeps guidance well behaved immediately after
+        # launch when closing speed is near zero or the target is far off the velocity
+        # vector. Both components are gated by the same navigation-gain parameter.
+        r_m = jnp.stack([dx, dy, dz], axis=-1) * 1000.0
+        rel_v = jnp.stack(
+            [
+                agent_states["vx"][target] - mvx,
+                agent_states["vy"][target] - mvy,
+                agent_states["vz"][target] - mvz,
+            ],
+            axis=-1,
+        )
+        r_sq_m = jnp.sum(r_m * r_m, axis=-1) + 1e-6
+        r_hat = r_m / jnp.sqrt(r_sq_m)[..., None]
+        missile_hat = jnp.stack([vel_x, vel_y, vel_z], axis=-1)
+        closing_speed = jnp.maximum(-jnp.sum(r_hat * rel_v, axis=-1), 0.0)
+        los_rate = jnp.cross(r_m, rel_v) / r_sq_m[..., None]
+        pn_accel = (
+            self.missile_guidance_gain * closing_speed[..., None] * jnp.cross(los_rate, missile_hat)
+        )
+        acquisition_accel = (
+            0.05
+            * self.missile_guidance_gain
+            * speed[..., None]
+            * (jnp.stack([dir_x, dir_y, dir_z], axis=-1) - missile_hat)
+        )
+        guide = pn_accel + acquisition_accel
+        guide_norm = jnp.linalg.norm(guide, axis=-1) + 1e-8
         guide_scale = jnp.minimum(1.0, self.missile_max_lateral_accel / guide_norm)
-        guide_x = guide_x * guide_scale
-        guide_y = guide_y * guide_scale
-        guide_z = guide_z * guide_scale
+        guide = guide * guide_scale[..., None]
+        guide_x, guide_y, guide_z = guide[:, 0], guide[:, 1], guide[:, 2]
 
         # Motor burn adds thrust along current velocity; after burnout the missile coasts.
         burning = (bvr_state["missile_fuel"] > 0).astype(jnp.float32)
@@ -487,6 +537,7 @@ class AeroJAXBVR(AeroJAXBase):
         actions = self.action_spec.sanitize(actions)
         flight_actions = actions[:, self.action_spec.slots("flight_controls")]
         agent_states, map_state, bvr_state = states
+        alive_pre = agent_states["alive"]
 
         # Fire decisions use pre-movement radar tracks so actions correspond to the
         # observation that produced them. Aircraft and missiles move after launch.
@@ -505,9 +556,8 @@ class AeroJAXBVR(AeroJAXBase):
         z = agent_states["z"]
         alive = agent_states["alive"]
         teams = self._per_agent_team
-        alive_pre = alive
-        alive_team0_pre = jnp.sum(alive * (teams == 0))
-        alive_team1_pre = jnp.sum(alive * (teams == 1))
+        alive_team0_pre = jnp.sum(alive_pre * (teams == 0))
+        alive_team1_pre = jnp.sum(alive_pre * (teams == 1))
 
         out_of_bounds = (
             (x < 0)
@@ -564,48 +614,109 @@ class AeroJAXBVR(AeroJAXBase):
         }
         bvr_state = {**bvr_state, "radar_track": radar_track_next}
 
-        # BVR rewards are intentionally sparse: kills/wins matter most, while firing
-        # and misses carry small costs to discourage wasting missiles.
-        reward = jnp.zeros(num_agents, dtype=jnp.float32)
-        if self.reward_defeat_one_opponent > 0:
-            team0_losses = alive_team0_pre - alive_team0
-            team1_losses = alive_team1_pre - alive_team1
-            team0_scale = (
-                1.0 / max(self.n_agents_team0, 1) if self.divide_reward_by_team_size else 1.0
-            )
-            team1_scale = (
-                1.0 / max(self.n_agents_team1, 1) if self.divide_reward_by_team_size else 1.0
-            )
-            reward_defeat_one_opponent = (team1_losses - team0_losses) * team0_scale * (
-                teams == 0
-            ) * alive + (team0_losses - team1_losses) * team1_scale * (teams == 1) * alive
-            reward = reward + self.reward_defeat_one_opponent * reward_defeat_one_opponent
-        if self.reward_idle > 0:
-            reward = reward - self.reward_idle * 0.01 * self.time_delta * alive
-        if self.reward_collision_agent > 0:
-            reward = reward - self.reward_collision_agent * collided
-        if self.reward_collision_obstacle > 0:
-            reward = reward - self.reward_collision_obstacle * (out_of_bounds + hit_box) * alive_pre
-        if self.reward_agent_disabled > 0:
-            reward = reward - self.reward_agent_disabled * (1 - alive) * alive_pre
-        reward = reward - self.reward_missile_fire * launch_count_by_agent
-        reward = reward - self.reward_missile_miss * miss_by_owner
+        # Common-payoff, event-driven reward. Defaults are intentionally sparse:
+        # attrition events and the terminal outcome are the only non-zero signals.
+        # Optional missile/safety costs are also team-shared so enabling them does not
+        # change the task into a mixed-reward stochastic game.
+        auxiliary_reward = jnp.zeros(num_agents, dtype=jnp.float32)
+        team0_losses = alive_team0_pre - alive_team0
+        team1_losses = alive_team1_pre - alive_team1
 
-        game_won_reward = (alive_team1 == 0) * (teams == 0) * alive + (alive_team0 == 0) * (
-            teams == 1
-        ) * alive
-        terminal_team_scale = jnp.where(
-            teams == 0,
-            1.0 / max(self.n_agents_team0, 1),
-            1.0 / max(self.n_agents_team1, 1),
+        if self.reward_defeat_one_opponent > 0:
+            team0_attrition = (team1_losses - team0_losses) * self._team_event_scale(0)
+            team1_attrition = (team0_losses - team1_losses) * self._team_event_scale(1)
+            auxiliary_reward = (
+                auxiliary_reward
+                + self.reward_defeat_one_opponent
+                * self._share_team_scalars(team0_attrition, team1_attrition, alive_pre)
+            )
+
+        if self.reward_idle > 0:
+            idle_scalar = -self.reward_idle * 0.01 * self.time_delta
+            auxiliary_reward = auxiliary_reward + self._share_team_scalars(
+                idle_scalar, idle_scalar, alive_pre
+            )
+
+        if self.reward_collision_agent > 0:
+            team0_collisions = self._team_sum(
+                collided.astype(jnp.float32), 0
+            ) * self._team_event_scale(0)
+            team1_collisions = self._team_sum(
+                collided.astype(jnp.float32), 1
+            ) * self._team_event_scale(1)
+            auxiliary_reward = (
+                auxiliary_reward
+                - self.reward_collision_agent
+                * self._share_team_scalars(team0_collisions, team1_collisions, alive_pre)
+            )
+
+        if self.reward_collision_obstacle > 0:
+            obstacle_events = (out_of_bounds + hit_box) * alive_pre
+            team0_obstacles = self._team_sum(obstacle_events, 0) * self._team_event_scale(0)
+            team1_obstacles = self._team_sum(obstacle_events, 1) * self._team_event_scale(1)
+            auxiliary_reward = (
+                auxiliary_reward
+                - self.reward_collision_obstacle
+                * self._share_team_scalars(team0_obstacles, team1_obstacles, alive_pre)
+            )
+
+        if self.reward_agent_disabled > 0:
+            auxiliary_reward = (
+                auxiliary_reward
+                - self.reward_agent_disabled
+                * self._share_team_scalars(
+                    team0_losses * self._team_event_scale(0),
+                    team1_losses * self._team_event_scale(1),
+                    alive_pre,
+                )
+            )
+
+        if self.reward_missile_fire > 0:
+            team0_launches = self._team_sum(launch_count_by_agent, 0) * self._team_event_scale(0)
+            team1_launches = self._team_sum(launch_count_by_agent, 1) * self._team_event_scale(1)
+            auxiliary_reward = (
+                auxiliary_reward
+                - self.reward_missile_fire
+                * self._share_team_scalars(team0_launches, team1_launches, alive_pre)
+            )
+
+        if self.reward_missile_miss > 0:
+            team0_misses = self._team_sum(miss_by_owner, 0) * self._team_event_scale(0)
+            team1_misses = self._team_sum(miss_by_owner, 1) * self._team_event_scale(1)
+            auxiliary_reward = (
+                auxiliary_reward
+                - self.reward_missile_miss
+                * self._share_team_scalars(team0_misses, team1_misses, alive_pre)
+            )
+
+        # BVR engagements need not end in literal annihilation.  Once every surviving
+        # shooter is Winchester and no missile remains airborne, adjudicate the mission
+        # by surviving force strength.  The time limit uses the same sparse terminal
+        # criterion, which prevents a side with an attrition deficit from turning a
+        # losing engagement into a draw simply by disengaging forever.
+        spent_by_owner = jnp.sum(
+            jnp.where(bvr_state["missile_spent"], 1, 0)[:, None] * self._missile_owner_matrix,
+            axis=0,
         )
-        if not self.divide_reward_by_team_size:
-            terminal_team_scale = jnp.ones_like(alive)
-        reward = (
-            map_state["aux_rewards_factor"] * reward
-            + self.reward_game_won * game_won_reward * terminal_team_scale
+        alive_has_ammo = (alive == 1) & (spent_by_owner < self.missiles_per_agent)
+        missiles_in_flight = jnp.any(bvr_state["missile_alive"])
+        all_missiles_exhausted = (~jnp.any(alive_has_ammo)) & (~missiles_in_flight)
+        time_limit_reached = map_state["episode_length"] >= self.max_episode_length
+        score_terminal = (
+            all_missiles_exhausted & self.end_on_missiles_exhausted
+        ) | time_limit_reached
+
+        team0_won = ((alive_team1 == 0) & (alive_team0 > 0)) | (
+            score_terminal & (alive_team0 > alive_team1)
         )
-        reward = reward * alive_pre
+        team1_won = ((alive_team0 == 0) & (alive_team1 > 0)) | (
+            score_terminal & (alive_team1 > alive_team0)
+        )
+        team0_terminal = self.reward_game_won * (
+            team0_won.astype(jnp.float32) - team1_won.astype(jnp.float32)
+        )
+        terminal_reward = self._share_team_scalars(team0_terminal, -team0_terminal, alive_pre)
+        reward = map_state["aux_rewards_factor"] * auxiliary_reward + terminal_reward
 
         agent_states = {
             **agent_states,
@@ -643,16 +754,8 @@ class AeroJAXBVR(AeroJAXBase):
         episode_done = (alive_team0 == 0) & (alive_team1 == 0)
         if self.episode_ends_one_team_dead:
             episode_done = episode_done | (alive_team0 == 0) | (alive_team1 == 0)
-        episode_done = episode_done | (map_state["episode_length"] >= self.max_episode_length)
+        episode_done = episode_done | time_limit_reached
         if self.end_on_missiles_exhausted:
-            # Draw once no surviving aircraft can still shoot and nothing is in flight.
-            spent_by_owner = jnp.sum(
-                jnp.where(bvr_state["missile_spent"], 1, 0)[:, None] * self._missile_owner_matrix,
-                axis=0,
-            )
-            alive_has_ammo = (alive == 1) & (spent_by_owner < self.missiles_per_agent)
-            missiles_in_flight = jnp.any(bvr_state["missile_alive"])
-            all_missiles_exhausted = (~jnp.any(alive_has_ammo)) & (~missiles_in_flight)
             episode_done = episode_done | all_missiles_exhausted
         return obs, next_states, reward, dones, episode_done
 

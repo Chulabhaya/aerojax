@@ -299,3 +299,26 @@ def test_datalink_range_blocks_out_of_range_allied_tracks():
     rows = agent_feature_rows(env, obs0)
 
     assert rows[2, 0] == 0.0
+
+
+def test_auto_target_selection_distributes_large_team_over_local_threat_set():
+    """Binary fire requests use deterministic local fire-control allocation at large N."""
+    env = make_bvr_env(
+        n_agents=8,
+        per_agent_team=jnp.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=jnp.int32),
+        min_launch_track_quality=0.1,
+        missile_launch_max_range=100.0,
+    )
+    agent_state = make_bvr_state(
+        env,
+        x=[10.0, 10.0, 10.0, 10.0, 20.0, 25.0, 30.0, 35.0],
+        y=[10.0] * 8,
+        z=[5.0] * 8,
+    )[0]
+    track = jnp.zeros((8, 8), dtype=jnp.float32)
+    for shooter in range(4):
+        track = track.at[4:8, shooter].set(1.0)
+
+    targets, has_target, _ = env._select_auto_targets(agent_state, track)
+    assert jnp.all(has_target[:4])
+    assert jnp.array_equal(targets[:4], jnp.array([4, 5, 6, 7], dtype=jnp.int32))

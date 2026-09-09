@@ -220,7 +220,7 @@ def test_bvr_game_win_reward_is_paid_to_surviving_team_after_final_missile_kill(
     )
 
     assert reward[0] == 10.0
-    assert reward[1] == 0.0
+    assert reward[1] == -10.0
     assert bool(dones[1])
     assert bool(episode_done)
 
@@ -238,3 +238,33 @@ def test_bvr_reset_clears_radar_tracks_missile_slots_and_ammo(key):
     assert not bool(jnp.any(bvr_state["missile_spent"]))
     assert bvr_features[0] == 1.0
     assert bvr_features[1] == 0.0
+
+
+def test_bvr_optional_fire_cost_is_common_payoff_within_the_active_team():
+    """Optional sparse missile costs retain common-payoff team semantics."""
+    env = make_bvr_env(
+        n_agents=4,
+        per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32),
+        missiles_per_agent=1,
+        reward_missile_fire=0.6,
+        divide_reward_by_team_size=True,
+        reward_missile_miss=0.0,
+        reward_game_won=0.0,
+        reward_defeat_one_opponent=0.0,
+        end_on_missiles_exhausted=False,
+    )
+    radar_track = jnp.zeros((4, 4), dtype=jnp.float32)
+    radar_track = radar_track.at[2, 0].set(1.0).at[2, 1].set(1.0)
+    state = make_bvr_state(
+        env,
+        x=[10.0, 11.0, 20.0, 22.0],
+        y=[10.0, 12.0, 10.0, 12.0],
+        z=[5.0] * 4,
+        radar_track=radar_track,
+    )
+    actions = jnp.zeros((4, 4), dtype=jnp.float32).at[0, 3].set(1.0)
+    _, _, reward, _, _ = env.step(state, actions, jax.random.PRNGKey(32))
+
+    # One launch / initial team size 2 -> -0.3 for both active team-0 aircraft.
+    assert jnp.allclose(reward[:2], -0.3)
+    assert jnp.all(reward[2:] == 0.0)
