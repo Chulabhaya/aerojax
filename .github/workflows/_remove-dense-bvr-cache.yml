@@ -36,110 +36,102 @@ jobs:
           from pathlib import Path
           from textwrap import dedent
 
-          # Collision tiling should need positions only. This also lets reset use the
-          # exact bounded collision primitive before attitude state has been created.
           p = Path("aerojax/locality.py")
           text = p.read_text()
           old = '''    def body(i, collided):
-              ids, valid_ids = block_target_ids(n, i, block_size)
-              geometry = observer_target_geometry(agent_states, ids, valid_ids)
-              pair_valid = (
-                  valid_ids[None, :]
-                  & alive_bool[:, None]
-                  & alive_bool[ids][None, :]
-                  & (ids[None, :] != observers)
-              )
-              hit = (
-                  (geometry["dx"] * geometry["dx"] + geometry["dy"] * geometry["dy"] < collision_range_sq)
-                  & (jnp.abs(geometry["dz"]) < collision_altitude)
-                  & pair_valid
-              )
-              return collided | jnp.any(hit, axis=1)
+                  ids, valid_ids = block_target_ids(n, i, block_size)
+                  geometry = observer_target_geometry(agent_states, ids, valid_ids)
+                  pair_valid = (
+                      valid_ids[None, :]
+                      & alive_bool[:, None]
+                      & alive_bool[ids][None, :]
+                      & (ids[None, :] != observers)
+                  )
+                  hit = (
+                      (geometry["dx"] * geometry["dx"] + geometry["dy"] * geometry["dy"] < collision_range_sq)
+                      & (jnp.abs(geometry["dz"]) < collision_altitude)
+                      & pair_valid
+                  )
+                  return collided | jnp.any(hit, axis=1)
           '''
           new = '''    def body(i, collided):
-              ids, valid_ids = block_target_ids(n, i, block_size)
-              dx = agent_states["x"][ids][None, :] - agent_states["x"][:, None]
-              dy = agent_states["y"][ids][None, :] - agent_states["y"][:, None]
-              dz = agent_states["z"][ids][None, :] - agent_states["z"][:, None]
-              pair_valid = (
-                  valid_ids[None, :]
-                  & alive_bool[:, None]
-                  & alive_bool[ids][None, :]
-                  & (ids[None, :] != observers)
-              )
-              hit = (
-                  (dx * dx + dy * dy < collision_range_sq)
-                  & (jnp.abs(dz) < collision_altitude)
-                  & pair_valid
-              )
-              return collided | jnp.any(hit, axis=1)
+                  ids, valid_ids = block_target_ids(n, i, block_size)
+                  dx = agent_states["x"][ids][None, :] - agent_states["x"][:, None]
+                  dy = agent_states["y"][ids][None, :] - agent_states["y"][:, None]
+                  dz = agent_states["z"][ids][None, :] - agent_states["z"][:, None]
+                  pair_valid = (
+                      valid_ids[None, :]
+                      & alive_bool[:, None]
+                      & alive_bool[ids][None, :]
+                      & (ids[None, :] != observers)
+                  )
+                  hit = (
+                      (dx * dx + dy * dy < collision_range_sq)
+                      & (jnp.abs(dz) < collision_altitude)
+                      & pair_valid
+                  )
+                  return collided | jnp.any(hit, axis=1)
           '''
-          old = dedent(old)
-          new = dedent(new)
           if text.count(old) != 1:
               raise RuntimeError(f"tiled collision body: found {text.count(old)} matches")
           p.write_text(text.replace(old, new, 1))
 
           p = Path("aerojax/base_env.py")
           text = p.read_text()
-          old = 'from aerojax.locality import observer_target_geometry\n'
-          new = 'from aerojax.locality import observer_target_geometry, tiled_collision_mask\n'
-          if text.count(old) != 1:
-              raise RuntimeError(f"locality import: found {text.count(old)} matches")
-          text = text.replace(old, new, 1)
+          old_import = 'from aerojax.locality import observer_target_geometry\n'
+          new_import = 'from aerojax.locality import observer_target_geometry, tiled_collision_mask\n'
+          if text.count(old_import) != 1:
+              raise RuntimeError(f"locality import: found {text.count(old_import)} matches")
+          text = text.replace(old_import, new_import, 1)
 
-          old = '''        # Static index/mask arrays used repeatedly in JAX hot paths. Keeping these
-              # on the instance avoids recreating small constants inside every traced step.
-              self._agent_indices = jnp.arange(self.n_agents, dtype=jnp.int32)
-              self._eye_agents = jnp.eye(self.n_agents, dtype=jnp.float32)
-              self._non_self_mask = ~jnp.eye(self.n_agents, dtype=bool)
+          old_cache = '''        # Static index/mask arrays used repeatedly in JAX hot paths. Keeping these
+                  # on the instance avoids recreating small constants inside every traced step.
+                  self._agent_indices = jnp.arange(self.n_agents, dtype=jnp.int32)
+                  self._eye_agents = jnp.eye(self.n_agents, dtype=jnp.float32)
+                  self._non_self_mask = ~jnp.eye(self.n_agents, dtype=bool)
           '''
-          new = '''        # Static one-dimensional index data used repeatedly in JAX hot paths.
-              # Never retain N x N pair masks on the environment object: large-scale
-              # scenarios construct pair validity inside bounded interaction tiles.
-              self._agent_indices = jnp.arange(self.n_agents, dtype=jnp.int32)
+          new_cache = '''        # Static one-dimensional index data used repeatedly in JAX hot paths.
+                  # Never retain N x N pair masks on the environment object: large-scale
+                  # scenarios construct pair validity inside bounded interaction tiles.
+                  self._agent_indices = jnp.arange(self.n_agents, dtype=jnp.int32)
           '''
-          old = dedent(old)
-          new = dedent(new)
-          if text.count(old) != 1:
-              raise RuntimeError(f"dense base caches: found {text.count(old)} matches")
-          text = text.replace(old, new, 1)
+          if text.count(old_cache) != 1:
+              raise RuntimeError(f"dense base caches: found {text.count(old_cache)} matches")
+          text = text.replace(old_cache, new_cache, 1)
 
-          old = '''            xy_distance_sq = jnp.square(x[:, None] - x[None, :]) + jnp.square(
-                  y[:, None] - y[None, :]
-              )
-              z_distance = jnp.abs(z[:, None] - z[None, :])
-              agent_collision_matrix = (
-                  (xy_distance_sq < effective_radius * effective_radius)
-                  & (z_distance < self.collision_altitude + safety_margin)
-                  & self._non_self_mask
-              )
-              agent_collided = jnp.any(agent_collision_matrix, axis=1)
+          old_reset = '''            xy_distance_sq = jnp.square(x[:, None] - x[None, :]) + jnp.square(
+                      y[:, None] - y[None, :]
+                  )
+                  z_distance = jnp.abs(z[:, None] - z[None, :])
+                  agent_collision_matrix = (
+                      (xy_distance_sq < effective_radius * effective_radius)
+                      & (z_distance < self.collision_altitude + safety_margin)
+                      & self._non_self_mask
+                  )
+                  agent_collided = jnp.any(agent_collision_matrix, axis=1)
           '''
-          new = '''            agent_collided = tiled_collision_mask(
-                  {"x": x, "y": y, "z": z},
-                  jnp.ones((self.n_agents,), dtype=jnp.float32),
-                  collision_range_sq=effective_radius * effective_radius,
-                  collision_altitude=self.collision_altitude + safety_margin,
-                  block_size=self.interaction_tile_size,
-              )
+          new_reset = '''            agent_collided = tiled_collision_mask(
+                      {"x": x, "y": y, "z": z},
+                      jnp.ones((self.n_agents,), dtype=jnp.float32),
+                      collision_range_sq=effective_radius * effective_radius,
+                      collision_altitude=self.collision_altitude + safety_margin,
+                      block_size=self.interaction_tile_size,
+                  )
           '''
-          old = dedent(old)
-          new = dedent(new)
-          if text.count(old) != 1:
-              raise RuntimeError(f"dense reset collision block: found {text.count(old)} matches")
-          text = text.replace(old, new, 1)
+          if text.count(old_reset) != 1:
+              raise RuntimeError(f"dense reset collision block: found {text.count(old_reset)} matches")
+          text = text.replace(old_reset, new_reset, 1)
           p.write_text(text)
 
           p = Path("aerojax/bvr_env.py")
           text = p.read_text()
-          old = (
+          old_cache = (
               '        self._enemy_matrix = self._per_agent_team[:, None] != self._per_agent_team[None, :]\n'
               '        self._enemy_matrix_f32 = self._enemy_matrix.astype(jnp.float32)\n'
           )
-          if text.count(old) != 1:
-              raise RuntimeError(f"dense BVR cache declaration: found {text.count(old)} matches")
-          text = text.replace(old, "", 1)
+          if text.count(old_cache) != 1:
+              raise RuntimeError(f"dense BVR cache declaration: found {text.count(old_cache)} matches")
+          text = text.replace(old_cache, "", 1)
 
           old_mask = (
               '        alive = agent_states["alive"]\n'
@@ -156,16 +148,14 @@ jobs:
               raise RuntimeError(f"dense BVR oracle masks: found {text.count(old_mask)} matches")
           text = text.replace(old_mask, new_mask)
 
-          old_count = '''        enemy_track_count = jnp.sum(direct_valid, axis=1) / jnp.maximum(self.max_radar_tracks, 1)
-          '''
-          new_count = '''        # Preserve the historical fraction-of-all-other-aircraft semantics
-              # whenever the finite file can hold every possible contact. At large N,
-              # eight valid local tracks represent a full local tactical picture.
-              track_count_denominator = max(min(self.max_radar_tracks, self.n_agents - 1), 1)
-              enemy_track_count = jnp.sum(direct_valid, axis=1) / track_count_denominator
-          '''
-          old_count = dedent(old_count)
-          new_count = dedent(new_count)
+          old_count = '        enemy_track_count = jnp.sum(direct_valid, axis=1) / jnp.maximum(self.max_radar_tracks, 1)\n'
+          new_count = (
+              '        # Preserve the historical fraction-of-all-other-aircraft semantics\n'
+              '        # whenever the finite file can hold every possible contact. At large N,\n'
+              '        # eight valid local tracks represent a full local tactical picture.\n'
+              '        track_count_denominator = max(min(self.max_radar_tracks, self.n_agents - 1), 1)\n'
+              '        enemy_track_count = jnp.sum(direct_valid, axis=1) / track_count_denominator\n'
+          )
           if text.count(old_count) != 1:
               raise RuntimeError(f"track-count normalization: found {text.count(old_count)} matches")
           text = text.replace(old_count, new_count, 1)
