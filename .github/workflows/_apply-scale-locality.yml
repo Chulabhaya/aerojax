@@ -29,7 +29,18 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
       - name: Apply source refactor
-        run: python tools/_apply_scale_locality.py
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("tools/_apply_scale_locality.py")
+          text = p.read_text()
+          text = text.replace(
+              '''        radar_track_next = self._compute_radar_track(\n            {**pre_missile_agent_states, "alive": alive}, radar_track_pre, geometry\n        )\n''',
+              '''        radar_track_next = self._compute_radar_track(\n            {**agent_states, "alive": alive}, radar_track_pre, geometry\n        )\n''',
+          )
+          p.write_text(text)
+          PY
+          python tools/_apply_scale_locality.py
       - name: Format and lint production source
         run: |
           python -m ruff format aerojax
