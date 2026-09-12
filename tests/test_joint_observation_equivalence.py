@@ -81,7 +81,6 @@ def test_bvr_joint_builder_matches_scalar_vmap_during_rollout(env_cls, n: int) -
         actions = jnp.concatenate([flight, fire], axis=1)
         obs, state, _, _, _ = env.step(state, actions, key)
 
-        agent_state = state[0]
         bvr_state = state[2]
         obs_keys = jax.random.split(key, n)
         legacy = env.v_get_observation(
