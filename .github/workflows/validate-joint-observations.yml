@@ -40,4 +40,4 @@ jobs:
       - name: Full AeroJAX suite
         run: python -m pytest -q tests
 
-# Temporary validation workflow; remove before finalizing the PR. Rerun 5.
+# Temporary validation workflow; remove before finalizing the PR. Rerun 6.
