@@ -33,29 +33,21 @@ def _dense_wvr_oracle(
     dist_sq = geometry["dist_sq"]
     alive = agent_state["alive"] > 0
     teams = env._per_agent_team
-    pair_valid = (
-        (teams[:, None] != teams[None, :])
-        & alive[:, None]
-        & alive[None, :]
+    pair_valid = (teams[:, None] != teams[None, :]) & alive[:, None] & alive[None, :]
+    in_view = (jnp.abs(geometry["yaw_error"]) <= env.cone_horizontal_angle / 2) & (
+        jnp.abs(geometry["pitch_error"]) <= env.cone_vertical_angle / 2
     )
-    in_view = (
-        (jnp.abs(geometry["yaw_error"]) <= env.cone_horizontal_angle / 2)
-        & (jnp.abs(geometry["pitch_error"]) <= env.cone_vertical_angle / 2)
-    )
-    in_damage = (
-        (jnp.abs(geometry["yaw_error"]) <= env.damage_cone_horizontal_angle / 2)
-        & (jnp.abs(geometry["pitch_error"]) <= env.damage_cone_vertical_angle / 2)
+    in_damage = (jnp.abs(geometry["yaw_error"]) <= env.damage_cone_horizontal_angle / 2) & (
+        jnp.abs(geometry["pitch_error"]) <= env.damage_cone_vertical_angle / 2
     )
     detected = pair_valid & (
-        (dist_sq < env.very_close_cone_depth)
-        | ((dist_sq / env.view_range_sq <= 1.0) & in_view)
+        (dist_sq < env.very_close_cone_depth) | ((dist_sq / env.view_range_sq <= 1.0) & in_view)
     )
     locked = detected & (dist_sq / env.damage_range_sq <= 1.0) & in_damage
     track = jnp.where(locked, previous_track + env.time_delta, 0.0)
     damage_multiplier = jnp.where(
         locked,
-        jnp.clip(track, env.min_tracking_time, env.max_tracking_time)
-        - env.min_tracking_time,
+        jnp.clip(track, env.min_tracking_time, env.max_tracking_time) - env.min_tracking_time,
         0.0,
     )
     detected_count = jnp.sum(detected, axis=0).astype(jnp.float32)
