@@ -1,0 +1,309 @@
+name: Final AeroJAX scale validation
+
+on:
+  push:
+    branches: [scale-100v100-locality]
+
+permissions:
+  contents: write
+
+env:
+  JAX_PLATFORM_NAME: cpu
+  JAX_PLATFORMS: cpu
+  XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+
+jobs:
+  semantic-differential:
+    if: contains(github.event.head_commit.message, 'Run final AeroJAX scale validation')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: scale-100v100-locality
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Compare small-N semantics against main baseline
+        run: |
+          git worktree add /tmp/aerojax-main 9eb67b9b469f610a476553cf025975103012c7a2
+          cat > /tmp/semantic_trace.py <<'PY'
+          from pathlib import Path
+          import sys
+          import jax
+          import jax.numpy as jnp
+          import numpy as np
+          from aerojax import make_scenario
+
+          SCENARIOS = (
+              "wvr_1_vs_1", "wvr_2_vs_2", "wvr_4_vs_4",
+              "bvr_1_vs_1", "bvr_2_vs_2", "bvr_4_vs_4",
+              "bvr_ctf_1_vs_1", "bvr_ctf_2_vs_2", "bvr_ctf_4_vs_4",
+              "waypoint_single_agent", "waypoint_formation", "waypoint_multi_agent",
+          )
+          CORE = (
+              "x", "y", "z", "v", "vx", "vy", "vz", "heading", "roll", "pitch",
+              "flight_path_angle", "angle_of_attack", "health", "alive", "type",
+              "ail_cmd", "ele_cmd", "thr_cmd", "n",
+          )
+
+          outdir = Path(sys.argv[1])
+          outdir.mkdir(parents=True, exist_ok=True)
+          for sidx, name in enumerate(SCENARIOS):
+              env = make_scenario(name, use_stochastic_obs=False, use_stochastic_comm=False)
+              reset = jax.jit(env.reset)
+              step = jax.jit(env.step)
+              seed = 1000 + 17 * sidx
+              obs, state = reset(jax.random.PRNGKey(seed))
+              jax.block_until_ready((obs, state))
+              data = {
+                  "meta_rows": np.asarray(env.max_agent_in_vec_obs, dtype=np.int32),
+                  "meta_row_width": np.asarray(env.obs_var_shared_count // env.max_agent_in_vec_obs, dtype=np.int32),
+                  "obs_0": np.asarray(obs),
+              }
+              for field in CORE:
+                  data[f"core_0_{field}"] = np.asarray(state[0][field])
+
+              for t in range(5):
+                  action = np.zeros((env.n_agents, env.action_spec.size), dtype=np.float32)
+                  idx = np.arange(env.n_agents, dtype=np.float32)
+                  action[:, 0] = 0.18 * np.sin(0.31 * idx + 0.23 * t)
+                  action[:, 1] = 0.16 * np.cos(0.27 * idx - 0.19 * t)
+                  action[:, 2] = 0.12 * np.sin(0.17 * idx + 0.11 * t)
+                  if env.action_spec.size > 3 and t >= 3:
+                      action[:, 3] = 1.0
+                  key = jax.random.PRNGKey(seed + 100 + t)
+                  obs, state, reward, dones, episode_done = step(
+                      state, jnp.asarray(action), key
+                  )
+                  jax.block_until_ready((obs, state, reward, dones, episode_done))
+                  k = t + 1
+                  data[f"obs_{k}"] = np.asarray(obs)
+                  data[f"reward_{k}"] = np.asarray(reward)
+                  data[f"dones_{k}"] = np.asarray(dones)
+                  data[f"episode_done_{k}"] = np.asarray(episode_done)
+                  for field in CORE:
+                      data[f"core_{k}_{field}"] = np.asarray(state[0][field])
+              np.savez_compressed(outdir / f"{name}.npz", **data)
+              print(f"TRACE {name}: N={env.n_agents}, obs={obs.shape}")
+          PY
+
+          mkdir -p /tmp/traces-main /tmp/traces-branch
+          (cd /tmp/aerojax-main && python /tmp/semantic_trace.py /tmp/traces-main)
+          python /tmp/semantic_trace.py /tmp/traces-branch
+
+          python - <<'PY'
+          from pathlib import Path
+          import numpy as np
+
+          MAIN = Path("/tmp/traces-main")
+          BRANCH = Path("/tmp/traces-branch")
+          RTOL = 3e-5
+          ATOL = 3e-6
+
+          def assert_obs_semantic(a, b, rows, width, label):
+              assert a.shape == b.shape, (label, a.shape, b.shape)
+              n = a.shape[0]
+              shared = rows * width
+              ar = a[:, :shared].reshape(n, rows, width)
+              br = b[:, :shared].reshape(n, rows, width)
+              np.testing.assert_allclose(ar[:, 0], br[:, 0], rtol=RTOL, atol=ATOL, err_msg=label + " ego")
+              for i in range(n):
+                  remaining = list(range(1, rows))
+                  for j in range(1, rows):
+                      match = next(
+                          (q for q in remaining if np.allclose(ar[i, j], br[i, q], rtol=RTOL, atol=ATOL)),
+                          None,
+                      )
+                      if match is None:
+                          raise AssertionError(f"{label}: unmatched aircraft row agent={i}, row={j}: {ar[i, j]}")
+                      remaining.remove(match)
+              np.testing.assert_allclose(a[:, shared:], b[:, shared:], rtol=RTOL, atol=ATOL, err_msg=label + " tail")
+
+          for main_path in sorted(MAIN.glob("*.npz")):
+              branch_path = BRANCH / main_path.name
+              with np.load(main_path) as a, np.load(branch_path) as b:
+                  assert set(a.files) == set(b.files), main_path.name
+                  rows = int(a["meta_rows"])
+                  width = int(a["meta_row_width"])
+                  assert rows == int(b["meta_rows"])
+                  assert width == int(b["meta_row_width"])
+                  for key in a.files:
+                      if key.startswith("meta_"):
+                          continue
+                      if key.startswith("obs_"):
+                          assert_obs_semantic(a[key], b[key], rows, width, f"{main_path.stem}:{key}")
+                      elif np.issubdtype(a[key].dtype, np.bool_) or np.issubdtype(a[key].dtype, np.integer):
+                          np.testing.assert_array_equal(a[key], b[key], err_msg=f"{main_path.stem}:{key}")
+                      else:
+                          np.testing.assert_allclose(a[key], b[key], rtol=RTOL, atol=ATOL, err_msg=f"{main_path.stem}:{key}")
+              print(f"PASS semantic differential: {main_path.stem}")
+          PY
+
+  large-scale-stress:
+    if: contains(github.event.head_commit.message, 'Run final AeroJAX scale validation')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: scale-100v100-locality
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Validate 64/200-aircraft memory and multi-step execution
+        run: |
+          python - <<'PY'
+          import jax
+          import jax.numpy as jnp
+          import numpy as np
+          from aerojax import make_scenario
+
+          PAIRS = (
+              ("wvr_32_vs_32", "wvr_100_vs_100"),
+              ("bvr_32_vs_32", "bvr_100_vs_100"),
+              ("bvr_ctf_32_vs_32", "bvr_ctf_100_vs_100"),
+              ("waypoint_64_agent", "waypoint_200_agent"),
+          )
+
+          def tree_bytes(tree):
+              return sum(
+                  int(np.prod(leaf.shape, dtype=np.int64)) * np.dtype(leaf.dtype).itemsize
+                  for leaf in jax.tree_util.tree_leaves(tree)
+              )
+
+          def assert_no_dense(tree, n, label):
+              for leaf in jax.tree_util.tree_leaves(tree):
+                  shape = tuple(leaf.shape)
+                  assert not (len(shape) >= 2 and shape[0] == n and shape[1] == n), (label, shape)
+
+          def run(name, seed):
+              env = make_scenario(name, use_stochastic_obs=False, use_stochastic_comm=False)
+              n = env.n_agents
+              dense_attrs = [
+                  attr for attr, value in vars(env).items()
+                  if getattr(value, "shape", None) is not None and tuple(value.shape) == (n, n)
+              ]
+              assert dense_attrs == [], (name, dense_attrs)
+              assert env.local_aircraft_capacity == 8
+              assert env.max_agent_in_vec_obs == min(n, 9)
+              if hasattr(env, "max_radar_tracks"):
+                  assert env.max_radar_tracks == 8
+                  assert env.max_fused_contacts == 8
+                  assert env.max_inbound_missiles_in_obs == 4
+
+              reset = jax.jit(env.reset)
+              step = jax.jit(env.step)
+              key = jax.random.PRNGKey(seed)
+              obs, state = reset(key)
+              jax.block_until_ready((obs, state))
+              assert_no_dense(state, n, name)
+              state_bytes = tree_bytes(state)
+              obs_bytes = int(obs.size) * np.dtype(obs.dtype).itemsize
+              actions = jnp.zeros((n, env.action_spec.size), dtype=jnp.float32)
+              for t in range(3):
+                  key = jax.random.PRNGKey(seed + t + 1)
+                  obs, state, reward, dones, episode_done = step(state, actions, key)
+                  jax.block_until_ready((obs, state, reward, dones, episode_done))
+                  assert_no_dense(state, n, name)
+                  assert obs.shape == (n, env.observation_space.shape[0])
+                  assert reward.shape == (n,)
+                  assert dones.shape == (n,)
+                  assert np.asarray(episode_done).shape == ()
+                  assert np.isfinite(np.asarray(obs)).all()
+                  assert np.isfinite(np.asarray(reward)).all()
+              print(f"PASS stress {name}: N={n}, state_B={state_bytes}, obs_B={obs_bytes}")
+              return n, state_bytes, obs_bytes
+
+          for i, (small, large) in enumerate(PAIRS):
+              n0, s0, o0 = run(small, 200 + 2 * i)
+              n1, s1, o1 = run(large, 201 + 2 * i)
+              assert s1 / n1 <= 2.0 * (s0 / n0), (small, large, s0 / n0, s1 / n1)
+              assert o1 / n1 <= 1.05 * (o0 / n0), (small, large, o0 / n0, o1 / n1)
+              print(f"SCALE {small}->{large}: N_ratio={n1/n0:.3f}, state_ratio={s1/s0:.3f}, obs_ratio={o1/o0:.3f}")
+          PY
+
+  all-scenario-smoke:
+    if: contains(github.event.head_commit.message, 'Run final AeroJAX scale validation')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: scale-100v100-locality
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: JIT reset and step every registered scenario
+        run: |
+          python - <<'PY'
+          import jax
+          import jax.numpy as jnp
+          import numpy as np
+          from aerojax import list_scenarios, make_scenario
+
+          def finite_tree(tree, label):
+              for leaf in jax.tree_util.tree_leaves(tree):
+                  arr = np.asarray(leaf)
+                  if np.issubdtype(arr.dtype, np.floating):
+                      assert np.isfinite(arr).all(), (label, arr.shape)
+
+          names = list_scenarios()
+          print(f"registered scenarios={len(names)}")
+          for i, name in enumerate(names):
+              env = make_scenario(name, use_stochastic_obs=False, use_stochastic_comm=False)
+              reset = jax.jit(env.reset)
+              step = jax.jit(env.step)
+              key = jax.random.PRNGKey(500 + i)
+              obs, state = reset(key)
+              jax.block_until_ready((obs, state))
+              actions = jnp.zeros((env.n_agents, env.action_spec.size), dtype=jnp.float32)
+              for t in range(2):
+                  obs, state, reward, dones, episode_done = step(
+                      state, actions, jax.random.PRNGKey(1000 + 10 * i + t)
+                  )
+                  jax.block_until_ready((obs, state, reward, dones, episode_done))
+                  assert obs.shape == (env.n_agents, env.observation_space.shape[0])
+                  assert reward.shape == (env.n_agents,)
+                  assert dones.shape == (env.n_agents,)
+                  assert np.asarray(episode_done).shape == ()
+                  assert np.isfinite(np.asarray(obs)).all()
+                  assert np.isfinite(np.asarray(reward)).all()
+                  finite_tree(state, name)
+              print(f"PASS scenario {name}: N={env.n_agents}, obs={obs.shape}")
+          PY
+
+  cleanup:
+    if: contains(github.event.head_commit.message, 'Run final AeroJAX scale validation')
+    needs: [semantic-differential, large-scale-stress, all-scenario-smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: scale-100v100-locality
+      - name: Remove temporary validation workflows
+        run: |
+          rm -f .github/workflows/_final-scale-validation.yml
+          rm -f .github/workflows/_validate-scale-stress.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Complete final AeroJAX scale validation"
+          git push origin HEAD:scale-100v100-locality
