@@ -267,10 +267,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         # Fire requests use pre-movement tracks, matching the observation that produced
         # the action. Capture is checked after aircraft movement but before missile kills.
         radar_track_pre = bvr_state["radar_track"]
-        pre_geometry = _pairwise_agent_geometry(agent_states)
-        target_for_agent, has_target, _ = self._select_auto_targets(
-            agent_states, radar_track_pre, pre_geometry
-        )
+        target_for_agent, has_target, _ = self._select_auto_targets(agent_states, radar_track_pre)
         bvr_state, launch_count_by_agent = self._launch_missiles(
             agent_states, bvr_state, actions, target_for_agent, has_target
         )
