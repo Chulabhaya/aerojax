@@ -192,9 +192,17 @@ def test_heuristic_long_rollout_preserves_velocity_and_attitude_invariants() -> 
             atol=2e-6,
         )
         assert env.v_min <= float(state["v"][0]) <= env.v_max
-        assert env.flight_path_angle_min <= float(state["flight_path_angle"][0]) <= env.flight_path_angle_max
+        assert (
+            env.flight_path_angle_min
+            <= float(state["flight_path_angle"][0])
+            <= env.flight_path_angle_max
+        )
         assert env.pitch_angle_min <= float(state["pitch"][0]) <= env.pitch_angle_max
-        assert env.angle_of_attack_min <= float(state["angle_of_attack"][0]) <= env.angle_of_attack_max
+        assert (
+            env.angle_of_attack_min
+            <= float(state["angle_of_attack"][0])
+            <= env.angle_of_attack_max
+        )
         assert 0.1 <= float(state["n"][0]) <= 12.0
 
 
