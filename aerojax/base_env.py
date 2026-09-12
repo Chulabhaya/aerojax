@@ -1217,6 +1217,9 @@ class AeroJAXBase(ABC):
         vy_next = alive * vy_next + (1.0 - alive) * vy
         vz_next = alive * vz_next + (1.0 - alive) * vz
         load_factor_next = alive * load_factor_next + (1.0 - alive) * state["n"]
+        aileron_cmd = alive * aileron_cmd + (1.0 - alive) * state["ail_cmd"]
+        elevator_cmd = alive * elevator_cmd + (1.0 - alive) * state["ele_cmd"]
+        throttle_cmd = alive * throttle_cmd + (1.0 - alive) * state["thr_cmd"]
 
         # Return the updated fixed-key aircraft state.
         return {
