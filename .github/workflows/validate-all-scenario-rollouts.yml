@@ -1,0 +1,132 @@
+name: Validate all scenario rollouts
+
+on:
+  push:
+    branches: [refactor-joint-observations]
+    paths:
+      - .github/workflows/validate-all-scenario-rollouts.yml
+
+permissions:
+  contents: read
+
+env:
+  JAX_PLATFORM_NAME: cpu
+  JAX_PLATFORMS: cpu
+  XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+
+jobs:
+  rollouts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refactor-joint-observations
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install AeroJAX
+        run: python -m pip install -e .
+      - name: Exercise every built-in scenario under JIT
+        run: |
+          python - <<'PY'
+          import jax
+          import jax.numpy as jnp
+          import numpy as np
+
+          from aerojax import list_scenarios, make_scenario
+
+          def assert_finite_tree(tree, label):
+              for i, leaf in enumerate(jax.tree.leaves(tree)):
+                  arr = np.asarray(leaf)
+                  if np.issubdtype(arr.dtype, np.floating):
+                      assert np.isfinite(arr).all(), f"{label} leaf {i} contains non-finite values"
+
+          def action_for(env, key, step_id):
+              flight = jax.random.uniform(
+                  key, (env.n_agents, 3), minval=-0.45, maxval=0.45, dtype=jnp.float32
+              )
+              if env.action_dim == 3:
+                  return flight
+              fire = (((jnp.arange(env.n_agents) + step_id) % 5) == 0).astype(jnp.float32)
+              return jnp.concatenate([flight, fire[:, None]], axis=1)
+
+          largest = {
+              "wvr_12_vs_12",
+              "bvr_12_vs_12",
+              "bvr_ctf_12_vs_12",
+              "waypoint_large_team",
+          }
+
+          for scenario_idx, name in enumerate(list_scenarios()):
+              env = make_scenario(name, use_stochastic_obs=False, use_stochastic_comm=False)
+              reset = jax.jit(env.reset)
+              step_fn = jax.jit(env.step)
+              availability = jax.jit(env.action_availability)
+
+              key = jax.random.key(1000 + scenario_idx)
+              obs, state = reset(key)
+              obs.block_until_ready()
+
+              assert obs.shape == (env.n_agents, env.observation_space.shape[0]), (name, obs.shape)
+              assert np.isfinite(np.asarray(obs)).all(), name
+              assert_finite_tree(state, f"{name}/reset")
+
+              mask = availability(state)
+              mask.block_until_ready()
+              assert mask.shape == (env.n_agents, env.action_dim), (name, mask.shape)
+              assert np.asarray(mask).dtype == np.bool_, (name, mask.dtype)
+              assert np.asarray(mask[:, :3]).all(), f"{name}: flight controls unexpectedly masked"
+
+              for t in range(12):
+                  key, action_key, step_key = jax.random.split(key, 3)
+                  action = action_for(env, action_key, t)
+                  obs, state, reward, done, episode_done = step_fn(state, action, step_key)
+                  obs.block_until_ready()
+
+                  assert obs.shape == (env.n_agents, env.observation_space.shape[0]), name
+                  assert reward.shape == (env.n_agents,), (name, reward.shape)
+                  assert done.shape == (env.n_agents,), (name, done.shape)
+                  assert np.asarray(episode_done).shape == (), name
+                  assert np.isfinite(np.asarray(obs)).all(), f"{name}: non-finite observation at {t}"
+                  assert np.isfinite(np.asarray(reward)).all(), f"{name}: non-finite reward at {t}"
+                  assert_finite_tree(state, f"{name}/step{t}")
+
+                  alive = np.asarray(state[0]["alive"])
+                  assert np.logical_or(alive == 0, alive == 1).all(), f"{name}: invalid alive mask"
+                  health = np.asarray(state[0]["health"])
+                  assert (health >= -1e-6).all(), f"{name}: negative health"
+
+                  if len(state) >= 3 and isinstance(state[2], dict) and "radar_track" in state[2]:
+                      radar = np.asarray(state[2]["radar_track"])
+                      assert (radar >= -1e-6).all() and (radar <= 1.0 + 1e-6).all(), name
+                      target = np.asarray(state[2]["missile_target"])
+                      assert (target >= 0).all() and (target < env.n_agents).all(), name
+
+                  mask = availability(state)
+                  mask.block_until_ready()
+                  assert mask.shape == (env.n_agents, env.action_dim), name
+                  assert np.asarray(mask[:, :3]).all(), f"{name}: flight controls masked after step"
+
+                  if bool(np.asarray(episode_done)):
+                      break
+
+              if name in largest:
+                  keys = jax.random.split(jax.random.key(9000 + scenario_idx), 3)
+                  batched_obs, batched_state = jax.jit(jax.vmap(env.reset))(keys)
+                  batched_obs.block_until_ready()
+                  assert batched_obs.shape == (
+                      3,
+                      env.n_agents,
+                      env.observation_space.shape[0],
+                  ), (name, batched_obs.shape)
+                  assert np.isfinite(np.asarray(batched_obs)).all(), name
+                  assert_finite_tree(batched_state, f"{name}/vmap-reset")
+
+              print(f"PASS {name}: n={env.n_agents}, obs={env.observation_space.shape[0]}, action={env.action_dim}")
+
+          print("All built-in AeroJAX scenarios passed finite/JIT/vmap rollout validation.")
+          PY
+
+# Temporary validation workflow; remove before finalizing the PR.
