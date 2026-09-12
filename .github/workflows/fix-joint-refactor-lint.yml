@@ -1,0 +1,45 @@
+name: Fix joint-refactor lint
+
+on:
+  push:
+    branches: [refactor-joint-observations]
+    paths:
+      - .github/workflows/fix-joint-refactor-lint.yml
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refactor-joint-observations
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Apply small lint fixes
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p = Path('aerojax/bvr_env.py')
+          t = p.read_text()
+          t = t.replace(
+              '        missile_range_sq = missile_dx * missile_dx + missile_dy * missile_dy + missile_dz * missile_dz\n',
+              '        missile_range_sq = (\n            missile_dx * missile_dx + missile_dy * missile_dy + missile_dz * missile_dz\n        )\n',
+              1,
+          )
+          p.write_text(t)
+          p = Path('tests/test_joint_observation_equivalence.py')
+          t = p.read_text().replace('        geometry = _pairwise_agent_geometry(agent_state)\n', '', 1)
+          p.write_text(t)
+          PY
+      - name: Commit fixes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add aerojax/bvr_env.py tests/test_joint_observation_equivalence.py
+          git diff --cached --check
+          git commit -m "Fix joint-observation validation lint"
+          git push origin HEAD:refactor-joint-observations
