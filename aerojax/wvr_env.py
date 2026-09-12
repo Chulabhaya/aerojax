@@ -103,10 +103,16 @@ class AeroJAXWVR(AeroJAXBase):
         )
         alive = alive * (1 - out_of_bounds)
 
+        # Compute pairwise geometry once and reuse it for collision checks, visual/
+        # weapon sensing, and observation-distance ranking. These quantities all refer
+        # to the same post-physics aircraft state, so recomputing the N x N deltas later
+        # only adds redundant work without changing semantics.
+        geometry = _pairwise_agent_geometry(agent_states)
+        dx = geometry["dx"]
+        dy = geometry["dy"]
+        dz = geometry["dz"]
+
         # Check collisions.
-        dx = x[:, None] - x[None, :]
-        dy = y[:, None] - y[None, :]
-        dz = z[:, None] - z[None, :]
         collided = (
             (jnp.square(dx) + jnp.square(dy) < self.collision_range)
             & (jnp.abs(dz) < self.collision_altitude)
@@ -133,7 +139,6 @@ class AeroJAXWVR(AeroJAXBase):
         # columns are observers. That lets tracked[target, observer] accumulate
         # directly without transposes or scatter updates. WVR uses this geometry for
         # both broad visual awareness and the narrower direct-damage cone.
-        geometry = _pairwise_agent_geometry(agent_states)
         dist_3d = geometry["dist_sq"]
         very_close = dist_3d < self.very_close_cone_depth
         yaw_error = geometry["yaw_error"]
@@ -362,7 +367,7 @@ class AeroJAXWVR(AeroJAXBase):
 
         next_states = (agent_states, map_state)
 
-        distance = jnp.sqrt(jnp.maximum(dist_3d, 0.0))
+        distance = geometry["distance"]
         if self.use_stochastic_comm:
             obs_keys = jax.random.split(key, num_agents)
         else:
