@@ -169,7 +169,9 @@ class AeroJAXBVR(AeroJAXBase):
             "missile_fuel": zeros_m,
         }
 
-    def _compute_radar_score(self, agent_states: dict) -> jax.Array:
+    def _compute_radar_score(
+        self, agent_states: dict, geometry: dict[str, jax.Array] | None = None
+    ) -> jax.Array:
         """Return continuous BVR radar evidence with rows=targets, cols=observers.
 
         Radar uses the same body-frame line-of-sight convention as WVR, but with a
@@ -179,8 +181,13 @@ class AeroJAXBVR(AeroJAXBase):
         range or angular limits contribute zero. This makes the horizontal and
         vertical radar-angle parameters literal while still keeping the hot path as
         fixed-shape array math.
+
+        ``geometry`` may be supplied by the caller when the same post-motion aircraft
+        geometry has already been computed for collision checks. Reusing it is exactly
+        equivalent to recomputing it here and avoids a second N x N LOS calculation.
         """
-        geometry = _pairwise_agent_geometry(agent_states)
+        if geometry is None:
+            geometry = _pairwise_agent_geometry(agent_states)
         distance = jnp.sqrt(jnp.maximum(geometry["dist_sq"], 1e-6))
 
         # Range evidence is strongest close in and decays smoothly to zero at the
@@ -199,7 +206,12 @@ class AeroJAXBVR(AeroJAXBase):
         can_track = self._enemy_matrix_f32 * alive[:, None] * alive[None, :]
         return range_score * az_score * el_score * can_track
 
-    def _compute_radar_track(self, agent_states: dict, prev_track: jax.Array) -> jax.Array:
+    def _compute_radar_track(
+        self,
+        agent_states: dict,
+        prev_track: jax.Array,
+        geometry: dict[str, jax.Array] | None = None,
+    ) -> jax.Array:
         """Update long-range BVR radar track quality.
 
         Track quality integrates continuous radar evidence up and decays when the
@@ -207,13 +219,41 @@ class AeroJAXBVR(AeroJAXBase):
         masked by live hostile pairs, so downstream launch and observation logic can
         use a single threshold without additional validity checks.
         """
-        radar_score = self._compute_radar_score(agent_states)
+        radar_score = self._compute_radar_score(agent_states, geometry)
         alive = agent_states["alive"]
         can_track = self._enemy_matrix_f32 * alive[:, None] * alive[None, :]
         no_evidence = (radar_score <= 0.0).astype(jnp.float32)
         track_delta = radar_score * self.radar_track_gain - no_evidence * self.radar_track_decay
         track = jnp.clip(prev_track + self.time_delta * track_delta, 0.0, 1.0)
         return track * can_track
+
+    def _target_validity(
+        self, agent_states: dict, radar_track: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        """Return launch-valid target pairs and their squared ranges.
+
+        Matrices use the existing ``[target, shooter]`` convention. Keeping this common
+        predicate separate lets callers that only need a yes/no action mask avoid the
+        much more expensive per-shooter target sorting used for actual launch selection.
+        """
+        dx = agent_states["x"][:, None] - agent_states["x"][None, :]
+        dy = agent_states["y"][:, None] - agent_states["y"][None, :]
+        dz = agent_states["z"][:, None] - agent_states["z"][None, :]
+        dist_sq = dx * dx + dy * dy + dz * dz
+        alive = agent_states["alive"]
+        valid = (
+            self._enemy_matrix
+            & (alive[:, None] == 1)
+            & (alive[None, :] == 1)
+            & (radar_track >= self.min_launch_track_quality)
+            & (dist_sq <= self.missile_launch_max_range_sq)
+        )
+        return valid, dist_sq
+
+    def _has_auto_target(self, agent_states: dict, radar_track: jax.Array) -> jax.Array:
+        """Whether each shooter owns at least one launch-valid hostile track."""
+        valid, _ = self._target_validity(agent_states, radar_track)
+        return jnp.any(valid, axis=0)
 
     def _select_auto_targets(
         self, agent_states: dict, radar_track: jax.Array
@@ -228,18 +268,7 @@ class AeroJAXBVR(AeroJAXBase):
         failure where high-index shooters are sent toward very distant tracks, without exposing any
         hidden target state or requiring an N-dependent target-selection action head.
         """
-        dx = agent_states["x"][:, None] - agent_states["x"][None, :]
-        dy = agent_states["y"][:, None] - agent_states["y"][None, :]
-        dz = agent_states["z"][:, None] - agent_states["z"][None, :]
-        dist_sq = dx * dx + dy * dy + dz * dz
-        alive = agent_states["alive"]
-        valid = (
-            self._enemy_matrix
-            & (alive[:, None] == 1)
-            & (alive[None, :] == 1)
-            & (radar_track >= self.min_launch_track_quality)
-            & (dist_sq <= self.missile_launch_max_range_sq)
-        )
+        valid, dist_sq = self._target_validity(agent_states, radar_track)
         invalid_distance = jnp.square(self.limits[0] + self.limits[1] + self.limits[2]) + 1.0
         masked_dist = jnp.where(valid, dist_sq, invalid_distance)
 
@@ -285,7 +314,7 @@ class AeroJAXBVR(AeroJAXBase):
         """
         agent_states, _, bvr_state = states[0], states[1], states[2]
         radar_track = bvr_state["radar_track"]
-        _, has_target, _ = self._select_auto_targets(agent_states, radar_track)
+        has_target = self._has_auto_target(agent_states, radar_track)
         can_launch = self._can_launch(agent_states, self._spent_by_owner(bvr_state), has_target)
         available = jnp.ones((self.n_agents, self.action_dim), dtype=jnp.bool_)
         return available.at[:, self.action_spec.slot("fire")].set(can_launch)
@@ -568,9 +597,14 @@ class AeroJAXBVR(AeroJAXBase):
             | (z > self.limits[2])
         )
         alive = alive * (1 - out_of_bounds)
-        dx = x[:, None] - x[None, :]
-        dy = y[:, None] - y[None, :]
-        dz = z[:, None] - z[None, :]
+
+        # This geometry is needed both for aircraft collision checks and the radar
+        # update later in the same transition. Positions/orientations do not change
+        # between those uses, so compute the N x N LOS terms once and reuse them.
+        geometry = _pairwise_agent_geometry(agent_states)
+        dx = geometry["dx"]
+        dy = geometry["dy"]
+        dz = geometry["dz"]
         collided = (
             (jnp.square(dx) + jnp.square(dy) < self.collision_range)
             & (jnp.abs(dz) < self.collision_altitude)
@@ -604,8 +638,10 @@ class AeroJAXBVR(AeroJAXBase):
         alive_team1 = jnp.sum(alive * (teams == 1))
 
         # Recompute tracks after all deaths so observations never expose dead targets.
+        # Geometry remains valid because collision/missile resolution changes only
+        # alive/health state, not the post-motion aircraft positions or attitudes.
         radar_track_next = self._compute_radar_track(
-            {**agent_states, "alive": alive}, radar_track_pre
+            {**agent_states, "alive": alive}, radar_track_pre, geometry
         )
         map_state = {
             "map_idx": map_state["map_idx"],
@@ -915,10 +951,7 @@ class AeroJAXBVR(AeroJAXBase):
         aircraft_rows, ego_attitude = self._build_aircraft_observation_rows(
             agent_states, seen, sorted_indices, agent_id
         )
-        target_for_agent, has_target, _ = self._select_auto_targets(
-            agent_states, bvr_state["radar_track"]
-        )
-        del target_for_agent
+        has_target = self._has_auto_target(agent_states, bvr_state["radar_track"])
         spent_by_owner = jnp.sum(
             jnp.where(bvr_state["missile_spent"], 1.0, 0.0)[:, None] * self._missile_owner_matrix,
             axis=0,
