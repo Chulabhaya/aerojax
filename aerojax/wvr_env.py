@@ -26,27 +26,16 @@ class AeroJAXWVR(AeroJAXBase):
         """Reset aircraft/map state and build initial direct-visibility observations."""
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
         state = (agent_state, map_state)
-        x = agent_state["x"]
-        y = agent_state["y"]
-        z = agent_state["z"]
-        distance = jnp.sqrt(
-            jnp.maximum(
-                jnp.square(x[:, None] - x[None, :])
-                + jnp.square(y[:, None] - y[None, :])
-                + jnp.square(z[:, None] - z[None, :]),
-                0.0,
-            )
-        )
+        geometry = _pairwise_agent_geometry(agent_state)
         if self.use_stochastic_comm:
-            obs_keys = jax.random.split(key, x.shape[0])
+            obs_keys = jax.random.split(key, self.n_agents)
         else:
-            obs_keys = jnp.broadcast_to(key, (x.shape[0], 2))
-        obs = self.v_get_observation(
+            obs_keys = jnp.broadcast_to(key, (self.n_agents, 2))
+        obs = self._build_observations(
             state,
             jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32),
-            distance,
+            geometry,
             obs_keys,
-            self._agent_indices,
         )
         return obs, state
 
@@ -103,10 +92,11 @@ class AeroJAXWVR(AeroJAXBase):
         )
         alive = alive * (1 - out_of_bounds)
 
-        # Check collisions.
-        dx = x[:, None] - x[None, :]
-        dy = y[:, None] - y[None, :]
-        dz = z[:, None] - z[None, :]
+        # Pairwise geometry is shared by collision, combat sensing, and observations.
+        geometry = _pairwise_agent_geometry(agent_states)
+        dx = geometry["dx"]
+        dy = geometry["dy"]
+        dz = geometry["dz"]
         collided = (
             (jnp.square(dx) + jnp.square(dy) < self.collision_range)
             & (jnp.abs(dz) < self.collision_altitude)
@@ -133,7 +123,6 @@ class AeroJAXWVR(AeroJAXBase):
         # columns are observers. That lets tracked[target, observer] accumulate
         # directly without transposes or scatter updates. WVR uses this geometry for
         # both broad visual awareness and the narrower direct-damage cone.
-        geometry = _pairwise_agent_geometry(agent_states)
         dist_3d = geometry["dist_sq"]
         very_close = dist_3d < self.very_close_cone_depth
         yaw_error = geometry["yaw_error"]
@@ -362,22 +351,78 @@ class AeroJAXWVR(AeroJAXBase):
 
         next_states = (agent_states, map_state)
 
-        distance = jnp.sqrt(jnp.maximum(dist_3d, 0.0))
         if self.use_stochastic_comm:
             obs_keys = jax.random.split(key, num_agents)
         else:
             obs_keys = jnp.broadcast_to(key, (num_agents, 2))
-        obs = self.v_get_observation(
-            next_states,
-            has_detected,
-            distance,
-            obs_keys,
-            self._agent_indices,
-        )
+        obs = self._build_observations(next_states, has_detected, geometry, obs_keys)
 
         dones = (1 - alive).astype(jnp.bool_)
 
         return obs, next_states, reward, dones, episode_done
+
+    def _get_seen_masks_all(
+        self,
+        has_detected: jax.Array,
+        alive: jax.Array,
+        distance: jax.Array,
+        obs_keys: jax.Array,
+    ) -> jax.Array:
+        """Return the observer-major visibility matrix for every aircraft at once."""
+        teams = self._per_agent_team
+        same_team = teams[:, None] == teams[None, :]
+        eye = self._agent_indices[:, None] == self._agent_indices[None, :]
+        allied_observer = same_team & (alive[None, :] > 0) & (~eye)
+
+        if self.use_stochastic_comm:
+            safe_range = jnp.maximum(self.max_communication_range, 1e-6)
+            comm_probability = jnp.clip(1.0 - distance / safe_range, 0.0, 1.0)
+            comm_probability = jnp.where(self.max_communication_range > 0, comm_probability, 0.0)
+            random_values = jax.vmap(
+                lambda rng: jax.random.uniform(
+                    rng, shape=(self.n_agents,), dtype=jnp.float32
+                )
+            )(obs_keys)
+            communicate = allied_observer & (random_values <= comm_probability)
+        else:
+            communicate = allied_observer & (distance <= self.max_communication_range)
+
+        direct_seen = has_detected.T > 0
+        shared_seen = jnp.any(
+            (has_detected[None, :, :] > 0) & communicate[:, None, :], axis=2
+        )
+        return direct_seen | shared_seen | communicate | eye
+
+    def _build_observations(
+        self,
+        states: tuple[dict, dict],
+        has_detected: jax.Array,
+        geometry: dict[str, jax.Array],
+        obs_keys: jax.Array,
+    ) -> jax.Array:
+        """Build every WVR observation from one shared interaction cache."""
+        agent_states, map_state = states
+        distance = geometry["distance"].T
+        seen = self._get_seen_masks_all(has_detected, agent_states["alive"], distance, obs_keys)
+
+        ranking = jnp.where(seen, distance, self._far_distance)
+        eye = self._agent_indices[:, None] == self._agent_indices[None, :]
+        ranking = jnp.where(eye, -1.0, ranking)
+        ranking = ranking + self._agent_indices[None, :].astype(jnp.float32) * jnp.finfo(
+            jnp.float32
+        ).eps
+        selected_indices = jnp.argsort(ranking, axis=1)[:, : self.max_agent_in_vec_obs]
+
+        aircraft_rows, ego_attitude = self._build_aircraft_observation_rows_all(
+            agent_states, geometry, seen, selected_indices
+        )
+        vector_obs = jnp.concatenate([aircraft_rows, ego_attitude], axis=1)
+        additional_obs = self._observation_tail(map_state)
+        if not additional_obs:
+            return vector_obs
+        tail = jnp.concatenate(additional_obs)
+        tail = jnp.broadcast_to(tail[None, :], (self.n_agents, tail.shape[0]))
+        return jnp.concatenate([vector_obs, tail], axis=1)
 
     def _get_seen_mask(
         self,

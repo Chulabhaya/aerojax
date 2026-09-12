@@ -92,6 +92,9 @@ def _pairwise_agent_geometry(agent_states: dict) -> dict[str, jax.Array]:
         "dz": dz,
         "dist_sq": dist_sq,
         "distance": jnp.sqrt(jnp.maximum(dist_sq, 0.0)),
+        "body_x": los_forward,
+        "body_y": los_right,
+        "body_z": los_up,
         "yaw_error": yaw_error,
         "pitch_error": pitch_error,
     }
@@ -1274,6 +1277,88 @@ class AeroJAXBase(ABC):
             team0_next,
             team1_next,
         )
+
+    def _build_aircraft_observation_rows_all(
+        self,
+        agent_states: dict,
+        geometry: dict[str, jax.Array],
+        seen: jax.Array,
+        selected_indices: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        """Build aircraft rows for all observers from one pairwise geometry cache.
+
+        ``geometry`` uses the environment convention ``[target, observer]`` while
+        ``seen`` and ``selected_indices`` are observer-major. The returned row tensor
+        is flattened per observer to match the historical scalar observation builder.
+        """
+        selected_indices = selected_indices[:, : self.max_agent_in_vec_obs]
+        observer_indices = self._agent_indices
+        eye = observer_indices[:, None] == observer_indices[None, :]
+
+        body_x = geometry["body_x"].T
+        body_y = geometry["body_y"].T
+        body_z = geometry["body_z"].T
+        rel_heading = _wrap_pi(
+            agent_states["heading"][None, :] - agent_states["heading"][:, None]
+        )
+        rel_v = agent_states["v"][None, :] - agent_states["v"][:, None]
+
+        body_x = jnp.where(eye, agent_states["x"][:, None], body_x)
+        body_y = jnp.where(eye, agent_states["y"][:, None], body_y)
+        body_z = jnp.where(eye, agent_states["z"][:, None], body_z)
+        rel_heading = jnp.where(eye, agent_states["heading"][:, None], rel_heading)
+        rel_v = jnp.where(eye, agent_states["v"][:, None], rel_v)
+
+        def gather(matrix: jax.Array) -> jax.Array:
+            return jnp.take_along_axis(matrix, selected_indices, axis=1)
+
+        selected_seen = gather(seen.astype(jnp.float32))
+        same_team = self._per_agent_team[:, None] == self._per_agent_team[None, :]
+        selected_same_team = gather(same_team.astype(jnp.float32))
+        selected_x = gather(body_x)
+        selected_y = gather(body_y)
+        selected_z = gather(body_z)
+        selected_heading = gather(rel_heading)
+        selected_v = gather(rel_v)
+        selected_health = agent_states["health"][selected_indices]
+        selected_max_health = self._per_agent_max_health[selected_indices]
+        selected_types = self._agent_type_one_hot[selected_indices]
+
+        speed_denominator = jnp.maximum(self.v_max - self.v_min, 1e-6)
+        speed_values = selected_seen * selected_v / speed_denominator
+        speed_values = speed_values.at[:, 0].set(
+            selected_seen[:, 0] * (selected_v[:, 0] - self.v_min) / speed_denominator
+        )
+
+        aircraft_rows = jnp.concatenate(
+            [
+                selected_seen[..., None],
+                (selected_seen * selected_same_team)[..., None],
+                (selected_seen * selected_x)[..., None] / self.limits[0],
+                (selected_seen * selected_y)[..., None] / self.limits[1],
+                (selected_seen * selected_z)[..., None] / self.limits[2],
+                (selected_seen * selected_heading / jnp.pi)[..., None],
+                speed_values[..., None],
+                (selected_seen * selected_health)[..., None]
+                / jnp.maximum(selected_max_health[..., None], 1e-6),
+                selected_seen[..., None] * selected_types,
+            ],
+            axis=2,
+        ).reshape(self.n_agents, -1)
+
+        ego_attitude = jnp.stack(
+            [
+                (agent_states["angle_of_attack"] - self.angle_of_attack_min)
+                / (self.angle_of_attack_max - self.angle_of_attack_min),
+                (agent_states["flight_path_angle"] - self.flight_path_angle_min)
+                / (self.flight_path_angle_max - self.flight_path_angle_min),
+                (agent_states["pitch"] - self.pitch_angle_min)
+                / (self.pitch_angle_max - self.pitch_angle_min),
+                (agent_states["roll"] - self.roll_min) / (self.roll_max - self.roll_min),
+            ],
+            axis=1,
+        ).astype(jnp.float32)
+        return aircraft_rows, ego_attitude
 
     # Abstract environment API.
 
