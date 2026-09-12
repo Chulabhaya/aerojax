@@ -1298,9 +1298,7 @@ class AeroJAXBase(ABC):
         body_x = geometry["body_x"].T
         body_y = geometry["body_y"].T
         body_z = geometry["body_z"].T
-        rel_heading = _wrap_pi(
-            agent_states["heading"][None, :] - agent_states["heading"][:, None]
-        )
+        rel_heading = _wrap_pi(agent_states["heading"][None, :] - agent_states["heading"][:, None])
         rel_v = agent_states["v"][None, :] - agent_states["v"][:, None]
 
         body_x = jnp.where(eye, agent_states["x"][:, None], body_x)

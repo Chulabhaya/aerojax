@@ -13,9 +13,7 @@ from aerojax.base_env import _pairwise_agent_geometry
 
 def _teams(n: int) -> jax.Array:
     half = n // 2
-    return jnp.concatenate(
-        [jnp.zeros(half, dtype=jnp.int32), jnp.ones(n - half, dtype=jnp.int32)]
-    )
+    return jnp.concatenate([jnp.zeros(half, dtype=jnp.int32), jnp.ones(n - half, dtype=jnp.int32)])
 
 
 def _assert_equal(left: jax.Array, right: jax.Array) -> None:
@@ -74,9 +72,7 @@ def test_bvr_joint_builder_matches_scalar_vmap_during_rollout(env_cls, n: int) -
 
     for step in range(6):
         key = jax.random.key(1200 + 31 * n + step)
-        flight = jax.random.uniform(
-            jax.random.fold_in(key, 1), (n, 3), minval=-0.45, maxval=0.45
-        )
+        flight = jax.random.uniform(jax.random.fold_in(key, 1), (n, 3), minval=-0.45, maxval=0.45)
         fire = jnp.where((jnp.arange(n) + step) % 3 == 0, 1.0, -1.0)[:, None]
         actions = jnp.concatenate([flight, fire], axis=1)
         obs, state, _, _, _ = env.step(state, actions, key)

@@ -379,18 +379,14 @@ class AeroJAXWVR(AeroJAXBase):
             comm_probability = jnp.clip(1.0 - distance / safe_range, 0.0, 1.0)
             comm_probability = jnp.where(self.max_communication_range > 0, comm_probability, 0.0)
             random_values = jax.vmap(
-                lambda rng: jax.random.uniform(
-                    rng, shape=(self.n_agents,), dtype=jnp.float32
-                )
+                lambda rng: jax.random.uniform(rng, shape=(self.n_agents,), dtype=jnp.float32)
             )(obs_keys)
             communicate = allied_observer & (random_values <= comm_probability)
         else:
             communicate = allied_observer & (distance <= self.max_communication_range)
 
         direct_seen = has_detected.T > 0
-        shared_seen = jnp.any(
-            (has_detected[None, :, :] > 0) & communicate[:, None, :], axis=2
-        )
+        shared_seen = jnp.any((has_detected[None, :, :] > 0) & communicate[:, None, :], axis=2)
         return direct_seen | shared_seen | communicate | eye
 
     def _build_observations(
@@ -408,9 +404,9 @@ class AeroJAXWVR(AeroJAXBase):
         ranking = jnp.where(seen, distance, self._far_distance)
         eye = self._agent_indices[:, None] == self._agent_indices[None, :]
         ranking = jnp.where(eye, -1.0, ranking)
-        ranking = ranking + self._agent_indices[None, :].astype(jnp.float32) * jnp.finfo(
-            jnp.float32
-        ).eps
+        ranking = (
+            ranking + self._agent_indices[None, :].astype(jnp.float32) * jnp.finfo(jnp.float32).eps
+        )
         selected_indices = jnp.argsort(ranking, axis=1)[:, : self.max_agent_in_vec_obs]
 
         aircraft_rows, ego_attitude = self._build_aircraft_observation_rows_all(

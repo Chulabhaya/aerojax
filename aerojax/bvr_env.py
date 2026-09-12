@@ -895,9 +895,7 @@ class AeroJAXBVR(AeroJAXBase):
         distance = geometry["distance"].T
         same_team = teams[:, None] == teams[None, :]
         in_datalink = same_team & (alive[None, :] == 1) & (distance <= self.datalink_range)
-        shared_tracks = jnp.any(
-            direct_tracks[None, :, :] & in_datalink[:, None, :], axis=2
-        )
+        shared_tracks = jnp.any(direct_tracks[None, :, :] & in_datalink[:, None, :], axis=2)
         seen = (direct_tracks.T | shared_tracks) & (alive[None, :] == 1)
         seen = seen | in_datalink
         eye = self._agent_indices[:, None] == self._agent_indices[None, :]
@@ -946,11 +944,14 @@ class AeroJAXBVR(AeroJAXBase):
         rel_vy = bvr_state["missile_vy"][None, :] - agent_states["vy"][:, None]
         rel_vz = bvr_state["missile_vz"][None, :] - agent_states["vz"][:, None]
         range_safe = jnp.maximum(missile_range, 1e-6)
-        closing_speed = -(
-            missile_dx * rel_vx * 0.001
-            + missile_dy * rel_vy * 0.001
-            + missile_dz * rel_vz * 0.001
-        ) / range_safe
+        closing_speed = (
+            -(
+                missile_dx * rel_vx * 0.001
+                + missile_dy * rel_vy * 0.001
+                + missile_dz * rel_vz * 0.001
+            )
+            / range_safe
+        )
 
         def gather_missiles(values: jax.Array) -> jax.Array:
             return jnp.take_along_axis(values, missile_order, axis=1)
