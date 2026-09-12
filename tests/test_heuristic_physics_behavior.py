@@ -199,9 +199,7 @@ def test_heuristic_long_rollout_preserves_velocity_and_attitude_invariants() -> 
         )
         assert env.pitch_angle_min <= float(state["pitch"][0]) <= env.pitch_angle_max
         assert (
-            env.angle_of_attack_min
-            <= float(state["angle_of_attack"][0])
-            <= env.angle_of_attack_max
+            env.angle_of_attack_min <= float(state["angle_of_attack"][0]) <= env.angle_of_attack_max
         )
         assert 0.1 <= float(state["n"][0]) <= 12.0
 
@@ -209,9 +207,7 @@ def test_heuristic_long_rollout_preserves_velocity_and_attitude_invariants() -> 
 def test_mixed_200_aircraft_physics_dispatch_jits_with_heuristic_opponent() -> None:
     """Paper-scale mixed learned/scripted physics must compile and execute at 100v100."""
     n = 200
-    teams = jnp.concatenate(
-        [jnp.zeros((100,), dtype=jnp.int32), jnp.ones((100,), dtype=jnp.int32)]
-    )
+    teams = jnp.concatenate([jnp.zeros((100,), dtype=jnp.int32), jnp.ones((100,), dtype=jnp.int32)])
     env = make_env(
         n_agents=n,
         per_agent_team=teams,
