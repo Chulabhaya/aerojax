@@ -97,6 +97,7 @@ jobs:
           - tests/test_bvr_ctf_env.py
           - tests/test_waypoint_env.py
           - tests/test_joint_observation_equivalence.py
+          - tests/test_locality_scaling.py
 
     steps:
       - name: Check out repository
