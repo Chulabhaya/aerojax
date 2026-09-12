@@ -1,4 +1,4 @@
-"""Temporary old-vs-new observation checks for the joint hot-path refactor."""
+"""Regression checks for joint all-agent observation construction."""
 
 from __future__ import annotations
 
