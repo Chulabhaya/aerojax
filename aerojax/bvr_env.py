@@ -138,8 +138,6 @@ class AeroJAXBVR(AeroJAXBase):
         team0_rank = jnp.cumsum((self._per_agent_team == 0).astype(jnp.int32)) - 1
         team1_rank = jnp.cumsum((self._per_agent_team == 1).astype(jnp.int32)) - 1
         self._within_team_rank = jnp.where(self._per_agent_team == 0, team0_rank, team1_rank)
-        self._enemy_matrix = self._per_agent_team[:, None] != self._per_agent_team[None, :]
-        self._enemy_matrix_f32 = self._enemy_matrix.astype(jnp.float32)
 
         # Observation layout: aircraft rows, ego aircraft state, BVR ego cues,
         # nearest inbound missile rows, then optional obstacle-map tails.
@@ -212,7 +210,10 @@ class AeroJAXBVR(AeroJAXBase):
         el_score = jnp.clip(1.0 - jnp.abs(geometry["pitch_error"]) / el_limit, 0.0, 1.0)
 
         alive = agent_states["alive"]
-        can_track = self._enemy_matrix_f32 * alive[:, None] * alive[None, :]
+        enemy_pairs = (self._per_agent_team[:, None] != self._per_agent_team[None, :]).astype(
+            jnp.float32
+        )
+        can_track = enemy_pairs * alive[:, None] * alive[None, :]
         return range_score * az_score * el_score * can_track
 
     def _compute_radar_track(
@@ -230,7 +231,10 @@ class AeroJAXBVR(AeroJAXBase):
         """
         radar_score = self._compute_radar_score(agent_states, geometry)
         alive = agent_states["alive"]
-        can_track = self._enemy_matrix_f32 * alive[:, None] * alive[None, :]
+        enemy_pairs = (self._per_agent_team[:, None] != self._per_agent_team[None, :]).astype(
+            jnp.float32
+        )
+        can_track = enemy_pairs * alive[:, None] * alive[None, :]
         no_evidence = (radar_score <= 0.0).astype(jnp.float32)
         track_delta = radar_score * self.radar_track_gain - no_evidence * self.radar_track_decay
         track = jnp.clip(prev_track + self.time_delta * track_delta, 0.0, 1.0)
@@ -1130,7 +1134,8 @@ class AeroJAXBVR(AeroJAXBase):
         ammo_frac = (self.missiles_per_agent - spent_by_owner) / jnp.maximum(
             self.missiles_per_agent, 1
         )
-        enemy_track_count = jnp.sum(direct_valid, axis=1) / jnp.maximum(self.max_radar_tracks, 1)
+        track_count_denominator = max(min(self.max_radar_tracks, self.n_agents - 1), 1)
+        enemy_track_count = jnp.sum(direct_valid, axis=1) / track_count_denominator
         own_energy = (
             0.5 * (agent_states["v"] - self.v_min) / (self.v_max - self.v_min)
             + 0.5 * agent_states["z"] / self.limits[2]

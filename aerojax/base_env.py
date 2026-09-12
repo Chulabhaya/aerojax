@@ -17,7 +17,7 @@ import jax.numpy as jnp
 from aerojax.action_spec import ActionSpec
 from aerojax.builtin_maps import get_builtin_maps
 from aerojax.jax_utils import Box
-from aerojax.locality import observer_target_geometry
+from aerojax.locality import observer_target_geometry, tiled_collision_mask
 
 # Shared geometry helpers.
 
@@ -336,8 +336,6 @@ class AeroJAXBase(ABC):
         # Static index/mask arrays used repeatedly in JAX hot paths. Keeping these
         # on the instance avoids recreating small constants inside every traced step.
         self._agent_indices = jnp.arange(self.n_agents, dtype=jnp.int32)
-        self._eye_agents = jnp.eye(self.n_agents, dtype=jnp.float32)
-        self._non_self_mask = ~jnp.eye(self.n_agents, dtype=bool)
         self._agent_type_one_hot = jax.nn.one_hot(
             self._per_agent_type, num_classes=self._num_agent_types
         ).astype(jnp.float32)
@@ -1579,16 +1577,14 @@ class AeroJAXBase(ABC):
             safety_margin = 0.2
             base_radius = jnp.sqrt(self.collision_range)
             effective_radius = base_radius + safety_margin
-            xy_distance_sq = jnp.square(x[:, None] - x[None, :]) + jnp.square(
-                y[:, None] - y[None, :]
+
+            agent_collided = tiled_collision_mask(
+                {"x": x, "y": y, "z": z},
+                jnp.ones((self.n_agents,), dtype=jnp.float32),
+                collision_range_sq=effective_radius * effective_radius,
+                collision_altitude=self.collision_altitude + safety_margin,
+                block_size=self.interaction_tile_size,
             )
-            z_distance = jnp.abs(z[:, None] - z[None, :])
-            agent_collision_matrix = (
-                (xy_distance_sq < effective_radius * effective_radius)
-                & (z_distance < self.collision_altitude + safety_margin)
-                & self._non_self_mask
-            )
-            agent_collided = jnp.any(agent_collision_matrix, axis=1)
 
             boxes = self._maps["boxes"][map_idx]
             obstacle_collision = (

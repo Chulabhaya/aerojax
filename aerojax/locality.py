@@ -253,7 +253,9 @@ def tiled_collision_mask(
 
     def body(i, collided):
         ids, valid_ids = block_target_ids(n, i, block_size)
-        geometry = observer_target_geometry(agent_states, ids, valid_ids)
+        dx = agent_states["x"][ids][None, :] - agent_states["x"][:, None]
+        dy = agent_states["y"][ids][None, :] - agent_states["y"][:, None]
+        dz = agent_states["z"][ids][None, :] - agent_states["z"][:, None]
         pair_valid = (
             valid_ids[None, :]
             & alive_bool[:, None]
@@ -261,8 +263,8 @@ def tiled_collision_mask(
             & (ids[None, :] != observers)
         )
         hit = (
-            (geometry["dx"] * geometry["dx"] + geometry["dy"] * geometry["dy"] < collision_range_sq)
-            & (jnp.abs(geometry["dz"]) < collision_altitude)
+            (dx * dx + dy * dy < collision_range_sq)
+            & (jnp.abs(dz) < collision_altitude)
             & pair_valid
         )
         return collided | jnp.any(hit, axis=1)

@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from aerojax import make_scenario
 from aerojax.base_env import _pairwise_agent_geometry
 from aerojax.locality import (
     compose_local_slots,
@@ -364,3 +365,55 @@ def test_wvr_scans_all_hostiles_while_persisting_only_eight_files() -> None:
         np.asarray(track_ids[0])[np.asarray(track_valid)], np.arange(1, 9)
     )
     assert np.all(np.asarray(track_time[0])[np.asarray(track_valid)] > 0.0)
+
+
+def test_large_environments_do_not_cache_dense_agent_pair_arrays() -> None:
+    """Large task objects must not retain static N x N aircraft-pair arrays."""
+    for name in (
+        "wvr_100_vs_100",
+        "bvr_100_vs_100",
+        "bvr_ctf_100_vs_100",
+        "waypoint_200_agent",
+    ):
+        env = make_scenario(name, use_stochastic_obs=False, use_stochastic_comm=False)
+        n = env.n_agents
+        dense_attrs = [
+            attr
+            for attr, value in vars(env).items()
+            if getattr(value, "shape", None) is not None and tuple(value.shape) == (n, n)
+        ]
+        assert dense_attrs == [], (name, dense_attrs)
+
+
+def test_bvr_track_count_normalization_preserves_small_n_semantics() -> None:
+    """A full finite radar file keeps the historical all-other-aircraft fraction."""
+    n = 4
+    teams = jnp.array([0, 1, 1, 1], dtype=jnp.int32)
+    env = make_bvr_env(
+        n_agents=n,
+        per_agent_team=teams,
+        max_radar_tracks=8,
+        radar_range=100.0,
+        radar_horizontal_angle=jnp.pi,
+        radar_vertical_angle=0.5 * jnp.pi,
+    )
+    agent_state, map_state, bvr_state = make_bvr_state(
+        env,
+        x=[10.0, 20.0, 21.0, 22.0],
+        y=[10.0] * n,
+        z=[5.0] * n,
+        heading=[0.0, jnp.pi, jnp.pi, jnp.pi],
+    )
+    ids = bvr_state["radar_track_ids"].at[0, :3].set(jnp.array([1, 2, 3]))
+    quality = bvr_state["radar_track"].at[0, :3].set(1.0)
+    bvr_state = {**bvr_state, "radar_track_ids": ids, "radar_track": quality}
+    keys = jax.random.split(jax.random.PRNGKey(0), n)
+    obs = env._build_observations((agent_state, map_state, bvr_state), keys)
+    row_width = 8 + env._num_agent_types
+    bvr_ego_start = env.max_agent_in_vec_obs * row_width + env.obs_var_ego_count
+    np.testing.assert_allclose(
+        np.asarray(obs[0, bvr_ego_start + 2]),
+        np.asarray(1.0),
+        rtol=2e-5,
+        atol=2e-7,
+    )
