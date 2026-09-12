@@ -1,0 +1,213 @@
+name: Deep AeroJAX behavioral rollout validation
+
+on:
+  push:
+    branches: [scale-100v100-locality]
+  workflow_dispatch:
+
+env:
+  JAX_PLATFORM_NAME: cpu
+  JAX_PLATFORMS: cpu
+  XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  targeted-behavior:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install AeroJAX
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Re-run behavior-heavy unit coverage
+        run: >-
+          python -m pytest -q --tb=short
+          tests/test_wvr_sensors_rewards.py
+          tests/test_wvr_combat_geometry.py
+          tests/test_bvr_sensors_tracking.py
+          tests/test_bvr_observations_rewards.py
+          tests/test_bvr_missile_lifecycle.py
+          tests/test_bvr_missile_physics.py
+          tests/test_bvr_ctf_env.py
+          tests/test_waypoint_env.py
+          tests/test_locality_scaling.py
+
+  stochastic-rollouts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install AeroJAX
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Multi-seed stochastic rollouts for every registered scenario
+        run: |
+          python - <<'PY'
+          import jax
+          import jax.numpy as jnp
+          import numpy as np
+          from aerojax import list_scenarios, make_scenario
+
+          def finite_tree(tree, label):
+              for leaf in jax.tree_util.tree_leaves(tree):
+                  arr = np.asarray(leaf)
+                  if np.issubdtype(arr.dtype, np.floating):
+                      assert np.isfinite(arr).all(), (label, arr.shape)
+
+          def validate_state(env, state, previous_alive, label):
+              agents = state[0]
+              alive = np.asarray(agents["alive"])
+              health = np.asarray(agents["health"])
+              assert np.logical_or(np.isclose(alive, 0.0), np.isclose(alive, 1.0)).all(), label
+              assert (health >= -1e-6).all(), (label, health.min())
+              if hasattr(env, "_per_agent_max_health"):
+                  max_health = np.asarray(env._per_agent_max_health)
+                  assert (health <= max_health + 1e-5).all(), (label, health.max(), max_health.max())
+              if previous_alive is not None:
+                  assert (alive <= previous_alive + 1e-6).all(), (label, "dead aircraft revived")
+              if len(state) >= 3 and isinstance(state[2], dict) and "radar_track" in state[2]:
+                  bvr = state[2]
+                  radar = np.asarray(bvr["radar_track"])
+                  assert (radar >= -1e-6).all() and (radar <= 1.0 + 1e-6).all(), label
+                  alive_m = np.asarray(bvr["missile_alive"]).astype(bool)
+                  spent_m = np.asarray(bvr["missile_spent"]).astype(bool)
+                  assert np.logical_not(alive_m & np.logical_not(spent_m)).all(), label
+                  targets = np.asarray(bvr["missile_target"])
+                  if alive_m.any():
+                      assert ((targets[alive_m] >= 0) & (targets[alive_m] < env.n_agents)).all(), label
+                  if "missile_age" in bvr:
+                      assert (np.asarray(bvr["missile_age"]) >= -1e-6).all(), label
+              if len(state) >= 4 and isinstance(state[3], dict) and "capture_progress" in state[3]:
+                  progress = float(np.asarray(state[3]["capture_progress"]))
+                  assert progress >= -1e-6, (label, progress)
+              finite_tree(state, label)
+              return alive
+
+          names = list_scenarios()
+          print("scenarios", len(names))
+          for sidx, name in enumerate(names):
+              env = make_scenario(name, use_stochastic_obs=True, use_stochastic_comm=True)
+              reset = jax.jit(env.reset)
+              step = jax.jit(env.step)
+              low = jnp.asarray(env.action_spec.low, dtype=jnp.float32)
+              high = jnp.asarray(env.action_spec.high, dtype=jnp.float32)
+              total_deaths = 0
+              total_shots = 0
+              total_reward_abs = 0.0
+              for seed_offset in range(3):
+                  seed = 10000 + 101 * sidx + seed_offset
+                  key = jax.random.PRNGKey(seed)
+                  key, reset_key = jax.random.split(key)
+                  obs, state = reset(reset_key)
+                  jax.block_until_ready((obs, state))
+                  assert obs.shape == (env.n_agents, env.observation_space.shape[0])
+                  previous_alive = validate_state(env, state, None, f"{name}/seed{seed_offset}/reset")
+                  initial_xyz = np.stack(
+                      [np.asarray(state[0]["x"]), np.asarray(state[0]["y"]), np.asarray(state[0]["z"])],
+                      axis=1,
+                  )
+                  moved = False
+                  for t in range(16):
+                      key, action_key, env_key = jax.random.split(key, 3)
+                      action = jax.random.uniform(
+                          action_key,
+                          (env.n_agents, env.action_spec.size),
+                          minval=low,
+                          maxval=high,
+                      ).astype(jnp.float32)
+                      obs, next_state, reward, dones, episode_done = step(state, action, env_key)
+                      jax.block_until_ready((obs, next_state, reward, dones, episode_done))
+                      assert obs.shape == (env.n_agents, env.observation_space.shape[0])
+                      assert reward.shape == (env.n_agents,)
+                      assert dones.shape == (env.n_agents,)
+                      assert np.asarray(episode_done).shape == ()
+                      assert np.isfinite(np.asarray(obs)).all(), (name, seed_offset, t, "obs")
+                      assert np.isfinite(np.asarray(reward)).all(), (name, seed_offset, t, "reward")
+                      availability = np.asarray(env.action_availability(next_state))
+                      assert availability.shape == (env.n_agents, env.action_spec.size)
+                      alive = validate_state(env, next_state, previous_alive, f"{name}/seed{seed_offset}/t{t}")
+                      total_deaths += int(np.sum(previous_alive > alive))
+                      total_reward_abs += float(np.abs(np.asarray(reward)).sum())
+                      if len(next_state) >= 3 and isinstance(next_state[2], dict) and "missile_spent" in next_state[2]:
+                          total_shots = max(total_shots, int(np.asarray(next_state[2]["missile_spent"]).sum()))
+                      xyz = np.stack(
+                          [np.asarray(next_state[0]["x"]), np.asarray(next_state[0]["y"]), np.asarray(next_state[0]["z"])],
+                          axis=1,
+                      )
+                      moved = moved or bool(np.any(np.linalg.norm(xyz - initial_xyz, axis=1) > 1e-4))
+                      state = next_state
+                      previous_alive = alive
+                      if bool(np.asarray(episode_done)):
+                          break
+                  assert moved, (name, seed_offset, "physics produced no motion")
+              print(
+                  f"PASS {name}: N={env.n_agents} obs={env.observation_space.shape[0]} "
+                  f"deaths={total_deaths} shots_max={total_shots} |reward|={total_reward_abs:.3f}"
+              )
+          PY
+
+  large-scale-multistep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install AeroJAX
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Exercise large scenarios for sustained JIT stepping
+        run: |
+          python - <<'PY'
+          import jax
+          import jax.numpy as jnp
+          import numpy as np
+          from aerojax import make_scenario
+
+          names = (
+              "wvr_32_vs_32", "wvr_100_vs_100",
+              "bvr_32_vs_32", "bvr_100_vs_100",
+              "bvr_ctf_32_vs_32", "bvr_ctf_100_vs_100",
+              "waypoint_64_agent", "waypoint_200_agent",
+          )
+          for i, name in enumerate(names):
+              env = make_scenario(name, use_stochastic_obs=False, use_stochastic_comm=False)
+              reset = jax.jit(env.reset)
+              step = jax.jit(env.step)
+              key = jax.random.PRNGKey(3000 + i)
+              obs, state = reset(key)
+              jax.block_until_ready((obs, state))
+              initial = np.stack([np.asarray(state[0][k]) for k in ("x", "y", "z")], axis=1)
+              max_displacement = 0.0
+              for t in range(32):
+                  key, akey, ekey = jax.random.split(key, 3)
+                  # Moderate controls avoid making this merely an out-of-bounds stress test.
+                  action = 0.45 * jax.random.uniform(
+                      akey, (env.n_agents, env.action_spec.size), minval=-1.0, maxval=1.0
+                  )
+                  obs, state, reward, dones, done = step(state, action, ekey)
+                  jax.block_until_ready((obs, state, reward, dones, done))
+                  assert np.isfinite(np.asarray(obs)).all()
+                  assert np.isfinite(np.asarray(reward)).all()
+                  current = np.stack([np.asarray(state[0][k]) for k in ("x", "y", "z")], axis=1)
+                  max_displacement = max(max_displacement, float(np.linalg.norm(current - initial, axis=1).max()))
+                  if bool(np.asarray(done)):
+                      break
+              assert max_displacement > 0.01, (name, max_displacement)
+              print(f"PASS sustained {name}: N={env.n_agents}, displacement={max_displacement:.3f}")
+          PY
