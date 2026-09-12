@@ -125,7 +125,6 @@ class AeroJAXBVR(AeroJAXBase):
         self._within_team_rank = jnp.where(self._per_agent_team == 0, team0_rank, team1_rank)
         self._enemy_matrix = self._per_agent_team[:, None] != self._per_agent_team[None, :]
         self._enemy_matrix_f32 = self._enemy_matrix.astype(jnp.float32)
-        self._missile_owner_matrix = self._missile_owner[:, None] == self._agent_indices[None, :]
 
         # Observation layout: aircraft rows, ego aircraft state, BVR ego cues,
         # nearest inbound missile rows, then optional obstacle-map tails.
@@ -231,8 +230,12 @@ class AeroJAXBVR(AeroJAXBase):
     ) -> tuple[jax.Array, jax.Array]:
         """Return launch-valid target pairs and their squared ranges."""
         if geometry is None:
-            geometry = _pairwise_agent_geometry(agent_states)
-        dist_sq = geometry["dist_sq"]
+            dx = agent_states["x"][:, None] - agent_states["x"][None, :]
+            dy = agent_states["y"][:, None] - agent_states["y"][None, :]
+            dz = agent_states["z"][:, None] - agent_states["z"][None, :]
+            dist_sq = dx * dx + dy * dy + dz * dz
+        else:
+            dist_sq = geometry["dist_sq"]
         alive = agent_states["alive"]
         valid = (
             self._enemy_matrix
@@ -300,7 +303,7 @@ class AeroJAXBVR(AeroJAXBase):
         """
         agent_states, _, bvr_state = states[0], states[1], states[2]
         radar_track = bvr_state["radar_track"]
-        _, has_target, _ = self._select_auto_targets(agent_states, radar_track)
+        has_target = self._has_auto_target(agent_states, radar_track)
         can_launch = self._can_launch(agent_states, self._spent_by_owner(bvr_state), has_target)
         available = jnp.ones((self.n_agents, self.action_dim), dtype=jnp.bool_)
         return available.at[:, self.action_spec.slot("fire")].set(can_launch)
@@ -551,10 +554,7 @@ class AeroJAXBVR(AeroJAXBase):
         # Fire decisions use pre-movement radar tracks so actions correspond to the
         # observation that produced them. Aircraft and missiles move after launch.
         radar_track_pre = bvr_state["radar_track"]
-        pre_geometry = _pairwise_agent_geometry(agent_states)
-        target_for_agent, has_target, _ = self._select_auto_targets(
-            agent_states, radar_track_pre, pre_geometry
-        )
+        target_for_agent, has_target, _ = self._select_auto_targets(agent_states, radar_track_pre)
         bvr_state, launch_count_by_agent = self._launch_missiles(
             agent_states, bvr_state, actions, target_for_agent, has_target
         )
@@ -1040,14 +1040,8 @@ class AeroJAXBVR(AeroJAXBase):
         aircraft_rows, ego_attitude = self._build_aircraft_observation_rows(
             agent_states, seen, sorted_indices, agent_id
         )
-        target_for_agent, has_target, _ = self._select_auto_targets(
-            agent_states, bvr_state["radar_track"]
-        )
-        del target_for_agent
-        spent_by_owner = jnp.sum(
-            jnp.where(bvr_state["missile_spent"], 1.0, 0.0)[:, None] * self._missile_owner_matrix,
-            axis=0,
-        )
+        has_target = self._has_auto_target(agent_states, bvr_state["radar_track"])
+        spent_by_owner = self._spent_by_owner(bvr_state)
         ammo_frac = (self.missiles_per_agent - spent_by_owner[agent_id]) / jnp.maximum(
             self.missiles_per_agent, 1
         )
