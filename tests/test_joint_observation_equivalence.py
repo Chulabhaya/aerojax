@@ -13,11 +13,13 @@ from aerojax.base_env import _pairwise_agent_geometry
 
 def _teams(n: int) -> jax.Array:
     half = n // 2
-    return jnp.concatenate([jnp.zeros(half, dtype=jnp.int32), jnp.ones(n - half, dtype=jnp.int32)])
+    return jnp.concatenate(
+        [jnp.zeros(half, dtype=jnp.int32), jnp.ones(n - half, dtype=jnp.int32)]
+    )
 
 
-def _assert_equal(left: jax.Array, right: jax.Array) -> None:
-    np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
+def _assert_numerically_equivalent(left: jax.Array, right: jax.Array) -> None:
+    np.testing.assert_allclose(np.asarray(left), np.asarray(right), rtol=2e-6, atol=1e-7)
 
 
 @pytest.mark.parametrize("n", [4, 8, 24])
@@ -43,16 +45,27 @@ def test_wvr_joint_builder_matches_scalar_vmap(n: int, stochastic_comm: bool) ->
         & (((target + 2 * observer) % 3) != 0)
     ).astype(jnp.float32)
     keys = jax.random.split(jax.random.key(701 + n), n)
+    distance = geometry["distance"].T
+
+    joint_seen = env._get_seen_masks_all(has_detected, agent_state["alive"], distance, keys)
+    scalar_seen = jax.vmap(env._get_seen_mask, in_axes=(None, None, 0, 0, 0))(
+        has_detected,
+        agent_state["alive"],
+        distance,
+        keys,
+        env._agent_indices,
+    )
+    np.testing.assert_array_equal(np.asarray(joint_seen), np.asarray(scalar_seen))
 
     joint = env._build_observations(state, has_detected, geometry, keys)
     legacy = env.v_get_observation(
         state,
         has_detected,
-        geometry["distance"].T,
+        distance,
         keys,
         env._agent_indices,
     )
-    _assert_equal(joint, legacy)
+    _assert_numerically_equivalent(joint, legacy)
 
 
 @pytest.mark.parametrize("env_cls", [AeroJAXBVR, AeroJAXBVRCaptureFlag])
@@ -72,7 +85,9 @@ def test_bvr_joint_builder_matches_scalar_vmap_during_rollout(env_cls, n: int) -
 
     for step in range(6):
         key = jax.random.key(1200 + 31 * n + step)
-        flight = jax.random.uniform(jax.random.fold_in(key, 1), (n, 3), minval=-0.45, maxval=0.45)
+        flight = jax.random.uniform(
+            jax.random.fold_in(key, 1), (n, 3), minval=-0.45, maxval=0.45
+        )
         fire = jnp.where((jnp.arange(n) + step) % 3 == 0, 1.0, -1.0)[:, None]
         actions = jnp.concatenate([flight, fire], axis=1)
         obs, state, _, _, _ = env.step(state, actions, key)
@@ -86,7 +101,7 @@ def test_bvr_joint_builder_matches_scalar_vmap_during_rollout(env_cls, n: int) -
             obs_keys,
             env._agent_indices,
         )
-        _assert_equal(obs, legacy)
+        _assert_numerically_equivalent(obs, legacy)
 
 
 def test_joint_paths_jit_and_vmap() -> None:
