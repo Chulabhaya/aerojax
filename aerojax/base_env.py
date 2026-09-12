@@ -802,6 +802,11 @@ class AeroJAXBase(ABC):
             alive * angle_of_attack_next + (1.0 - alive) * state["angle_of_attack"]
         )
         throttle_cmd = alive * throttle_cmd + (1.0 - alive) * throttle_prev
+        # Every dynamic/display field is absorbing once an aircraft is dead.
+        pitch_angle = alive * pitch_angle + (1.0 - alive) * state["pitch"]
+        aileron_cmd = alive * aileron_cmd + (1.0 - alive) * state["ail_cmd"]
+        elevator_cmd = alive * elevator_cmd + (1.0 - alive) * state["ele_cmd"]
+        load_factor = alive * load_factor + (1.0 - alive) * state["n"]
         # Freeze the velocity vector too, mirroring the learned model, so a dead
         # aircraft's frozen position and reported velocity stay consistent.
         vx_ms = alive * vx_ms + (1.0 - alive) * state["vx"]
