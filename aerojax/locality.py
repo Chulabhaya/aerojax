@@ -13,7 +13,9 @@ import jax
 import jax.numpy as jnp
 
 
-def block_target_ids(n_agents: int, block_index: jax.Array, block_size: int) -> tuple[jax.Array, jax.Array]:
+def block_target_ids(
+    n_agents: int, block_index: jax.Array, block_size: int
+) -> tuple[jax.Array, jax.Array]:
     """Return safe target indices and a validity mask for one fixed-width block."""
     raw = block_index * block_size + jnp.arange(block_size, dtype=jnp.int32)
     valid = raw < n_agents
@@ -110,7 +112,7 @@ def observer_target_geometry(
     }
 
 
-def _merge_nearest(
+def merge_nearest(
     ids: jax.Array,
     dist_sq: jax.Array,
     valid: jax.Array,
@@ -153,7 +155,7 @@ def select_nearest_from_ids(
     empty_ids = jnp.full((n, capacity), -1, dtype=jnp.int32)
     empty_dist = jnp.full((n, capacity), jnp.inf, dtype=jnp.float32)
     empty_valid = jnp.zeros((n, capacity), dtype=bool)
-    return _merge_nearest(
+    return merge_nearest(
         empty_ids,
         empty_dist,
         empty_valid,
@@ -230,7 +232,7 @@ def tiled_nearest_agents(
                 candidate = candidate & (random_values <= p)
         new_ids = jnp.broadcast_to(ids[None, :], (n, block_size))
         new_dist = geometry["dist_sq"]
-        return _merge_nearest(*carry, new_ids, new_dist, candidate, capacity)
+        return merge_nearest(*carry, new_ids, new_dist, candidate, capacity)
 
     return jax.lax.fori_loop(0, n_blocks, body, init)
 
@@ -259,8 +261,7 @@ def tiled_collision_mask(
             & (ids[None, :] != observers)
         )
         hit = (
-            (geometry["dx"] * geometry["dx"] + geometry["dy"] * geometry["dy"]
-             < collision_range_sq)
+            (geometry["dx"] * geometry["dx"] + geometry["dy"] * geometry["dy"] < collision_range_sq)
             & (jnp.abs(geometry["dz"]) < collision_altitude)
             & pair_valid
         )
@@ -311,7 +312,7 @@ def compose_local_slots(
     selected_ids = jnp.where(selected_valid, selected_ids, -1)
 
     out_ids = jnp.concatenate([ego_ids[:, None], selected_ids], axis=1)[:, :total_slots]
-    out_valid = jnp.concatenate(
-        [jnp.ones((n, 1), dtype=bool), selected_valid], axis=1
-    )[:, :total_slots]
+    out_valid = jnp.concatenate([jnp.ones((n, 1), dtype=bool), selected_valid], axis=1)[
+        :, :total_slots
+    ]
     return out_ids.astype(jnp.int32), out_valid

@@ -17,6 +17,7 @@ import jax.numpy as jnp
 from aerojax.action_spec import ActionSpec
 from aerojax.builtin_maps import get_builtin_maps
 from aerojax.jax_utils import Box
+from aerojax.locality import observer_target_geometry
 
 # Shared geometry helpers.
 
@@ -143,7 +144,10 @@ class AeroJAXBase(ABC):
         reward_collision_agent=0,
         reward_collision_obstacle=0,
         divide_reward_by_team_size=True,
-        max_agent_in_vec_obs: int = 15,
+        max_agent_in_vec_obs: int | None = None,
+        local_aircraft_capacity: int = 8,
+        local_track_capacity: int = 8,
+        interaction_tile_size: int = 32,
         max_episode_length: int = 1000,
         episode_ends_one_team_dead: bool = True,
         heuristic_model_team0: bool = False,
@@ -197,7 +201,14 @@ class AeroJAXBase(ABC):
             divide_reward_by_team_size: Normalize team event counts by each team's initial
                 roster size. Shared team reward magnitudes therefore stay comparable as N
                 changes. Defaults to True.
-            max_agent_in_vec_obs: Maximum agents in observation vector. Defaults to 15.
+            max_agent_in_vec_obs: Optional legacy total aircraft-row capacity, including ego.
+                If omitted, observations use ego plus ``local_aircraft_capacity`` other aircraft.
+            local_aircraft_capacity: Maximum other-aircraft contacts exposed to one agent.
+                Defaults to 8 for every scenario scale.
+            local_track_capacity: Fixed per-aircraft WVR lock/contact memory capacity.
+                Defaults to 8.
+            interaction_tile_size: Internal target-block width for exact tiled interactions.
+                This affects implementation memory only, not environment semantics.
             max_episode_length: Maximum timesteps per episode. Defaults to 1000.
             episode_ends_one_team_dead: End episode when one team eliminated. Defaults to True.
             heuristic_model_team0: Use heuristic physics for team 0. Defaults to False.
@@ -206,7 +217,16 @@ class AeroJAXBase(ABC):
         """
         # Basic environment parameters.
         self.n_agents = n_agents
-        self.max_agent_in_vec_obs = min(self.n_agents, max_agent_in_vec_obs)
+        self.local_aircraft_capacity = max(int(local_aircraft_capacity), 0)
+        if max_agent_in_vec_obs is None:
+            self.max_agent_in_vec_obs = min(self.n_agents, self.local_aircraft_capacity + 1)
+        else:
+            # Preserve the historical explicit override for custom callers/tests: the
+            # legacy value counts ego. Built-ins intentionally use the unified local cap.
+            self.max_agent_in_vec_obs = min(self.n_agents, max(int(max_agent_in_vec_obs), 1))
+            self.local_aircraft_capacity = max(self.max_agent_in_vec_obs - 1, 0)
+        self.local_track_capacity = max(int(local_track_capacity), 1)
+        self.interaction_tile_size = max(int(interaction_tile_size), 1)
         # AeroJAX tasks are episodic, not continual: every environment must have a
         # finite horizon so episodes always terminate for bootstrapping and returns.
         if max_episode_length is None:
@@ -807,7 +827,10 @@ class AeroJAXBase(ABC):
             "health": state["health"],
             "alive": alive,
             "type": state["type"],
+            "tracked_ids": state["tracked_ids"],
             "tracked": state["tracked"],
+            "contact_ids": state["contact_ids"],
+            "contact_valid": state["contact_valid"],
             "ail_cmd": aileron_cmd,
             "ele_cmd": elevator_cmd,
             "thr_cmd": throttle_cmd,
@@ -1209,7 +1232,10 @@ class AeroJAXBase(ABC):
             "health": state["health"],
             "alive": alive,
             "type": state["type"],
+            "tracked_ids": state["tracked_ids"],
             "tracked": state["tracked"],
+            "contact_ids": state["contact_ids"],
+            "contact_valid": state["contact_valid"],
             "ail_cmd": aileron_cmd,
             "ele_cmd": elevator_cmd,
             "thr_cmd": throttle_cmd,
@@ -1277,6 +1303,71 @@ class AeroJAXBase(ABC):
             team0_next,
             team1_next,
         )
+
+    def _build_selected_aircraft_observation_rows(
+        self,
+        agent_states: dict,
+        selected_indices: jax.Array,
+        selected_valid: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        """Build fixed local aircraft rows without materializing pairwise geometry.
+
+        ``selected_indices`` is observer-major and must put ego in column zero.  Every
+        later column is a bounded local contact.  The row encoding is intentionally the
+        same as the historical observation schema so MAPX and existing policies only
+        see the deliberate change in which contacts are exposed.
+        """
+        safe = jnp.clip(selected_indices, 0, max(self.n_agents - 1, 0))
+        geometry = observer_target_geometry(agent_states, safe, selected_valid)
+        seen = selected_valid.astype(jnp.float32)
+        same_team = (self._per_agent_team[:, None] == self._per_agent_team[safe]).astype(
+            jnp.float32
+        )
+
+        rel_heading = _wrap_pi(agent_states["heading"][safe] - agent_states["heading"][:, None])
+        rel_v = agent_states["v"][safe] - agent_states["v"][:, None]
+        body_x = geometry["body_x"].at[:, 0].set(agent_states["x"])
+        body_y = geometry["body_y"].at[:, 0].set(agent_states["y"])
+        body_z = geometry["body_z"].at[:, 0].set(agent_states["z"])
+        rel_heading = rel_heading.at[:, 0].set(agent_states["heading"])
+        rel_v = rel_v.at[:, 0].set(agent_states["v"])
+
+        health = agent_states["health"][safe]
+        max_health = self._per_agent_max_health[safe]
+        types = self._agent_type_one_hot[safe]
+        speed_denominator = jnp.maximum(self.v_max - self.v_min, 1e-6)
+        speed_values = seen * rel_v / speed_denominator
+        speed_values = speed_values.at[:, 0].set(
+            seen[:, 0] * (rel_v[:, 0] - self.v_min) / speed_denominator
+        )
+
+        aircraft_rows = jnp.concatenate(
+            [
+                seen[..., None],
+                (seen * same_team)[..., None],
+                (seen * body_x)[..., None] / self.limits[0],
+                (seen * body_y)[..., None] / self.limits[1],
+                (seen * body_z)[..., None] / self.limits[2],
+                (seen * rel_heading / jnp.pi)[..., None],
+                speed_values[..., None],
+                (seen * health)[..., None] / jnp.maximum(max_health[..., None], 1e-6),
+                seen[..., None] * types,
+            ],
+            axis=2,
+        ).reshape(self.n_agents, -1)
+        ego_attitude = jnp.stack(
+            [
+                (agent_states["angle_of_attack"] - self.angle_of_attack_min)
+                / (self.angle_of_attack_max - self.angle_of_attack_min),
+                (agent_states["flight_path_angle"] - self.flight_path_angle_min)
+                / (self.flight_path_angle_max - self.flight_path_angle_min),
+                (agent_states["pitch"] - self.pitch_angle_min)
+                / (self.pitch_angle_max - self.pitch_angle_min),
+                (agent_states["roll"] - self.roll_min) / (self.roll_max - self.roll_min),
+            ],
+            axis=1,
+        ).astype(jnp.float32)
+        return aircraft_rows, ego_attitude
 
     def _build_aircraft_observation_rows_all(
         self,
@@ -1589,7 +1680,16 @@ class AeroJAXBase(ABC):
             "health": self._per_agent_max_health.astype(jnp.float32),
             "alive": jnp.ones((self.n_agents,), dtype=jnp.float32),
             "type": self._per_agent_type,
-            "tracked": jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32),
+            "tracked_ids": jnp.full(
+                (self.n_agents, self.local_track_capacity), -1, dtype=jnp.int32
+            ),
+            "tracked": jnp.zeros((self.n_agents, self.local_track_capacity), dtype=jnp.float32),
+            "contact_ids": jnp.full(
+                (self.n_agents, max(self.local_aircraft_capacity, 1)), -1, dtype=jnp.int32
+            ),
+            "contact_valid": jnp.zeros(
+                (self.n_agents, max(self.local_aircraft_capacity, 1)), dtype=jnp.bool_
+            ),
         }
         if self.debug_reward:
             agent_state["reward_game_won"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)

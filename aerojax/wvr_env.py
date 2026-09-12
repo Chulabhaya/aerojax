@@ -4,7 +4,16 @@ import jax
 import jax.numpy as jnp
 
 from aerojax.action_spec import ActionBlock, ActionSpec
-from aerojax.base_env import AeroJAXBase, _pairwise_agent_geometry, _wrap_pi
+from aerojax.base_env import AeroJAXBase, _wrap_pi
+from aerojax.locality import (
+    block_target_ids,
+    compose_local_slots,
+    merge_nearest,
+    observer_target_geometry,
+    select_nearest_from_ids,
+    tiled_collision_mask,
+    tiled_nearest_agents,
+)
 
 
 class AeroJAXWVR(AeroJAXBase):
@@ -23,20 +32,14 @@ class AeroJAXWVR(AeroJAXBase):
         )
 
     def reset(self, key: jax.Array) -> tuple[jax.Array, tuple[dict, dict]]:
-        """Reset aircraft/map state and build initial direct-visibility observations."""
+        """Reset aircraft/map state and build the bounded local observation."""
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
         state = (agent_state, map_state)
-        geometry = _pairwise_agent_geometry(agent_state)
         if self.use_stochastic_comm:
             obs_keys = jax.random.split(key, self.n_agents)
         else:
             obs_keys = jnp.broadcast_to(key, (self.n_agents, 2))
-        obs = self._build_observations(
-            state,
-            jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32),
-            geometry,
-            obs_keys,
-        )
+        obs = self._build_local_observations(state, obs_keys)
         return obs, state
 
     def step(self, states: tuple[dict, dict], actions: jax.Array | int, key: jax.Array):
@@ -92,19 +95,15 @@ class AeroJAXWVR(AeroJAXBase):
         )
         alive = alive * (1 - out_of_bounds)
 
-        # Pairwise geometry is shared by collision, combat sensing, and observations.
-        geometry = _pairwise_agent_geometry(agent_states)
-        dx = geometry["dx"]
-        dy = geometry["dy"]
-        dz = geometry["dz"]
-        collided = (
-            (jnp.square(dx) + jnp.square(dy) < self.collision_range)
-            & (jnp.abs(dz) < self.collision_altitude)
-            & (alive[:, None] == 1)
-            & (alive[None, :] == 1)
-            & self._non_self_mask
+        # Collision checks remain exact across every aircraft pair, but target blocks
+        # are reduced immediately instead of materializing an N x N geometry cache.
+        collided = tiled_collision_mask(
+            agent_states,
+            alive,
+            collision_range_sq=self.collision_range,
+            collision_altitude=self.collision_altitude,
+            block_size=self.interaction_tile_size,
         )
-        collided = jnp.any(collided, axis=1)
         alive = alive * (1 - collided)
 
         # Check obstacle collisions.
@@ -118,77 +117,36 @@ class AeroJAXWVR(AeroJAXBase):
         hit_box = jnp.any(hit_box, axis=1).astype(jnp.float32)
         alive = alive * (1 - hit_box)
 
-        # Check visual detection and direct lock-on damage.
-        # Pairwise geometry follows the environment convention: rows are targets,
-        # columns are observers. That lets tracked[target, observer] accumulate
-        # directly without transposes or scatter updates. WVR uses this geometry for
-        # both broad visual awareness and the narrower direct-damage cone.
-        dist_3d = geometry["dist_sq"]
-        very_close = dist_3d < self.very_close_cone_depth
-        yaw_error = geometry["yaw_error"]
-        pitch_error = geometry["pitch_error"]
-
-        in_view_cone = (jnp.abs(yaw_error) <= self.cone_horizontal_angle / 2) & (
-            jnp.abs(pitch_error) <= self.cone_vertical_angle / 2
-        )
-        in_damage_cone = (jnp.abs(yaw_error) <= self.damage_cone_horizontal_angle / 2) & (
-            jnp.abs(pitch_error) <= self.damage_cone_vertical_angle / 2
-        )
-
-        # Normalize pairwise distances by the relevant sensor/weapon ranges.
-        distance_ratio_view = dist_3d / self.view_range_sq
-        distance_ratio_damage = dist_3d / self.damage_range_sq
-
+        # Discover every physical hostile in bounded target blocks.  The world scan is
+        # exact; only retained visual contacts and simultaneous WVR lock memory are
+        # finite-capacity resources.
+        sensing_state = {**agent_states, "alive": alive}
         if self.use_stochastic_obs:
-            # Probabilistic detection favors close targets and rejects out-of-cone targets.
-            # Out-of-cone targets receive a score above 1.0, so they always miss.
-            detection_probability = jnp.clip(distance_ratio_view, 0.0, 1.0) + (~in_view_cone) * 1.1
-            key, stochastic_detection_key = jax.random.split(key)
-            random_threshold = jax.random.uniform(
-                stochastic_detection_key, shape=detection_probability.shape
-            )
-            stochastic_detected = detection_probability < random_threshold
-            # Weapon-cone contacts are deterministic to keep lock-on behavior stable.
-            stochastic_detected = stochastic_detected | (
-                (distance_ratio_view <= 1.0) & in_damage_cone
-            )
+            key, detection_key = jax.random.split(key)
         else:
-            # Deterministic detection is a binary range-and-cone test.
-            stochastic_detected = (distance_ratio_view <= 1.0) & in_view_cone
-
-        # Build the hostile alive mask used by sensing and direct damage.
-        can_shoot_target = (distance_ratio_damage <= 1.0) & in_damage_cone
-        can_detect = (
-            (teams[:, None] != teams[None, :]) & (alive[:, None] == 1) & (alive[None, :] == 1)
+            detection_key = key
+        (
+            direct_ids,
+            direct_valid,
+            tracked_ids,
+            tracked,
+            enemies_detected_count,
+            detected_by_count,
+            damage_received_per_agent,
+            damage_dealt_to_enemies,
+        ) = self._scan_combat_interactions(
+            sensing_state,
+            agent_states["tracked_ids"],
+            agent_states["tracked"],
+            detection_key,
         )
-        has_detected = can_detect & (very_close | stochastic_detected)
 
-        # Direct damage requires both target detection and weapon-cone lock.
-        is_weapon_locked = can_detect & can_shoot_target & has_detected
-        is_weapon_locked = is_weapon_locked.astype(jnp.float32)
-
-        # Sustained lock accumulates tracking time; broken locks reset immediately.
-        tracked = jnp.where(is_weapon_locked, tracked + self.time_delta, 0.0)
-        # Damage ramps after the minimum lock time and saturates at max tracking time.
-        damage_multiplier = (
-            jnp.clip(tracked, self.min_tracking_time, self.max_tracking_time)
-            - self.min_tracking_time
-        )
-        damage_received_per_agent = jnp.sum(damage_multiplier, axis=1)
-
-        # Apply lock-on damage and natural healing before clipping.
-        has_detected = has_detected.astype(jnp.float32)
-        detected_by_count = jnp.sum(has_detected, axis=1)  # How many enemies see me
         health = (
             agent_states["health"]
             - damage_received_per_agent * self.damage_per_second * self.time_delta
             + self.healing_per_second * self.time_delta
         ) * alive
         health = jnp.clip(health, 0, self._per_agent_max_health)
-
-        # Aggregate observer/target statistics for optional dense reward terms.
-        enemies_detected_count = jnp.sum(has_detected, axis=0)  # How many enemies I see
-        damage_dealt_to_enemies = jnp.sum(damage_multiplier, axis=0)
 
         alive = alive * (health > 0)
         alive_team0 = jnp.sum(alive * (teams == 0))
@@ -339,7 +297,10 @@ class AeroJAXWVR(AeroJAXBase):
             "health": health,
             "alive": alive,
             "type": agent_states["type"],
+            "tracked_ids": tracked_ids,
             "tracked": tracked,
+            "contact_ids": direct_ids,
+            "contact_valid": direct_valid,
             "ail_cmd": agent_states["ail_cmd"],
             "ele_cmd": agent_states["ele_cmd"],
             "thr_cmd": agent_states["thr_cmd"],
@@ -355,11 +316,191 @@ class AeroJAXWVR(AeroJAXBase):
             obs_keys = jax.random.split(key, num_agents)
         else:
             obs_keys = jnp.broadcast_to(key, (num_agents, 2))
-        obs = self._build_observations(next_states, has_detected, geometry, obs_keys)
+        obs = self._build_local_observations(next_states, obs_keys)
 
         dones = (1 - alive).astype(jnp.bool_)
 
         return obs, next_states, reward, dones, episode_done
+
+    def _scan_combat_interactions(
+        self,
+        agent_states: dict,
+        prev_track_ids: jax.Array,
+        prev_track: jax.Array,
+        rng: jax.Array,
+    ) -> tuple[jax.Array, ...]:
+        """Scan all WVR target pairs while retaining only bounded contact/lock files."""
+        n = self.n_agents
+        block = self.interaction_tile_size
+        n_blocks = (n + block - 1) // block
+        k_contact = max(self.local_aircraft_capacity, 1)
+        k_track = self.local_track_capacity
+        observer_ids = self._agent_indices[:, None]
+        teams = self._per_agent_team
+        alive = agent_states["alive"] > 0
+
+        direct_init = (
+            jnp.full((n, k_contact), -1, dtype=jnp.int32),
+            jnp.full((n, k_contact), jnp.inf, dtype=jnp.float32),
+            jnp.zeros((n, k_contact), dtype=bool),
+        )
+        lock_init = (
+            jnp.full((n, k_track), -1, dtype=jnp.int32),
+            jnp.full((n, k_track), jnp.inf, dtype=jnp.float32),
+            jnp.zeros((n, k_track), dtype=bool),
+            jnp.zeros((n, k_track), dtype=jnp.float32),
+        )
+        detected_by_init = jnp.zeros((n,), dtype=jnp.float32)
+        detected_count_init = jnp.zeros((n,), dtype=jnp.float32)
+
+        def body(i, carry):
+            direct, locks, detected_count, detected_by = carry
+            ids, valid_ids = block_target_ids(n, i, block)
+            geometry = observer_target_geometry(agent_states, ids, valid_ids)
+            dist_sq = geometry["dist_sq"]
+            target_team = teams[ids][None, :]
+            observer_team = teams[:, None]
+            pair_valid = (
+                valid_ids[None, :]
+                & alive[:, None]
+                & alive[ids][None, :]
+                & (target_team != observer_team)
+                & (ids[None, :] != observer_ids)
+            )
+            in_view_cone = (jnp.abs(geometry["yaw_error"]) <= self.cone_horizontal_angle / 2) & (
+                jnp.abs(geometry["pitch_error"]) <= self.cone_vertical_angle / 2
+            )
+            in_damage_cone = (
+                jnp.abs(geometry["yaw_error"]) <= self.damage_cone_horizontal_angle / 2
+            ) & (jnp.abs(geometry["pitch_error"]) <= self.damage_cone_vertical_angle / 2)
+            view_ratio = dist_sq / self.view_range_sq.T
+            damage_ratio = dist_sq / self.damage_range_sq.T
+            if self.use_stochastic_obs:
+                pair_ids = observer_ids * n + ids[None, :]
+                random_threshold = jax.vmap(
+                    lambda row: jax.vmap(
+                        lambda pair_id: jax.random.uniform(jax.random.fold_in(rng, pair_id), ())
+                    )(row)
+                )(pair_ids)
+                detected_gate = (
+                    jnp.clip(view_ratio, 0.0, 1.0) + (~in_view_cone) * 1.1
+                ) < random_threshold
+                detected_gate = detected_gate | ((view_ratio <= 1.0) & in_damage_cone)
+            else:
+                detected_gate = (view_ratio <= 1.0) & in_view_cone
+            detected = pair_valid & ((dist_sq < self.very_close_cone_depth) | detected_gate)
+            locked = detected & (damage_ratio <= 1.0) & in_damage_cone
+
+            detected_count = detected_count + jnp.sum(detected, axis=1).astype(jnp.float32)
+            detected_by = detected_by.at[ids].add(
+                jnp.sum(detected, axis=0).astype(jnp.float32) * valid_ids.astype(jnp.float32)
+            )
+
+            new_ids = jnp.broadcast_to(ids[None, :], (n, block))
+            direct = merge_nearest(*direct, new_ids, dist_sq, detected, k_contact)
+
+            previous_match = prev_track_ids[:, :, None] == ids[None, None, :]
+            previous_time = jnp.max(jnp.where(previous_match, prev_track[:, :, None], 0.0), axis=1)
+            candidate_time = jnp.where(locked, previous_time + self.time_delta, 0.0)
+            lock_ids, lock_dist, lock_valid, lock_time = locks
+            all_ids = jnp.concatenate([lock_ids, new_ids], axis=1)
+            all_dist = jnp.concatenate([lock_dist, dist_sq], axis=1)
+            all_valid = jnp.concatenate([lock_valid, locked], axis=1)
+            all_time = jnp.concatenate([lock_time, candidate_time], axis=1)
+            rank = jnp.where(all_valid, all_dist, jnp.inf)
+            order = jnp.argsort(rank, axis=1, stable=True)[:, :k_track]
+            lock_ids = jnp.take_along_axis(all_ids, order, axis=1)
+            lock_dist = jnp.take_along_axis(rank, order, axis=1)
+            lock_valid = jnp.take_along_axis(all_valid, order, axis=1)
+            lock_time = jnp.take_along_axis(all_time, order, axis=1)
+            lock_ids = jnp.where(lock_valid, lock_ids, -1).astype(jnp.int32)
+            lock_time = jnp.where(lock_valid, lock_time, 0.0)
+            return direct, (lock_ids, lock_dist, lock_valid, lock_time), detected_count, detected_by
+
+        direct, locks, detected_count, detected_by = jax.lax.fori_loop(
+            0,
+            n_blocks,
+            body,
+            (direct_init, lock_init, detected_count_init, detected_by_init),
+        )
+        direct_ids, _, direct_valid = direct
+        tracked_ids, _, tracked_valid, tracked = locks
+        damage_multiplier = jnp.where(
+            tracked_valid,
+            jnp.clip(tracked, self.min_tracking_time, self.max_tracking_time)
+            - self.min_tracking_time,
+            0.0,
+        )
+        safe_targets = jnp.clip(tracked_ids, 0, n - 1)
+        damage_received = (
+            jnp.zeros((n,), dtype=jnp.float32)
+            .at[safe_targets.reshape(-1)]
+            .add(damage_multiplier.reshape(-1))
+        )
+        damage_dealt = jnp.sum(damage_multiplier, axis=1)
+        return (
+            direct_ids,
+            direct_valid,
+            tracked_ids,
+            tracked,
+            detected_count,
+            detected_by,
+            damage_received,
+            damage_dealt,
+        )
+
+    def _build_local_observations(
+        self,
+        states: tuple[dict, dict],
+        obs_keys: jax.Array,
+    ) -> jax.Array:
+        """Build ego + eight-other-aircraft local observations with comm backfill."""
+        agent_states, map_state = states
+        k = max(self.local_aircraft_capacity, 1)
+        friend_ids, _, friend_valid = tiled_nearest_agents(
+            agent_states,
+            self._per_agent_team,
+            capacity=k,
+            block_size=self.interaction_tile_size,
+            relation="friendly",
+            max_range=self.max_communication_range,
+            rng_keys=obs_keys,
+            stochastic_range=self.use_stochastic_comm,
+        )
+        own_ids = agent_states["contact_ids"]
+        own_valid = agent_states["contact_valid"]
+        safe_friends = jnp.clip(friend_ids, 0, self.n_agents - 1)
+        shared_ids = agent_states["contact_ids"][safe_friends].reshape(self.n_agents, -1)
+        shared_valid = (
+            agent_states["contact_valid"][safe_friends] & friend_valid[:, :, None]
+        ).reshape(self.n_agents, -1)
+        hostile_ids, _, hostile_valid = select_nearest_from_ids(
+            agent_states,
+            jnp.concatenate([own_ids, shared_ids], axis=1),
+            jnp.concatenate([own_valid, shared_valid], axis=1),
+            k,
+        )
+        selected_ids, selected_valid = compose_local_slots(
+            self._agent_indices,
+            hostile_ids,
+            hostile_valid,
+            friend_ids,
+            friend_valid,
+            other_capacity=self.local_aircraft_capacity,
+            total_slots=self.max_agent_in_vec_obs,
+        )
+        rows, attitude = self._build_selected_aircraft_observation_rows(
+            agent_states, selected_ids, selected_valid
+        )
+        vector_obs = jnp.concatenate([rows, attitude], axis=1)
+        additional_obs = self._observation_tail(map_state)
+        if not additional_obs:
+            return vector_obs
+        tail = jnp.concatenate(additional_obs)
+        return jnp.concatenate(
+            [vector_obs, jnp.broadcast_to(tail[None, :], (self.n_agents, tail.shape[0]))],
+            axis=1,
+        )
 
     def _get_seen_masks_all(
         self,
@@ -574,46 +715,8 @@ class AeroJAXWVR(AeroJAXBase):
             return vector_obs
         return jnp.concatenate([vector_obs] + additional_obs)
 
-    def get_observation(self, states: tuple[dict, dict], has_detected, distance, rng, agent_id):
-        """Generate observation vector for a single agent.
-
-        Constructs the observation in the agent's body frame, including:
-            - Sorted list of detected agents (closest first, then by distance)
-            - Position, velocity, heading, health of detected agents
-            - Agent type one-hot encoding
-            - Ego-specific features (attitude angles, roll)
-            - Optional obstacle information
-
-        Args:
-            states: Tuple of (agent_states, map_state).
-            has_detected: Detection matrix of shape (n_agents, n_agents).
-            distance: Precomputed distances from this agent to every other agent.
-            rng: JAX random key for stochastic communication.
-            agent_id: Index of the agent to generate observation for.
-
-        Returns:
-            Observation vector of shape (obs_dim,) in agent's body frame.
-        """
-        agent_states, map_state = states
-        alive = agent_states["alive"]
-        _ = self._per_agent_team
-
-        seen = self._get_seen_mask(has_detected, alive, distance, rng, agent_id)
-
-        # Rank known aircraft with ego first, then nearest visible contacts.
-        # Unknown aircraft receive a far rank and are zeroed later by the seen mask.
-
-        ranking = jnp.where(seen, distance, self._far_distance)
-        # A tiny static tie-breaker makes equal-distance contacts deterministic.
-
-        ranking = jnp.where(self._agent_indices == agent_id, -1.0, ranking)
-        ranking = ranking + self._agent_indices.astype(jnp.float32) * jnp.finfo(jnp.float32).eps
-        # Keep only fixed observation slots; extra agents are dropped after sorting.
-
-        sorted_indices = jnp.argsort(ranking)[: self.max_agent_in_vec_obs]
-
-        aircraft_rows, ego_attitude = self._build_aircraft_observation_rows(
-            agent_states, seen, sorted_indices, agent_id
-        )
-        vector_obs = jnp.concatenate([aircraft_rows, ego_attitude])
-        return self._append_observation_tail(vector_obs, map_state)
+    def get_observation(self, states, has_detected, distance, rng, agent_id):
+        """Compatibility scalar observation builder using the finite local schema."""
+        del has_detected, distance
+        keys = jax.random.split(rng, self.n_agents)
+        return self._build_local_observations(states, keys)[agent_id]

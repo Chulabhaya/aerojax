@@ -12,8 +12,8 @@ import jax
 import jax.numpy as jnp
 
 from aerojax.action_spec import ActionBlock, ActionSpec
-from aerojax.base_env import _pairwise_agent_geometry
 from aerojax.bvr_env import AeroJAXBVR
+from aerojax.locality import tiled_collision_mask
 
 
 class AeroJAXBVRCaptureFlag(AeroJAXBVR):
@@ -34,6 +34,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         flag_zone_half_height: float = 12.0,
         capture_quorum_fraction: float = 0.5,
         capture_hold_time: float = 1.0,
+        capture_quorum_max: int = 8,
         reward_ctf_win: float = 10.0,
         reward_ctf_loss: float = 10.0,
         **kwargs,
@@ -110,9 +111,13 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         if capture_hold_time < 0.0:
             raise ValueError("capture_hold_time must be non-negative.")
         self.capture_quorum_fraction = float(capture_quorum_fraction)
+        if capture_quorum_max <= 0:
+            raise ValueError("capture_quorum_max must be positive.")
+        self.capture_quorum_max = int(capture_quorum_max)
         minimum_quorum = 1 if self.n_agents_team0 <= 1 else 2
         self.capture_quorum = min(
             self.n_agents_team0,
+            self.capture_quorum_max,
             max(
                 minimum_quorum,
                 int(jnp.ceil(self.n_agents_team0 * self.capture_quorum_fraction)),
@@ -247,14 +252,13 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         )
 
     def reset(self, key: jax.Array) -> tuple[jax.Array, tuple[dict, dict, dict, dict]]:
-        """Reset aircraft, BVR missile/radar state, and the CTF flag state."""
+        """Reset aircraft, finite BVR state, and the CTF flag state."""
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
         bvr_state = self._empty_bvr_state()
         ctf_state = self._empty_ctf_state(map_state["map_idx"])
         state = (agent_state, map_state, bvr_state, ctf_state)
         obs_key = jax.random.split(key, self.n_agents)
-        geometry = _pairwise_agent_geometry(agent_state)
-        obs = self._build_observations(state, geometry, obs_key)
+        obs = self._build_observations(state, obs_key)
         return obs, state
 
     def step(self, states: tuple[dict, dict, dict, dict], actions: jax.Array | int, key: jax.Array):
@@ -266,8 +270,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
 
         # Fire requests use pre-movement tracks, matching the observation that produced
         # the action. Capture is checked after aircraft movement but before missile kills.
-        radar_track_pre = bvr_state["radar_track"]
-        target_for_agent, has_target, _ = self._select_auto_targets(agent_states, radar_track_pre)
+        target_for_agent, has_target, _ = self._select_auto_targets(agent_states, bvr_state)
         bvr_state, launch_count_by_agent = self._launch_missiles(
             agent_states, bvr_state, actions, target_for_agent, has_target
         )
@@ -292,18 +295,13 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             | (z > self.limits[2])
         )
         alive = alive * (1 - out_of_bounds)
-        geometry = _pairwise_agent_geometry(agent_states)
-        dx = geometry["dx"]
-        dy = geometry["dy"]
-        dz = geometry["dz"]
-        collided = (
-            (jnp.square(dx) + jnp.square(dy) < self.collision_range)
-            & (jnp.abs(dz) < self.collision_altitude)
-            & (alive[:, None] == 1)
-            & (alive[None, :] == 1)
-            & self._non_self_mask
+        collided = tiled_collision_mask(
+            agent_states,
+            alive,
+            collision_range_sq=self.collision_range,
+            collision_altitude=self.collision_altitude,
+            block_size=self.interaction_tile_size,
         )
-        collided = jnp.any(collided, axis=1)
         alive = alive * (1 - collided)
         if self._maps_names != "empty":
             boxes = self._maps["boxes"][map_state["map_idx"]]
@@ -351,15 +349,14 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             "capture_progress": capture_progress,
         }
 
-        radar_track_next = self._compute_radar_track(
-            {**agent_states, "alive": alive}, radar_track_pre, geometry
+        bvr_state = self._update_radar_track_file(
+            {**pre_missile_agent_states, "alive": alive}, bvr_state
         )
         map_state = {
             "map_idx": map_state["map_idx"],
             "aux_rewards_factor": map_state["aux_rewards_factor"],
             "episode_length": map_state["episode_length"] + 1,
         }
-        bvr_state = {**bvr_state, "radar_track": radar_track_next}
 
         team0_eliminated = alive_team0 == 0
         time_limit_reached = map_state["episode_length"] >= self.max_episode_length
@@ -464,7 +461,10 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             "health": health,
             "alive": alive,
             "type": agent_states["type"],
-            "tracked": radar_track_next,
+            "tracked_ids": bvr_state["radar_track_ids"],
+            "tracked": bvr_state["radar_track"],
+            "contact_ids": agent_states["contact_ids"],
+            "contact_valid": agent_states["contact_valid"],
             "ail_cmd": agent_states["ail_cmd"],
             "ele_cmd": agent_states["ele_cmd"],
             "thr_cmd": agent_states["thr_cmd"],
@@ -472,20 +472,19 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         }
         next_states = (agent_states, map_state, bvr_state, ctf_state)
         obs_key = jax.random.split(key, num_agents)
-        obs = self._build_observations(next_states, geometry, obs_key)
+        obs = self._build_observations(next_states, obs_key)
         dones = (1 - alive).astype(jnp.bool_)
         return obs, next_states, reward, dones, episode_done
 
     def _build_observations(
         self,
         states: tuple[dict, dict, dict, dict],
-        geometry: dict[str, jax.Array],
         obs_keys: jax.Array,
     ) -> jax.Array:
-        """Build BVR observations jointly, then append the small CTF role tail."""
+        """Build finite BVR observations, then append the CTF role/objective tail."""
         agent_states, map_state, bvr_state, ctf_state = states
         bvr_obs = AeroJAXBVR._build_observations(
-            self, (agent_states, map_state, bvr_state), geometry, obs_keys
+            self, (agent_states, map_state, bvr_state), obs_keys
         )
         ctf_obs = jax.vmap(
             lambda agent_id: self._build_ctf_observation(

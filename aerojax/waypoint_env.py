@@ -11,6 +11,7 @@ import jax.numpy as jnp
 
 from aerojax.action_spec import ActionBlock, ActionSpec
 from aerojax.base_env import AeroJAXBase, _wrap_pi
+from aerojax.locality import compose_local_slots, tiled_collision_mask, tiled_nearest_agents
 
 
 class AeroJAXWaypoint(AeroJAXBase):
@@ -86,19 +87,13 @@ class AeroJAXWaypoint(AeroJAXBase):
         }
 
     def reset(self, key: jax.Array) -> tuple[jax.Array, tuple[dict, dict, dict]]:
-        """Reset aircraft, map, and waypoint state, then build observations."""
+        """Reset aircraft, map and waypoint state, then build bounded local observations."""
         key, waypoint_key = jax.random.split(key)
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
         waypoint_state = self._sample_waypoint_state(waypoint_key)
         state = (agent_state, map_state, waypoint_state)
         obs_keys = jax.random.split(key, self.n_agents)
-        obs = self.v_get_observation(
-            state,
-            jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32),
-            jnp.zeros((self.n_agents,), dtype=jnp.float32),
-            obs_keys,
-            self._agent_indices,
-        )
+        obs = self._build_observations(state, obs_keys)
         return obs, state
 
     def step(self, states: tuple[dict, dict, dict], actions: jax.Array, key: jax.Array):
@@ -130,17 +125,13 @@ class AeroJAXWaypoint(AeroJAXBase):
         )
         alive = alive * (1.0 - out_of_bounds.astype(jnp.float32))
 
-        dx = x[:, None] - x[None, :]
-        dy = y[:, None] - y[None, :]
-        dz = z[:, None] - z[None, :]
-        collided = (
-            (dx * dx + dy * dy < self.collision_range)
-            & (jnp.abs(dz) < self.collision_altitude)
-            & (alive[:, None] == 1)
-            & (alive[None, :] == 1)
-            & self._non_self_mask
+        collided = tiled_collision_mask(
+            agent_states,
+            alive,
+            collision_range_sq=self.collision_range,
+            collision_altitude=self.collision_altitude,
+            block_size=self.interaction_tile_size,
         )
-        collided = jnp.any(collided, axis=1)
         alive = alive * (1.0 - collided.astype(jnp.float32))
 
         if self._maps_names != "empty":
@@ -219,16 +210,50 @@ class AeroJAXWaypoint(AeroJAXBase):
         next_states = (agent_states, map_state, waypoint_state)
 
         obs_keys = jax.random.split(key, self.n_agents)
-        obs = self.v_get_observation(
-            next_states,
-            jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32),
-            entered_waypoint.astype(jnp.float32),
-            obs_keys,
-            self._agent_indices,
-        )
+        obs = self._build_observations(next_states, obs_keys)
         dones = (1.0 - alive).astype(jnp.bool_)
         episode_done = any_new_death | (map_state["episode_length"] >= self.max_episode_length)
         return obs, next_states, reward, dones, episode_done
+
+    def _build_observations(
+        self,
+        states: tuple[dict, dict, dict],
+        obs_keys: jax.Array,
+    ) -> jax.Array:
+        """Build ego + nearest communicating teammates for every aircraft jointly."""
+        agent_states, map_state, waypoint_state = states
+        k = max(self.local_aircraft_capacity, 1)
+        friend_ids, _, friend_valid = tiled_nearest_agents(
+            agent_states,
+            self._per_agent_team,
+            capacity=k,
+            block_size=self.interaction_tile_size,
+            relation="friendly",
+            max_range=self.max_communication_range,
+            rng_keys=obs_keys,
+            stochastic_range=self.use_stochastic_comm,
+        )
+        empty_ids = jnp.full_like(friend_ids, -1)
+        empty_valid = jnp.zeros_like(friend_valid)
+        selected_ids, selected_valid = compose_local_slots(
+            self._agent_indices,
+            empty_ids,
+            empty_valid,
+            friend_ids,
+            friend_valid,
+            other_capacity=self.local_aircraft_capacity,
+            total_slots=self.max_agent_in_vec_obs,
+        )
+        rows, attitude = self._build_selected_aircraft_observation_rows(
+            agent_states, selected_ids, selected_valid
+        )
+        vector = jnp.concatenate([rows, attitude], axis=1)
+        tail = jax.vmap(
+            lambda agent_id: jnp.concatenate(
+                self._observation_tail(agent_states, map_state, waypoint_state, agent_id)
+            )
+        )(self._agent_indices)
+        return jnp.concatenate([vector, tail], axis=1)
 
     def _observation_tail(
         self,
@@ -348,36 +373,10 @@ class AeroJAXWaypoint(AeroJAXBase):
     def get_observation(
         self, states: tuple[dict, dict, dict], sensor_state, auxiliary_state, rng, agent_id
     ):
-        """Generate one waypoint observation with aircraft rows and waypoint geometry."""
+        """Compatibility scalar accessor for the finite joint waypoint observation."""
         del sensor_state, auxiliary_state
-        agent_states, map_state, waypoint_state = states
-        distance = jnp.sqrt(
-            jnp.square(agent_states["x"][agent_id] - agent_states["x"])
-            + jnp.square(agent_states["y"][agent_id] - agent_states["y"])
-            + jnp.square(agent_states["z"][agent_id] - agent_states["z"])
-        )
-        alive = agent_states["alive"] == 1
-        in_comm_range = distance <= self.max_communication_range
-        if self.use_stochastic_comm:
-            safe_range = jnp.maximum(self.max_communication_range, 1e-6)
-            comm_probability = jnp.clip(1.0 - distance / safe_range, 0.0, 1.0)
-            comm_probability = jnp.where(self.max_communication_range > 0, comm_probability, 0.0)
-            communicate = jax.random.uniform(rng, shape=(self.n_agents,)) < comm_probability
-            seen = alive & in_comm_range & communicate
-        else:
-            seen = alive & in_comm_range
-        seen = seen.at[agent_id].set(alive[agent_id])
-        ranking = jnp.where(seen, distance, self._far_distance)
-        ranking = jnp.where(self._agent_indices == agent_id, -1.0, ranking)
-        ranking = ranking + self._agent_indices.astype(jnp.float32) * jnp.finfo(jnp.float32).eps
-        sorted_indices = jnp.argsort(ranking)[: self.max_agent_in_vec_obs]
-        aircraft_rows, ego_attitude = self._build_aircraft_observation_rows(
-            agent_states, seen, sorted_indices, agent_id
-        )
-        vector_obs = jnp.concatenate([aircraft_rows, ego_attitude])
-        return jnp.concatenate(
-            [vector_obs] + self._observation_tail(agent_states, map_state, waypoint_state, agent_id)
-        )
+        keys = jax.random.split(rng, self.n_agents)
+        return self._build_observations(states, keys)[agent_id]
 
     def get_render_data(self, states: tuple[dict, dict, dict]):
         """Return aircraft render metadata plus the active waypoint box."""
