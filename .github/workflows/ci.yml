@@ -72,7 +72,8 @@ jobs:
       - name: Collect pytest suite
         run: python -m pytest --collect-only -q
 
-  # Exact locality/capacity regressions stay in normal CI after one-shot scale stress is removed.
+  # Exact locality/capacity and behavior-oracle regressions stay in normal CI after
+  # one-shot large-scale stress workflows are removed.
   tests:
     name: Tests (${{ matrix.test_file }})
     runs-on: ubuntu-latest
@@ -87,6 +88,7 @@ jobs:
           - tests/test_physics.py
           - tests/test_physics_oracle.py
           - tests/test_heuristic_physics_behavior.py
+          - tests/test_behavioral_oracles.py
           - tests/test_wvr_core_env.py
           - tests/test_wvr_combat_geometry.py
           - tests/test_wvr_sensors_rewards.py
