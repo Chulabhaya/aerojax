@@ -25,32 +25,28 @@ jobs:
         run: |
           python - <<'PY'
           from pathlib import Path
-
           path = Path("aerojax/base_env.py")
           text = path.read_text()
-          old = '''        throttle_cmd = alive * throttle_cmd + (1.0 - alive) * throttle_prev
-        # Freeze the velocity vector too, mirroring the learned model, so a dead
-'''
-          new = '''        throttle_cmd = alive * throttle_cmd + (1.0 - alive) * throttle_prev
-        # Every dynamic/display field is absorbing once an aircraft is dead.  Position,
-        # velocity and primary attitude were already frozen above; keep the derived pitch,
-        # virtual control indicators and load factor frozen as well so scripted-opponent
-        # state cannot continue changing after death.
-        pitch_angle = alive * pitch_angle + (1.0 - alive) * state["pitch"]
-        aileron_cmd = alive * aileron_cmd + (1.0 - alive) * state["ail_cmd"]
-        elevator_cmd = alive * elevator_cmd + (1.0 - alive) * state["ele_cmd"]
-        load_factor = alive * load_factor + (1.0 - alive) * state["n"]
-        # Freeze the velocity vector too, mirroring the learned model, so a dead
-'''
+          old = "        throttle_cmd = alive * throttle_cmd + (1.0 - alive) * throttle_prev\n        # Freeze the velocity vector too, mirroring the learned model, so a dead\n"
+          insertion = (
+              "        throttle_cmd = alive * throttle_cmd + (1.0 - alive) * throttle_prev\n"
+              "        # Every dynamic/display field is absorbing once an aircraft is dead.\n"
+              "        pitch_angle = alive * pitch_angle + (1.0 - alive) * state[\"pitch\"]\n"
+              "        aileron_cmd = alive * aileron_cmd + (1.0 - alive) * state[\"ail_cmd\"]\n"
+              "        elevator_cmd = alive * elevator_cmd + (1.0 - alive) * state[\"ele_cmd\"]\n"
+              "        load_factor = alive * load_factor + (1.0 - alive) * state[\"n\"]\n"
+              "        # Freeze the velocity vector too, mirroring the learned model, so a dead\n"
+          )
+          marker = "Every dynamic/display field is absorbing once an aircraft is dead"
           if old in text:
-              path.write_text(text.replace(old, new, 1))
-          elif "Every dynamic/display field is absorbing once an aircraft is dead" not in text:
+              path.write_text(text.replace(old, insertion, 1))
+          elif marker not in text:
               raise SystemExit("heuristic freeze anchor not found")
           PY
           if ! git diff --quiet; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add aerojax/base_env.py tests/test_heuristic_physics_behavior.py
+            git add aerojax/base_env.py
             git commit -m "Freeze dead heuristic aircraft completely"
             git push
           fi
