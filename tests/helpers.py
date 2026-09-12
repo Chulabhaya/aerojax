@@ -31,6 +31,22 @@ def make_env(**kwargs) -> AeroJAXWVR:
     return AeroJAXWVR(**defaults)
 
 
+def _legacy_wvr_tracks_to_file(env: AeroJAXWVR, tracked) -> tuple[jax.Array, jax.Array]:
+    """Convert legacy ``tracked[target, observer]`` fixtures to finite track files."""
+    dense = np.asarray(tracked, dtype=np.float32)
+    n = dense.shape[0]
+    ids = np.full((n, env.local_track_capacity), -1, dtype=np.int32)
+    quality = np.zeros((n, env.local_track_capacity), dtype=np.float32)
+    for observer in range(n):
+        targets = np.flatnonzero(dense[:, observer] > 0.0)
+        count = min(targets.size, env.local_track_capacity)
+        if count:
+            selected = targets[:count]
+            ids[observer, :count] = selected
+            quality[observer, :count] = dense[selected, observer]
+    return jnp.asarray(ids), jnp.asarray(quality)
+
+
 def make_state(
     env: AeroJAXWVR,
     *,
@@ -81,12 +97,15 @@ def make_state(
         alive = jnp.ones((n,), dtype=jnp.float32)
     else:
         alive = jnp.asarray(alive, dtype=jnp.float32)
+
     if tracked is None:
-        tracked = jnp.zeros((n, n), dtype=jnp.float32)
+        tracked_ids = jnp.full((n, env.local_track_capacity), -1, dtype=jnp.int32)
+        tracked_file = jnp.zeros((n, env.local_track_capacity), dtype=jnp.float32)
     else:
-        tracked = jnp.asarray(tracked, dtype=jnp.float32)
+        tracked_ids, tracked_file = _legacy_wvr_tracks_to_file(env, tracked)
 
     vxy = speed * jnp.cos(flight_path_angle)
+    contact_width = max(env.local_aircraft_capacity, 1)
     agent_state = {
         "x": x,
         "y": y,
@@ -107,7 +126,10 @@ def make_state(
         "health": health,
         "alive": alive,
         "type": env._per_agent_type,
-        "tracked": tracked,
+        "tracked_ids": tracked_ids,
+        "tracked": tracked_file,
+        "contact_ids": jnp.full((n, contact_width), -1, dtype=jnp.int32),
+        "contact_valid": jnp.zeros((n, contact_width), dtype=jnp.bool_),
     }
     map_state = {
         "map_idx": jnp.int32(0),
