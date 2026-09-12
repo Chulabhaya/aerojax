@@ -158,7 +158,6 @@ class AeroJAXWVR(AeroJAXBase):
                 health,
             )
 
-        took_damage = (damage_taken > 0).astype(jnp.float32)
         dealt_damage = jnp.sum(damage, axis=0)
         alive_team0 = jnp.sum(alive * (teams == 0))
         alive_team1 = jnp.sum(alive * (teams == 1))
@@ -193,7 +192,9 @@ class AeroJAXWVR(AeroJAXBase):
             reward = reward + reward_collision_agent
             reward_info["reward_collision_agent"] = reward_collision_agent
         if self.reward_collision_obstacle != 0:
-            reward_collision_obstacle = self.reward_collision_obstacle * out_of_bounds.astype(jnp.float32)
+            reward_collision_obstacle = self.reward_collision_obstacle * out_of_bounds.astype(
+                jnp.float32
+            )
             reward = reward + reward_collision_obstacle
             reward_info["reward_collision_obstacle"] = reward_collision_obstacle
 
