@@ -1,0 +1,120 @@
+name: Stress large-scale reset spawns
+
+on:
+  push:
+    branches: [scale-100v100-locality]
+  workflow_dispatch:
+
+env:
+  JAX_PLATFORM_NAME: cpu
+  JAX_PLATFORMS: cpu
+  XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  reset-stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install AeroJAX
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Validate large-scale reset separation across 64 seeds
+        run: |
+          python - <<'PY'
+          import jax
+          import jax.numpy as jnp
+          import numpy as np
+
+          from aerojax import make_scenario
+          from aerojax.locality import tiled_collision_mask
+
+          scenarios = (
+              "wvr_32_vs_32",
+              "wvr_100_vs_100",
+              "bvr_32_vs_32",
+              "bvr_100_vs_100",
+              "bvr_ctf_32_vs_32",
+              "bvr_ctf_100_vs_100",
+              "waypoint_64_agent",
+              "waypoint_200_agent",
+          )
+
+          for scenario_index, name in enumerate(scenarios):
+              env = make_scenario(name, use_stochastic_obs=False, use_stochastic_comm=False)
+              reset = jax.jit(env.reset)
+              actual_collision_count = 0
+              out_of_bounds_count = 0
+              obstacle_count = 0
+              closest_horizontal = np.inf
+              closest_vertical_for_horizontal_near = np.inf
+
+              for seed_offset in range(64):
+                  key = jax.random.PRNGKey(50000 + 1000 * scenario_index + seed_offset)
+                  obs, state = reset(key)
+                  jax.block_until_ready((obs, state))
+                  agents, map_state = state[0], state[1]
+                  alive = agents["alive"]
+                  collided = tiled_collision_mask(
+                      agents,
+                      alive,
+                      collision_range_sq=env.collision_range,
+                      collision_altitude=env.collision_altitude,
+                      block_size=env.interaction_tile_size,
+                  )
+                  collided_np = np.asarray(collided)
+                  actual_collision_count += int(collided_np.sum())
+
+                  x = np.asarray(agents["x"])
+                  y = np.asarray(agents["y"])
+                  z = np.asarray(agents["z"])
+                  oob = (
+                      (x < 0.0)
+                      | (x > float(env.limits[0]))
+                      | (y < 0.0)
+                      | (y > float(env.limits[1]))
+                      | (z < 0.0)
+                      | (z > float(env.limits[2]))
+                  )
+                  out_of_bounds_count += int(oob.sum())
+
+                  dx = x[:, None] - x[None, :]
+                  dy = y[:, None] - y[None, :]
+                  dz = np.abs(z[:, None] - z[None, :])
+                  horizontal = np.sqrt(dx * dx + dy * dy)
+                  np.fill_diagonal(horizontal, np.inf)
+                  closest_horizontal = min(closest_horizontal, float(horizontal.min()))
+                  near = horizontal < float(jnp.sqrt(env.collision_range))
+                  if np.any(near):
+                      closest_vertical_for_horizontal_near = min(
+                          closest_vertical_for_horizontal_near,
+                          float(dz[near].min()),
+                      )
+
+                  if env._maps_names != "empty":
+                      boxes = np.asarray(env._maps["boxes"][map_state["map_idx"]])
+                      if boxes.size:
+                          hit = (
+                              (x[:, None] > boxes[None, :, 0])
+                              & (x[:, None] < boxes[None, :, 2])
+                              & (y[:, None] > boxes[None, :, 1])
+                              & (y[:, None] < boxes[None, :, 3])
+                          )
+                          obstacle_count += int(np.any(hit, axis=1).sum())
+
+              print(
+                  f"{name}: collisions={actual_collision_count} oob={out_of_bounds_count} "
+                  f"obstacles={obstacle_count} min_xy={closest_horizontal:.4f} "
+                  f"min_dz_when_xy_near={closest_vertical_for_horizontal_near:.4f}"
+              )
+              assert actual_collision_count == 0, (name, actual_collision_count)
+              assert out_of_bounds_count == 0, (name, out_of_bounds_count)
+              assert obstacle_count == 0, (name, obstacle_count)
+          PY
