@@ -39,3 +39,5 @@ jobs:
         run: python -m pytest -q tests/test_joint_observation_equivalence.py
       - name: Full AeroJAX suite
         run: python -m pytest -q tests
+
+# Temporary validation workflow; remove before finalizing the PR.
