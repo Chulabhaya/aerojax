@@ -33,28 +33,29 @@ jobs:
         run: |
           python - <<'PY'
           from pathlib import Path
+          from textwrap import dedent
 
           p = Path("aerojax/bvr_env.py")
           text = p.read_text()
-          old = '''        self._enemy_matrix = self._per_agent_team[:, None] != self._per_agent_team[None, :]
-          self._enemy_matrix_f32 = self._enemy_matrix.astype(jnp.float32)
-          '''
-          old = "\n".join(line[10:] if line.startswith("          ") else line for line in old.splitlines()) + "\n"
+          old = (
+              '        self._enemy_matrix = self._per_agent_team[:, None] != self._per_agent_team[None, :]\n'
+              '        self._enemy_matrix_f32 = self._enemy_matrix.astype(jnp.float32)\n'
+          )
           if text.count(old) != 1:
               raise RuntimeError(f"dense cache declaration: found {text.count(old)} matches")
           text = text.replace(old, "", 1)
 
-          old_mask = '''        alive = agent_states["alive"]
-          can_track = self._enemy_matrix_f32 * alive[:, None] * alive[None, :]
-          '''
-          new_mask = '''        alive = agent_states["alive"]
-          enemy_pairs = (
-              self._per_agent_team[:, None] != self._per_agent_team[None, :]
-          ).astype(jnp.float32)
-          can_track = enemy_pairs * alive[:, None] * alive[None, :]
-          '''
-          old_mask = "\n".join(line[10:] if line.startswith("          ") else line for line in old_mask.splitlines()) + "\n"
-          new_mask = "\n".join(line[10:] if line.startswith("          ") else line for line in new_mask.splitlines()) + "\n"
+          old_mask = (
+              '        alive = agent_states["alive"]\n'
+              '        can_track = self._enemy_matrix_f32 * alive[:, None] * alive[None, :]\n'
+          )
+          new_mask = (
+              '        alive = agent_states["alive"]\n'
+              '        enemy_pairs = (\n'
+              '            self._per_agent_team[:, None] != self._per_agent_team[None, :]\n'
+              '        ).astype(jnp.float32)\n'
+              '        can_track = enemy_pairs * alive[:, None] * alive[None, :]\n'
+          )
           if text.count(old_mask) != 2:
               raise RuntimeError(f"dense debug masks: found {text.count(old_mask)} matches")
           text = text.replace(old_mask, new_mask)
@@ -62,8 +63,10 @@ jobs:
 
           p = Path("tests/test_locality_scaling.py")
           text = p.read_text()
-          marker = '''\ndef test_bvr_finite_radar_matches_dense_oracle_when_capacity_does_not_bind() -> None:\n'''
-          test = '''\ndef test_large_bvr_environment_does_not_cache_dense_agent_pair_arrays() -> None:
+          marker = "\ndef test_bvr_finite_radar_matches_dense_oracle_when_capacity_does_not_bind() -> None:\n"
+          test = dedent('''
+
+          def test_large_bvr_environment_does_not_cache_dense_agent_pair_arrays() -> None:
               """Large BVR env objects must not retain N x N aircraft-pair arrays."""
               n = 200
               teams = _teams(n)
@@ -74,12 +77,10 @@ jobs:
                   if shape is not None and tuple(shape) == (n, n):
                       dense_attrs.append(name)
               assert dense_attrs == []
-
-          '''
-          test = "\n".join(line[10:] if line.startswith("          ") else line for line in test.splitlines())
+          ''')
           if marker not in text:
               raise RuntimeError("locality test insertion marker not found")
-          p.write_text(text.replace(marker, "\n" + test + marker, 1))
+          p.write_text(text.replace(marker, test + marker, 1))
           PY
       - name: Format, lint, and compile
         run: |
