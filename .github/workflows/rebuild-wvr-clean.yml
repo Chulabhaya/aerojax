@@ -1,0 +1,208 @@
+name: Rebuild WVR refactor cleanly
+
+on:
+  push:
+    branches: [refactor-joint-observations]
+    paths:
+      - .github/workflows/rebuild-wvr-clean.yml
+
+permissions:
+  contents: write
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refactor-joint-observations
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: python -m pip install ruff
+      - name: Rebuild WVR from main with only joint-observation changes
+        run: |
+          git show origin/main:aerojax/wvr_env.py > /tmp/wvr_main.py
+          python - <<'PY'
+          from pathlib import Path
+
+          p = Path('/tmp/wvr_main.py')
+          t = p.read_text()
+
+          def rep(old, new, label):
+              global t
+              if old not in t:
+                  raise RuntimeError(f'missing anchor: {label}')
+              t = t.replace(old, new, 1)
+
+          rep(
+          '''        x = agent_state["x"]
+                  y = agent_state["y"]
+                  z = agent_state["z"]
+                  distance = jnp.sqrt(
+                      jnp.maximum(
+                          jnp.square(x[:, None] - x[None, :])
+                          + jnp.square(y[:, None] - y[None, :])
+                          + jnp.square(z[:, None] - z[None, :]),
+                          0.0,
+                      )
+                  )
+                  if self.use_stochastic_comm:
+                      obs_keys = jax.random.split(key, x.shape[0])
+                  else:
+                      obs_keys = jnp.broadcast_to(key, (x.shape[0], 2))
+                  obs = self.v_get_observation(
+                      state,
+                      jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32),
+                      distance,
+                      obs_keys,
+                      self._agent_indices,
+                  )
+          ''',
+          '''        geometry = _pairwise_agent_geometry(agent_state)
+                  if self.use_stochastic_comm:
+                      obs_keys = jax.random.split(key, self.n_agents)
+                  else:
+                      obs_keys = jnp.broadcast_to(key, (self.n_agents, 2))
+                  obs = self._build_observations(
+                      state,
+                      jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32),
+                      geometry,
+                      obs_keys,
+                  )
+          ''', 'reset')
+
+          rep(
+          '''        # Check collisions.
+                  dx = x[:, None] - x[None, :]
+                  dy = y[:, None] - y[None, :]
+                  dz = z[:, None] - z[None, :]
+          ''',
+          '''        # Pairwise geometry is shared by collision, combat sensing, and observations.
+                  geometry = _pairwise_agent_geometry(agent_states)
+                  dx = geometry["dx"]
+                  dy = geometry["dy"]
+                  dz = geometry["dz"]
+          ''', 'collision geometry')
+
+          rep(
+          '''        geometry = _pairwise_agent_geometry(agent_states)
+                  dist_3d = geometry["dist_sq"]
+          ''',
+          '''        dist_3d = geometry["dist_sq"]
+          ''', 'duplicate geometry')
+
+          rep(
+          '''        distance = jnp.sqrt(jnp.maximum(dist_3d, 0.0))
+                  if self.use_stochastic_comm:
+                      obs_keys = jax.random.split(key, num_agents)
+                  else:
+                      obs_keys = jnp.broadcast_to(key, (num_agents, 2))
+                  obs = self.v_get_observation(
+                      next_states,
+                      has_detected,
+                      distance,
+                      obs_keys,
+                      self._agent_indices,
+                  )
+          ''',
+          '''        if self.use_stochastic_comm:
+                      obs_keys = jax.random.split(key, num_agents)
+                  else:
+                      obs_keys = jnp.broadcast_to(key, (num_agents, 2))
+                  obs = self._build_observations(next_states, has_detected, geometry, obs_keys)
+          ''', 'step observation')
+
+          joint = '''    def _get_seen_masks_all(
+                  self,
+                  has_detected: jax.Array,
+                  alive: jax.Array,
+                  distance: jax.Array,
+                  obs_keys: jax.Array,
+              ) -> jax.Array:
+                  """Return the observer-major visibility matrix for every aircraft at once."""
+                  teams = self._per_agent_team
+                  same_team = teams[:, None] == teams[None, :]
+                  eye = self._agent_indices[:, None] == self._agent_indices[None, :]
+                  allied_observer = same_team & (alive[None, :] > 0) & (~eye)
+
+                  if self.use_stochastic_comm:
+                      safe_range = jnp.maximum(self.max_communication_range, 1e-6)
+                      comm_probability = jnp.clip(1.0 - distance / safe_range, 0.0, 1.0)
+                      comm_probability = jnp.where(
+                          self.max_communication_range > 0, comm_probability, 0.0
+                      )
+                      random_values = jax.vmap(
+                          lambda rng: jax.random.uniform(
+                              rng, shape=(self.n_agents,), dtype=jnp.float32
+                          )
+                      )(obs_keys)
+                      communicate = allied_observer & (random_values <= comm_probability)
+                  else:
+                      communicate = allied_observer & (distance <= self.max_communication_range)
+
+                  direct_seen = has_detected.T > 0
+                  shared_seen = jnp.any(
+                      (has_detected[None, :, :] > 0) & communicate[:, None, :], axis=2
+                  )
+                  return direct_seen | shared_seen | communicate | eye
+
+              def _build_observations(
+                  self,
+                  states: tuple[dict, dict],
+                  has_detected: jax.Array,
+                  geometry: dict[str, jax.Array],
+                  obs_keys: jax.Array,
+              ) -> jax.Array:
+                  """Build every WVR observation from one shared interaction cache."""
+                  agent_states, map_state = states
+                  distance = geometry["distance"].T
+                  seen = self._get_seen_masks_all(
+                      has_detected, agent_states["alive"], distance, obs_keys
+                  )
+
+                  ranking = jnp.where(seen, distance, self._far_distance)
+                  eye = self._agent_indices[:, None] == self._agent_indices[None, :]
+                  ranking = jnp.where(eye, -1.0, ranking)
+                  ranking = (
+                      ranking
+                      + self._agent_indices[None, :].astype(jnp.float32)
+                      * jnp.finfo(jnp.float32).eps
+                  )
+                  selected_indices = jnp.argsort(ranking, axis=1)[
+                      :, : self.max_agent_in_vec_obs
+                  ]
+
+                  aircraft_rows, ego_attitude = self._build_aircraft_observation_rows_all(
+                      agent_states, geometry, seen, selected_indices
+                  )
+                  vector_obs = jnp.concatenate([aircraft_rows, ego_attitude], axis=1)
+                  additional_obs = self._observation_tail(map_state)
+                  if not additional_obs:
+                      return vector_obs
+                  tail = jnp.concatenate(additional_obs)
+                  tail = jnp.broadcast_to(
+                      tail[None, :], (self.n_agents, tail.shape[0])
+                  )
+                  return jnp.concatenate([vector_obs, tail], axis=1)
+
+          '''
+          rep('    def _get_seen_mask(\n', joint + '    def _get_seen_mask(\n', 'joint methods')
+
+          # The scalar compatibility path is vmapped over one distance vector per ego.
+          # Use the whole vector, not distance[agent_id], so communication obeys range.
+          rep('        observer_distance = distance[agent_id]\n', '        observer_distance = distance\n', 'communication bug')
+
+          Path('aerojax/wvr_env.py').write_text(t)
+          PY
+          python -m ruff format aerojax/wvr_env.py
+          python -m ruff check aerojax/wvr_env.py
+      - name: Commit clean WVR refactor
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add aerojax/wvr_env.py
+          git diff --cached --check
+          git commit -m "Rebuild WVR joint observation path cleanly"
+          git push origin HEAD:refactor-joint-observations
