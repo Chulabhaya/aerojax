@@ -1,0 +1,42 @@
+name: Fix WVR joint-observation lint
+
+on:
+  push:
+    branches: [refactor-joint-observations]
+    paths:
+      - .github/workflows/fix-wvr-joint-lint.yml
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refactor-joint-observations
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: python -m pip install ruff
+      - name: Remove obsolete variable and format
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p = Path('aerojax/wvr_env.py')
+          t = p.read_text().replace(
+              '        took_damage = (damage_taken > 0).astype(jnp.float32)\n', '', 1
+          )
+          p.write_text(t)
+          PY
+          python -m ruff format aerojax/wvr_env.py tests/test_joint_observation_equivalence.py
+          python -m ruff check aerojax/wvr_env.py tests/test_joint_observation_equivalence.py
+      - name: Commit fix
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add aerojax/wvr_env.py tests/test_joint_observation_equivalence.py
+          git diff --cached --check
+          git commit -m "Fix WVR joint-observation lint"
+          git push origin HEAD:refactor-joint-observations
