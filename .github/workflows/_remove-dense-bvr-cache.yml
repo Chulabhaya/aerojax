@@ -1,3 +1,4 @@
+# One-shot hardening workflow; self-deletes after all regressions pass.
 name: Remove dense aircraft-pair caches
 
 on:
