@@ -1,0 +1,390 @@
+"""Exactness and capacity regressions for AeroJAX locality primitives."""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from aerojax.base_env import _pairwise_agent_geometry
+from aerojax.locality import (
+    compose_local_slots,
+    observer_target_geometry,
+    tiled_collision_mask,
+    tiled_nearest_agents,
+)
+from tests.bvr_helpers import make_bvr_env, make_bvr_state
+from tests.helpers import make_env, make_state
+
+
+def _teams(n: int) -> jax.Array:
+    half = n // 2
+    return jnp.concatenate(
+        [jnp.zeros(half, dtype=jnp.int32), jnp.ones(n - half, dtype=jnp.int32)]
+    )
+
+
+def test_tiled_collision_mask_matches_dense_reference_across_tile_sizes() -> None:
+    """Tiling must change memory shape only, never physical collision semantics."""
+    n = 17
+    env = make_env(
+        n_agents=n,
+        per_agent_team=_teams(n),
+        collision_range=0.45,
+        collision_altitude=0.25,
+        episode_ends_one_team_dead=False,
+    )
+    x = jnp.array([1.0 + 0.77 * i for i in range(n)], dtype=jnp.float32)
+    y = jnp.array([2.0 + 0.31 * (i % 5) for i in range(n)], dtype=jnp.float32)
+    z = jnp.array([4.0 + 0.13 * (i % 4) for i in range(n)], dtype=jnp.float32)
+    x = x.at[1].set(x[0] + 0.2).at[6].set(x[5] + 0.1)
+    y = y.at[1].set(y[0] + 0.1).at[6].set(y[5] + 0.1)
+    z = z.at[1].set(z[0] + 0.1).at[6].set(z[5] + 0.1)
+    alive = jnp.ones((n,), dtype=jnp.float32).at[6].set(0.0)
+    state = make_state(env, x=x, y=y, z=z, alive=alive)[0]
+
+    dx = x[:, None] - x[None, :]
+    dy = y[:, None] - y[None, :]
+    dz = z[:, None] - z[None, :]
+    pair_valid = (
+        (alive[:, None] > 0)
+        & (alive[None, :] > 0)
+        & (~jnp.eye(n, dtype=bool))
+    )
+    dense = jnp.any(
+        (dx * dx + dy * dy < env.collision_range)
+        & (jnp.abs(dz) < env.collision_altitude)
+        & pair_valid,
+        axis=1,
+    )
+
+    for tile_size in (1, 3, 8, 32):
+        tiled = tiled_collision_mask(
+            state,
+            alive,
+            collision_range_sq=env.collision_range,
+            collision_altitude=env.collision_altitude,
+            block_size=tile_size,
+        )
+        np.testing.assert_array_equal(np.asarray(tiled), np.asarray(dense))
+
+
+def test_observer_target_geometry_matches_dense_pairwise_gathers() -> None:
+    """Bounded selected-contact geometry must equal the dense pairwise oracle."""
+    n = 7
+    env = make_env(n_agents=n, per_agent_team=_teams(n))
+    state = make_state(
+        env,
+        x=jnp.array([1.0, 2.1, 4.3, 7.0, 11.2, 13.7, 17.4]),
+        y=jnp.array([2.0, 5.4, 1.2, 9.1, 4.8, 12.3, 6.7]),
+        z=jnp.array([3.0, 4.2, 5.1, 6.4, 7.8, 8.3, 9.6]),
+        heading=jnp.linspace(-1.1, 1.2, n),
+        pitch=jnp.linspace(-0.35, 0.4, n),
+    )[0]
+    state = {**state, "roll": jnp.linspace(-0.6, 0.7, n)}
+    selected = jnp.array(
+        [
+            [1, 3, 6],
+            [0, 4, 5],
+            [6, 1, 3],
+            [2, 5, 0],
+            [3, 6, 1],
+            [4, 0, 2],
+            [5, 2, 4],
+        ],
+        dtype=jnp.int32,
+    )
+    valid = jnp.ones_like(selected, dtype=bool)
+    local = observer_target_geometry(state, selected, valid)
+    dense = _pairwise_agent_geometry(state)
+
+    for key in (
+        "dx",
+        "dy",
+        "dz",
+        "dist_sq",
+        "body_x",
+        "body_y",
+        "body_z",
+        "yaw_error",
+        "pitch_error",
+    ):
+        expected = jnp.take_along_axis(dense[key].T, selected, axis=1)
+        np.testing.assert_allclose(
+            np.asarray(local[key]), np.asarray(expected), rtol=2e-5, atol=2e-7
+        )
+
+
+@pytest.mark.parametrize("relation", ["friendly", "hostile"])
+@pytest.mark.parametrize("tile_size", [1, 4, 32])
+def test_tiled_nearest_agents_matches_dense_reference(
+    relation: str, tile_size: int
+) -> None:
+    """Nearest-contact tiling must equal dense stable ranking."""
+    n = 13
+    teams = jnp.array(
+        [0, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 1], dtype=jnp.int32
+    )
+    env = make_env(n_agents=n, per_agent_team=teams)
+    state = make_state(
+        env,
+        x=jnp.array([0.4 + 0.91 * i for i in range(n)]),
+        y=jnp.array([0.2 + 0.17 * (i * i % 11) for i in range(n)]),
+        z=jnp.array([3.0 + 0.07 * i for i in range(n)]),
+        alive=jnp.ones(n).at[8].set(0.0),
+    )[0]
+    capacity = 4
+    max_range = 7.5
+
+    ids, distances, valid = tiled_nearest_agents(
+        state,
+        teams,
+        capacity=capacity,
+        block_size=tile_size,
+        relation=relation,
+        max_range=max_range,
+    )
+
+    x, y, z = state["x"], state["y"], state["z"]
+    dist_sq = (
+        (x[:, None] - x[None, :]) ** 2
+        + (y[:, None] - y[None, :]) ** 2
+        + (z[:, None] - z[None, :]) ** 2
+    )
+    alive = state["alive"] > 0
+    relation_ok = (
+        teams[:, None] == teams[None, :]
+        if relation == "friendly"
+        else teams[:, None] != teams[None, :]
+    )
+    dense_valid = (
+        relation_ok
+        & alive[:, None]
+        & alive[None, :]
+        & (~jnp.eye(n, dtype=bool))
+        & (dist_sq <= max_range * max_range)
+    )
+    rank = jnp.where(dense_valid, dist_sq, jnp.inf)
+    order = jnp.argsort(rank, axis=1, stable=True)[:, :capacity]
+    expected_valid = jnp.take_along_axis(dense_valid, order, axis=1)
+    expected_dist = jnp.take_along_axis(rank, order, axis=1)
+    expected_ids = jnp.where(expected_valid, order, -1)
+
+    np.testing.assert_array_equal(np.asarray(ids), np.asarray(expected_ids))
+    np.testing.assert_array_equal(np.asarray(valid), np.asarray(expected_valid))
+    np.testing.assert_allclose(np.asarray(distances), np.asarray(expected_dist))
+
+
+def test_compose_local_slots_balances_and_backfills_capacity() -> None:
+    """The 8-other schema prefers 4+4 and backfills when a category is scarce."""
+    ego = jnp.array([0], dtype=jnp.int32)
+    hostile_ids = jnp.array([[10, 11, 12, 13, 14, 15, 16, 17]], dtype=jnp.int32)
+    friendly_ids = jnp.array([[20, 21, 22, 23, 24, 25, 26, 27]], dtype=jnp.int32)
+    full = jnp.ones((1, 8), dtype=bool)
+
+    ids, valid = compose_local_slots(
+        ego,
+        hostile_ids,
+        full,
+        friendly_ids,
+        full,
+        other_capacity=8,
+        total_slots=9,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(ids[0]), np.array([0, 10, 11, 12, 13, 20, 21, 22, 23])
+    )
+    assert np.all(np.asarray(valid[0]))
+
+    scarce_friends = jnp.array(
+        [[True, False, False, False, False, False, False, False]]
+    )
+    ids, valid = compose_local_slots(
+        ego,
+        hostile_ids,
+        full,
+        friendly_ids,
+        scarce_friends,
+        other_capacity=8,
+        total_slots=9,
+    )
+    selected = np.asarray(ids[0, 1:])[np.asarray(valid[0, 1:])]
+    assert len(selected) == 8
+    assert 20 in selected
+    assert len(set(selected.tolist())) == 8
+    assert sum(int(v) in set(range(10, 18)) for v in selected) == 7
+
+
+def test_bvr_finite_radar_matches_dense_oracle_when_capacity_does_not_bind() -> None:
+    """Finite radar integration must equal dense radar while all hostile tracks fit."""
+    n = 6
+    teams = jnp.array([0, 0, 0, 1, 1, 1], dtype=jnp.int32)
+    env = make_bvr_env(
+        n_agents=n,
+        per_agent_team=teams,
+        max_radar_tracks=8,
+        radar_range=100.0,
+        radar_horizontal_angle=jnp.pi,
+        radar_vertical_angle=0.5 * jnp.pi,
+        radar_track_gain=1.7,
+        radar_track_decay=0.4,
+    )
+    agent_state, _, bvr_state = make_bvr_state(
+        env,
+        x=[10.0, 11.0, 12.0, 20.0, 21.0, 22.0],
+        y=[10.0] * n,
+        z=[5.0] * n,
+        heading=[0.0, 0.0, 0.0, jnp.pi, jnp.pi, jnp.pi],
+    )
+
+    dense1 = env._compute_radar_track(
+        agent_state, jnp.zeros((n, n), dtype=jnp.float32)
+    )
+    finite1 = env._update_radar_track_file(agent_state, bvr_state)
+    reconstructed1 = env._reconstruct_dense_radar_track(finite1)
+    np.testing.assert_allclose(
+        np.asarray(reconstructed1), np.asarray(dense1), rtol=2e-5, atol=2e-7
+    )
+
+    dense2 = env._compute_radar_track(agent_state, dense1)
+    finite2 = env._update_radar_track_file(agent_state, finite1)
+    reconstructed2 = env._reconstruct_dense_radar_track(finite2)
+    np.testing.assert_allclose(
+        np.asarray(reconstructed2), np.asarray(dense2), rtol=2e-5, atol=2e-7
+    )
+
+
+def test_bvr_radar_capacity_retains_nearest_eight_simultaneous_contacts() -> None:
+    """When >8 contacts are visible, the finite track file enforces its cap."""
+    n = 12
+    teams = jnp.array([0] + [1] * 11, dtype=jnp.int32)
+    env = make_bvr_env(
+        n_agents=n,
+        per_agent_team=teams,
+        max_radar_tracks=8,
+        radar_range=100.0,
+        radar_horizontal_angle=jnp.pi,
+        radar_vertical_angle=0.5 * jnp.pi,
+        radar_track_gain=10.0,
+    )
+    agent_state, _, bvr_state = make_bvr_state(
+        env,
+        x=[5.0] + [6.0 + i for i in range(11)],
+        y=[10.0] * n,
+        z=[5.0] * n,
+        heading=[0.0] + [jnp.pi] * 11,
+    )
+    updated = env._update_radar_track_file(agent_state, bvr_state)
+    valid = updated["radar_track_ids"][0] >= 0
+    ids = np.asarray(updated["radar_track_ids"][0])[np.asarray(valid)]
+    np.testing.assert_array_equal(ids, np.arange(1, 9))
+    assert int(np.sum(np.asarray(valid))) == 8
+
+
+def test_inbound_missile_file_matches_nearest_hostile_reference() -> None:
+    """Inbound selection must retain the nearest hostile missiles only."""
+    env = make_bvr_env(
+        n_agents=4,
+        per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32),
+        missiles_per_agent=2,
+        max_inbound_missiles_in_obs=4,
+    )
+    agent_state, _, bvr_state = make_bvr_state(
+        env,
+        x=[10.0, 20.0, 30.0, 40.0],
+        y=[10.0] * 4,
+        z=[5.0] * 4,
+    )
+    hostile_ids = jnp.array([4, 5, 6, 7], dtype=jnp.int32)
+    hostile_ranges = jnp.array([4.0, 1.0, 3.0, 2.0], dtype=jnp.float32)
+    missile_alive = (
+        bvr_state["missile_alive"].at[hostile_ids].set(True).at[0].set(True)
+    )
+    missile_target = (
+        bvr_state["missile_target"].at[hostile_ids].set(0).at[0].set(0)
+    )
+    missile_x = (
+        bvr_state["missile_x"]
+        .at[hostile_ids]
+        .set(agent_state["x"][0] + hostile_ranges)
+        .at[0]
+        .set(agent_state["x"][0] + 0.1)
+    )
+    missile_y = (
+        bvr_state["missile_y"]
+        .at[hostile_ids]
+        .set(agent_state["y"][0])
+        .at[0]
+        .set(agent_state["y"][0])
+    )
+    missile_z = (
+        bvr_state["missile_z"]
+        .at[hostile_ids]
+        .set(agent_state["z"][0])
+        .at[0]
+        .set(agent_state["z"][0])
+    )
+    bvr_state = {
+        **bvr_state,
+        "missile_alive": missile_alive,
+        "missile_target": missile_target,
+        "missile_x": missile_x,
+        "missile_y": missile_y,
+        "missile_z": missile_z,
+    }
+
+    ids, range_sq, valid = env._inbound_missile_file(agent_state, bvr_state)
+    selected = np.asarray(ids[0])[np.asarray(valid[0])]
+    selected_range_sq = np.asarray(range_sq[0])[np.asarray(valid[0])]
+    np.testing.assert_array_equal(selected, np.array([5, 7, 6, 4]))
+    np.testing.assert_allclose(
+        selected_range_sq, np.array([1.0, 4.0, 9.0, 16.0])
+    )
+    assert 0 not in selected
+
+
+def test_wvr_scans_all_hostiles_while_persisting_only_eight_files() -> None:
+    """Physical sensing counts all targets even when contact/lock files are full."""
+    n = 12
+    teams = jnp.array([0] + [1] * 11, dtype=jnp.int32)
+    env = make_env(
+        n_agents=n,
+        per_agent_team=teams,
+        local_aircraft_capacity=8,
+        local_track_capacity=8,
+        cone_depth=20.0,
+        damage_cone_depth=20.0,
+        cone_horizontal_angle=jnp.pi,
+        cone_vertical_angle=0.5 * jnp.pi,
+        damage_cone_horizontal_angle=jnp.pi,
+        damage_cone_vertical_angle=0.5 * jnp.pi,
+        use_stochastic_obs=False,
+        collision_range=0.01,
+    )
+    state = make_state(
+        env,
+        x=[5.0] + [6.0 + i for i in range(11)],
+        y=[10.0] * n,
+        z=[5.0] * n,
+        heading=[0.0] + [jnp.pi] * 11,
+    )[0]
+    result = env._scan_combat_interactions(
+        state,
+        state["tracked_ids"],
+        state["tracked"],
+        jax.random.key(9),
+    )
+    direct_ids, direct_valid, track_ids, track_time, detected_count, *_ = result
+
+    assert float(detected_count[0]) == 11.0
+    assert int(jnp.sum(direct_valid[0])) == 8
+    np.testing.assert_array_equal(
+        np.asarray(direct_ids[0])[np.asarray(direct_valid[0])], np.arange(1, 9)
+    )
+    track_valid = track_ids[0] >= 0
+    assert int(jnp.sum(track_valid)) == 8
+    np.testing.assert_array_equal(
+        np.asarray(track_ids[0])[np.asarray(track_valid)], np.arange(1, 9)
+    )
+    assert np.all(np.asarray(track_time[0])[np.asarray(track_valid)] > 0.0)
