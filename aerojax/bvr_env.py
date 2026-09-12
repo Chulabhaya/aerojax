@@ -933,7 +933,9 @@ class AeroJAXBVR(AeroJAXBase):
         missile_dx = bvr_state["missile_x"][None, :] - agent_states["x"][:, None]
         missile_dy = bvr_state["missile_y"][None, :] - agent_states["y"][:, None]
         missile_dz = bvr_state["missile_z"][None, :] - agent_states["z"][:, None]
-        missile_range_sq = missile_dx * missile_dx + missile_dy * missile_dy + missile_dz * missile_dz
+        missile_range_sq = (
+            missile_dx * missile_dx + missile_dy * missile_dy + missile_dz * missile_dz
+        )
         missile_range = jnp.sqrt(jnp.maximum(missile_range_sq, 0.0))
         missing_rank = jnp.square(self.limits[0] + self.limits[1] + self.limits[2])
         missile_rank = jnp.where(inbound, missile_range, missing_rank)

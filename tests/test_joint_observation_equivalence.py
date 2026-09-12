@@ -83,7 +83,6 @@ def test_bvr_joint_builder_matches_scalar_vmap_during_rollout(env_cls, n: int) -
 
         agent_state = state[0]
         bvr_state = state[2]
-        geometry = _pairwise_agent_geometry(agent_state)
         obs_keys = jax.random.split(key, n)
         legacy = env.v_get_observation(
             state,
