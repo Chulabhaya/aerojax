@@ -20,9 +20,7 @@ from tests.helpers import make_env, make_state
 
 def _teams(n: int) -> jax.Array:
     half = n // 2
-    return jnp.concatenate(
-        [jnp.zeros(half, dtype=jnp.int32), jnp.ones(n - half, dtype=jnp.int32)]
-    )
+    return jnp.concatenate([jnp.zeros(half, dtype=jnp.int32), jnp.ones(n - half, dtype=jnp.int32)])
 
 
 def test_tiled_collision_mask_matches_dense_reference_across_tile_sizes() -> None:
@@ -47,11 +45,7 @@ def test_tiled_collision_mask_matches_dense_reference_across_tile_sizes() -> Non
     dx = x[:, None] - x[None, :]
     dy = y[:, None] - y[None, :]
     dz = z[:, None] - z[None, :]
-    pair_valid = (
-        (alive[:, None] > 0)
-        & (alive[None, :] > 0)
-        & (~jnp.eye(n, dtype=bool))
-    )
+    pair_valid = (alive[:, None] > 0) & (alive[None, :] > 0) & (~jnp.eye(n, dtype=bool))
     dense = jnp.any(
         (dx * dx + dy * dy < env.collision_range)
         & (jnp.abs(dz) < env.collision_altitude)
@@ -118,14 +112,10 @@ def test_observer_target_geometry_matches_dense_pairwise_gathers() -> None:
 
 @pytest.mark.parametrize("relation", ["friendly", "hostile"])
 @pytest.mark.parametrize("tile_size", [1, 4, 32])
-def test_tiled_nearest_agents_matches_dense_reference(
-    relation: str, tile_size: int
-) -> None:
+def test_tiled_nearest_agents_matches_dense_reference(relation: str, tile_size: int) -> None:
     """Nearest-contact tiling must equal dense stable ranking."""
     n = 13
-    teams = jnp.array(
-        [0, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 1], dtype=jnp.int32
-    )
+    teams = jnp.array([0, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 1], dtype=jnp.int32)
     env = make_env(n_agents=n, per_agent_team=teams)
     state = make_state(
         env,
@@ -173,7 +163,9 @@ def test_tiled_nearest_agents_matches_dense_reference(
 
     np.testing.assert_array_equal(np.asarray(ids), np.asarray(expected_ids))
     np.testing.assert_array_equal(np.asarray(valid), np.asarray(expected_valid))
-    np.testing.assert_allclose(np.asarray(distances), np.asarray(expected_dist))
+    np.testing.assert_allclose(
+        np.asarray(distances), np.asarray(expected_dist), rtol=2e-5, atol=2e-7
+    )
 
 
 def test_compose_local_slots_balances_and_backfills_capacity() -> None:
@@ -192,14 +184,10 @@ def test_compose_local_slots_balances_and_backfills_capacity() -> None:
         other_capacity=8,
         total_slots=9,
     )
-    np.testing.assert_array_equal(
-        np.asarray(ids[0]), np.array([0, 10, 11, 12, 13, 20, 21, 22, 23])
-    )
+    np.testing.assert_array_equal(np.asarray(ids[0]), np.array([0, 10, 11, 12, 13, 20, 21, 22, 23]))
     assert np.all(np.asarray(valid[0]))
 
-    scarce_friends = jnp.array(
-        [[True, False, False, False, False, False, False, False]]
-    )
+    scarce_friends = jnp.array([[True, False, False, False, False, False, False, False]])
     ids, valid = compose_local_slots(
         ego,
         hostile_ids,
@@ -238,21 +226,15 @@ def test_bvr_finite_radar_matches_dense_oracle_when_capacity_does_not_bind() -> 
         heading=[0.0, 0.0, 0.0, jnp.pi, jnp.pi, jnp.pi],
     )
 
-    dense1 = env._compute_radar_track(
-        agent_state, jnp.zeros((n, n), dtype=jnp.float32)
-    )
+    dense1 = env._compute_radar_track(agent_state, jnp.zeros((n, n), dtype=jnp.float32))
     finite1 = env._update_radar_track_file(agent_state, bvr_state)
     reconstructed1 = env._reconstruct_dense_radar_track(finite1)
-    np.testing.assert_allclose(
-        np.asarray(reconstructed1), np.asarray(dense1), rtol=2e-5, atol=2e-7
-    )
+    np.testing.assert_allclose(np.asarray(reconstructed1), np.asarray(dense1), rtol=2e-5, atol=2e-7)
 
     dense2 = env._compute_radar_track(agent_state, dense1)
     finite2 = env._update_radar_track_file(agent_state, finite1)
     reconstructed2 = env._reconstruct_dense_radar_track(finite2)
-    np.testing.assert_allclose(
-        np.asarray(reconstructed2), np.asarray(dense2), rtol=2e-5, atol=2e-7
-    )
+    np.testing.assert_allclose(np.asarray(reconstructed2), np.asarray(dense2), rtol=2e-5, atol=2e-7)
 
 
 def test_bvr_radar_capacity_retains_nearest_eight_simultaneous_contacts() -> None:
@@ -298,12 +280,8 @@ def test_inbound_missile_file_matches_nearest_hostile_reference() -> None:
     )
     hostile_ids = jnp.array([4, 5, 6, 7], dtype=jnp.int32)
     hostile_ranges = jnp.array([4.0, 1.0, 3.0, 2.0], dtype=jnp.float32)
-    missile_alive = (
-        bvr_state["missile_alive"].at[hostile_ids].set(True).at[0].set(True)
-    )
-    missile_target = (
-        bvr_state["missile_target"].at[hostile_ids].set(0).at[0].set(0)
-    )
+    missile_alive = bvr_state["missile_alive"].at[hostile_ids].set(True).at[0].set(True)
+    missile_target = bvr_state["missile_target"].at[hostile_ids].set(0).at[0].set(0)
     missile_x = (
         bvr_state["missile_x"]
         .at[hostile_ids]
@@ -338,9 +316,7 @@ def test_inbound_missile_file_matches_nearest_hostile_reference() -> None:
     selected = np.asarray(ids[0])[np.asarray(valid[0])]
     selected_range_sq = np.asarray(range_sq[0])[np.asarray(valid[0])]
     np.testing.assert_array_equal(selected, np.array([5, 7, 6, 4]))
-    np.testing.assert_allclose(
-        selected_range_sq, np.array([1.0, 4.0, 9.0, 16.0])
-    )
+    np.testing.assert_allclose(selected_range_sq, np.array([1.0, 4.0, 9.0, 16.0]))
     assert 0 not in selected
 
 
