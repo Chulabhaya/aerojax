@@ -36,103 +36,76 @@ jobs:
           from pathlib import Path
           from textwrap import dedent
 
+          def replace_once(text: str, old: str, new: str, label: str) -> str:
+              count = text.count(old)
+              if count != 1:
+                  raise RuntimeError(f"{label}: found {count} matches")
+              return text.replace(old, new, 1)
+
+          # Collision tiling only needs positions. Avoid body-frame geometry work so
+          # the same exact bounded primitive can also be used during reset.
           p = Path("aerojax/locality.py")
           text = p.read_text()
-          old = '''    def body(i, collided):
-                  ids, valid_ids = block_target_ids(n, i, block_size)
-                  geometry = observer_target_geometry(agent_states, ids, valid_ids)
-                  pair_valid = (
-                      valid_ids[None, :]
-                      & alive_bool[:, None]
-                      & alive_bool[ids][None, :]
-                      & (ids[None, :] != observers)
-                  )
-                  hit = (
-                      (geometry["dx"] * geometry["dx"] + geometry["dy"] * geometry["dy"] < collision_range_sq)
-                      & (jnp.abs(geometry["dz"]) < collision_altitude)
-                      & pair_valid
-                  )
-                  return collided | jnp.any(hit, axis=1)
-          '''
-          new = '''    def body(i, collided):
-                  ids, valid_ids = block_target_ids(n, i, block_size)
-                  dx = agent_states["x"][ids][None, :] - agent_states["x"][:, None]
-                  dy = agent_states["y"][ids][None, :] - agent_states["y"][:, None]
-                  dz = agent_states["z"][ids][None, :] - agent_states["z"][:, None]
-                  pair_valid = (
-                      valid_ids[None, :]
-                      & alive_bool[:, None]
-                      & alive_bool[ids][None, :]
-                      & (ids[None, :] != observers)
-                  )
-                  hit = (
-                      (dx * dx + dy * dy < collision_range_sq)
-                      & (jnp.abs(dz) < collision_altitude)
-                      & pair_valid
-                  )
-                  return collided | jnp.any(hit, axis=1)
-          '''
-          if text.count(old) != 1:
-              raise RuntimeError(f"tiled collision body: found {text.count(old)} matches")
-          p.write_text(text.replace(old, new, 1))
-
-          p = Path("aerojax/base_env.py")
-          text = p.read_text()
-          old_import = 'from aerojax.locality import observer_target_geometry\n'
-          new_import = 'from aerojax.locality import observer_target_geometry, tiled_collision_mask\n'
-          if text.count(old_import) != 1:
-              raise RuntimeError(f"locality import: found {text.count(old_import)} matches")
-          text = text.replace(old_import, new_import, 1)
-
-          old_cache = '''        # Static index/mask arrays used repeatedly in JAX hot paths. Keeping these
-                  # on the instance avoids recreating small constants inside every traced step.
-                  self._agent_indices = jnp.arange(self.n_agents, dtype=jnp.int32)
-                  self._eye_agents = jnp.eye(self.n_agents, dtype=jnp.float32)
-                  self._non_self_mask = ~jnp.eye(self.n_agents, dtype=bool)
-          '''
-          new_cache = '''        # Static one-dimensional index data used repeatedly in JAX hot paths.
-                  # Never retain N x N pair masks on the environment object: large-scale
-                  # scenarios construct pair validity inside bounded interaction tiles.
-                  self._agent_indices = jnp.arange(self.n_agents, dtype=jnp.int32)
-          '''
-          if text.count(old_cache) != 1:
-              raise RuntimeError(f"dense base caches: found {text.count(old_cache)} matches")
-          text = text.replace(old_cache, new_cache, 1)
-
-          old_reset = '''            xy_distance_sq = jnp.square(x[:, None] - x[None, :]) + jnp.square(
-                      y[:, None] - y[None, :]
-                  )
-                  z_distance = jnp.abs(z[:, None] - z[None, :])
-                  agent_collision_matrix = (
-                      (xy_distance_sq < effective_radius * effective_radius)
-                      & (z_distance < self.collision_altitude + safety_margin)
-                      & self._non_self_mask
-                  )
-                  agent_collided = jnp.any(agent_collision_matrix, axis=1)
-          '''
-          new_reset = '''            agent_collided = tiled_collision_mask(
-                      {"x": x, "y": y, "z": z},
-                      jnp.ones((self.n_agents,), dtype=jnp.float32),
-                      collision_range_sq=effective_radius * effective_radius,
-                      collision_altitude=self.collision_altitude + safety_margin,
-                      block_size=self.interaction_tile_size,
-                  )
-          '''
-          if text.count(old_reset) != 1:
-              raise RuntimeError(f"dense reset collision block: found {text.count(old_reset)} matches")
-          text = text.replace(old_reset, new_reset, 1)
+          text = replace_once(
+              text,
+              '        geometry = observer_target_geometry(agent_states, ids, valid_ids)\n',
+              '        dx = agent_states["x"][ids][None, :] - agent_states["x"][:, None]\n'
+              '        dy = agent_states["y"][ids][None, :] - agent_states["y"][:, None]\n'
+              '        dz = agent_states["z"][ids][None, :] - agent_states["z"][:, None]\n',
+              "collision geometry",
+          )
+          text = replace_once(
+              text,
+              '            (geometry["dx"] * geometry["dx"] + geometry["dy"] * geometry["dy"] < collision_range_sq)\n'
+              '            & (jnp.abs(geometry["dz"]) < collision_altitude)\n',
+              '            (dx * dx + dy * dy < collision_range_sq)\n'
+              '            & (jnp.abs(dz) < collision_altitude)\n',
+              "collision distance expression",
+          )
           p.write_text(text)
 
+          # Remove persistent N x N base masks and use the tiled collision primitive
+          # for spawn deconfliction. The physical criterion and three resample passes
+          # remain identical.
+          p = Path("aerojax/base_env.py")
+          text = p.read_text()
+          text = replace_once(
+              text,
+              'from aerojax.locality import observer_target_geometry\n',
+              'from aerojax.locality import observer_target_geometry, tiled_collision_mask\n',
+              "locality import",
+          )
+          text = replace_once(text, '        self._eye_agents = jnp.eye(self.n_agents, dtype=jnp.float32)\n', '', "eye cache")
+          text = replace_once(text, '        self._non_self_mask = ~jnp.eye(self.n_agents, dtype=bool)\n', '', "non-self cache")
+          anchor = text.index('        for _ in range(3):\n')
+          start = text.index('            xy_distance_sq = jnp.square(x[:, None] - x[None, :])', anchor)
+          end_marker = '            agent_collided = jnp.any(agent_collision_matrix, axis=1)\n'
+          end = text.index(end_marker, start) + len(end_marker)
+          replacement = dedent('''
+              agent_collided = tiled_collision_mask(
+                  {"x": x, "y": y, "z": z},
+                  jnp.ones((self.n_agents,), dtype=jnp.float32),
+                  collision_range_sq=effective_radius * effective_radius,
+                  collision_altitude=self.collision_altitude + safety_margin,
+                  block_size=self.interaction_tile_size,
+              )
+          ''')
+          replacement = ''.join('            ' + line if line.strip() else line for line in replacement.splitlines(keepends=True))
+          text = text[:start] + replacement + text[end:]
+          p.write_text(text)
+
+          # BVR finite radar state no longer needs persistent all-pair enemy masks.
+          # Dense radar functions remain compatibility/oracle helpers and form their
+          # masks transiently only when explicitly invoked.
           p = Path("aerojax/bvr_env.py")
           text = p.read_text()
-          old_cache = (
+          text = replace_once(
+              text,
               '        self._enemy_matrix = self._per_agent_team[:, None] != self._per_agent_team[None, :]\n'
-              '        self._enemy_matrix_f32 = self._enemy_matrix.astype(jnp.float32)\n'
+              '        self._enemy_matrix_f32 = self._enemy_matrix.astype(jnp.float32)\n',
+              '',
+              "BVR dense cache",
           )
-          if text.count(old_cache) != 1:
-              raise RuntimeError(f"dense BVR cache declaration: found {text.count(old_cache)} matches")
-          text = text.replace(old_cache, "", 1)
-
           old_mask = (
               '        alive = agent_states["alive"]\n'
               '        can_track = self._enemy_matrix_f32 * alive[:, None] * alive[None, :]\n'
@@ -144,85 +117,83 @@ jobs:
               '        ).astype(jnp.float32)\n'
               '        can_track = enemy_pairs * alive[:, None] * alive[None, :]\n'
           )
-          if text.count(old_mask) != 2:
-              raise RuntimeError(f"dense BVR oracle masks: found {text.count(old_mask)} matches")
+          count = text.count(old_mask)
+          if count != 2:
+              raise RuntimeError(f"BVR transient oracle masks: found {count} matches")
           text = text.replace(old_mask, new_mask)
-
-          old_count = '        enemy_track_count = jnp.sum(direct_valid, axis=1) / jnp.maximum(self.max_radar_tracks, 1)\n'
-          new_count = (
-              '        # Preserve the historical fraction-of-all-other-aircraft semantics\n'
-              '        # whenever the finite file can hold every possible contact. At large N,\n'
-              '        # eight valid local tracks represent a full local tactical picture.\n'
+          text = replace_once(
+              text,
+              '        enemy_track_count = jnp.sum(direct_valid, axis=1) / jnp.maximum(self.max_radar_tracks, 1)\n',
               '        track_count_denominator = max(min(self.max_radar_tracks, self.n_agents - 1), 1)\n'
-              '        enemy_track_count = jnp.sum(direct_valid, axis=1) / track_count_denominator\n'
+              '        enemy_track_count = jnp.sum(direct_valid, axis=1) / track_count_denominator\n',
+              "track-count normalization",
           )
-          if text.count(old_count) != 1:
-              raise RuntimeError(f"track-count normalization: found {text.count(old_count)} matches")
-          text = text.replace(old_count, new_count, 1)
           p.write_text(text)
 
+          # Permanent regressions: no task object may retain an N x N aircraft-pair
+          # array, and small-N BVR keeps its historical all-other-aircraft track cue.
           p = Path("tests/test_locality_scaling.py")
           text = p.read_text()
-          import_marker = 'import pytest\n\nfrom aerojax.base_env import _pairwise_agent_geometry\n'
-          import_replacement = 'import pytest\n\nfrom aerojax import make_scenario\nfrom aerojax.base_env import _pairwise_agent_geometry\n'
-          if text.count(import_marker) != 1:
-              raise RuntimeError("test import marker not found")
-          text = text.replace(import_marker, import_replacement, 1)
-
-          marker = "\ndef test_bvr_finite_radar_matches_dense_oracle_when_capacity_does_not_bind() -> None:\n"
-          tests = dedent('''
-
-          def test_large_environments_do_not_cache_dense_agent_pair_arrays() -> None:
-              """Large task objects must not retain static N x N aircraft-pair arrays."""
-              for name in (
-                  "wvr_100_vs_100",
-                  "bvr_100_vs_100",
-                  "bvr_ctf_100_vs_100",
-                  "waypoint_200_agent",
-              ):
-                  env = make_scenario(name, use_stochastic_obs=False, use_stochastic_comm=False)
-                  n = env.n_agents
-                  dense_attrs = []
-                  for attr, value in vars(env).items():
-                      shape = getattr(value, "shape", None)
-                      if shape is not None and tuple(shape) == (n, n):
-                          dense_attrs.append(attr)
-                  assert dense_attrs == [], (name, dense_attrs)
-
-
-          def test_bvr_track_count_normalization_preserves_small_n_semantics() -> None:
-              """A full finite track file must still encode the old all-opponent fraction."""
-              n = 4
-              teams = jnp.array([0, 1, 1, 1], dtype=jnp.int32)
-              env = make_bvr_env(
-                  n_agents=n,
-                  per_agent_team=teams,
-                  max_radar_tracks=8,
-                  radar_range=100.0,
-                  radar_horizontal_angle=jnp.pi,
-                  radar_vertical_angle=0.5 * jnp.pi,
+          if 'from aerojax import make_scenario\n' not in text:
+              text = replace_once(
+                  text,
+                  'import pytest\n\nfrom aerojax.base_env import _pairwise_agent_geometry\n',
+                  'import pytest\n\nfrom aerojax import make_scenario\nfrom aerojax.base_env import _pairwise_agent_geometry\n',
+                  "test import",
               )
-              agent_state, map_state, bvr_state = make_bvr_state(
-                  env,
-                  x=[10.0, 20.0, 21.0, 22.0],
-                  y=[10.0] * n,
-                  z=[5.0] * n,
-                  heading=[0.0, jnp.pi, jnp.pi, jnp.pi],
-              )
-              ids = bvr_state["radar_track_ids"].at[0, :3].set(jnp.array([1, 2, 3]))
-              quality = bvr_state["radar_track"].at[0, :3].set(1.0)
-              bvr_state = {**bvr_state, "radar_track_ids": ids, "radar_track": quality}
-              keys = jax.random.split(jax.random.PRNGKey(0), n)
-              obs = env._build_observations((agent_state, map_state, bvr_state), keys)
-              row_width = 8 + env._num_agent_types
-              bvr_ego_start = env.max_agent_in_vec_obs * row_width + env.obs_var_ego_count
-              np.testing.assert_allclose(
-                  np.asarray(obs[0, bvr_ego_start + 2]), np.asarray(1.0), rtol=2e-5, atol=2e-7
-              )
-          ''')
-          if marker not in text:
-              raise RuntimeError("locality test insertion marker not found")
-          p.write_text(text.replace(marker, tests + marker, 1))
+          if 'test_large_environments_do_not_cache_dense_agent_pair_arrays' not in text:
+              text += dedent('''
+
+
+              def test_large_environments_do_not_cache_dense_agent_pair_arrays() -> None:
+                  """Large task objects must not retain static N x N aircraft-pair arrays."""
+                  for name in (
+                      "wvr_100_vs_100",
+                      "bvr_100_vs_100",
+                      "bvr_ctf_100_vs_100",
+                      "waypoint_200_agent",
+                  ):
+                      env = make_scenario(name, use_stochastic_obs=False, use_stochastic_comm=False)
+                      n = env.n_agents
+                      dense_attrs = [
+                          attr
+                          for attr, value in vars(env).items()
+                          if getattr(value, "shape", None) is not None and tuple(value.shape) == (n, n)
+                      ]
+                      assert dense_attrs == [], (name, dense_attrs)
+
+
+              def test_bvr_track_count_normalization_preserves_small_n_semantics() -> None:
+                  """A full finite radar file keeps the historical all-other-aircraft fraction."""
+                  n = 4
+                  teams = jnp.array([0, 1, 1, 1], dtype=jnp.int32)
+                  env = make_bvr_env(
+                      n_agents=n,
+                      per_agent_team=teams,
+                      max_radar_tracks=8,
+                      radar_range=100.0,
+                      radar_horizontal_angle=jnp.pi,
+                      radar_vertical_angle=0.5 * jnp.pi,
+                  )
+                  agent_state, map_state, bvr_state = make_bvr_state(
+                      env,
+                      x=[10.0, 20.0, 21.0, 22.0],
+                      y=[10.0] * n,
+                      z=[5.0] * n,
+                      heading=[0.0, jnp.pi, jnp.pi, jnp.pi],
+                  )
+                  ids = bvr_state["radar_track_ids"].at[0, :3].set(jnp.array([1, 2, 3]))
+                  quality = bvr_state["radar_track"].at[0, :3].set(1.0)
+                  bvr_state = {**bvr_state, "radar_track_ids": ids, "radar_track": quality}
+                  keys = jax.random.split(jax.random.PRNGKey(0), n)
+                  obs = env._build_observations((agent_state, map_state, bvr_state), keys)
+                  row_width = 8 + env._num_agent_types
+                  bvr_ego_start = env.max_agent_in_vec_obs * row_width + env.obs_var_ego_count
+                  np.testing.assert_allclose(
+                      np.asarray(obs[0, bvr_ego_start + 2]), np.asarray(1.0), rtol=2e-5, atol=2e-7
+                  )
+              ''')
+          p.write_text(text)
           PY
       - name: Format, lint, and compile
         run: |
