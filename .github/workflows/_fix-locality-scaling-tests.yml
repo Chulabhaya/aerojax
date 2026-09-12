@@ -55,3 +55,5 @@ jobs:
           git add -A
           git commit -m "Harden exact locality scaling regressions"
           git push origin HEAD:scale-100v100-locality
+
+# registered before this triggering push
