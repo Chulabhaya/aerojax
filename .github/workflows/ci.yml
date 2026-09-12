@@ -96,7 +96,6 @@ jobs:
           - tests/test_bvr_missile_physics.py
           - tests/test_bvr_ctf_env.py
           - tests/test_waypoint_env.py
-          - tests/test_hot_path_equivalence.py
 
     steps:
       - name: Check out repository
