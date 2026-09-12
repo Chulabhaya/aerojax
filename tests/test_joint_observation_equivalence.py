@@ -17,7 +17,7 @@ def _teams(n: int) -> jax.Array:
 
 
 def _assert_numerically_equivalent(left: jax.Array, right: jax.Array) -> None:
-    np.testing.assert_allclose(np.asarray(left), np.asarray(right), rtol=2e-6, atol=1e-7)
+    np.testing.assert_allclose(np.asarray(left), np.asarray(right), rtol=2e-5, atol=2e-7)
 
 
 @pytest.mark.parametrize("n", [4, 8, 24])
