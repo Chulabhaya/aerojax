@@ -35,6 +35,14 @@ EXPECTED_SCENARIOS = [
     "waypoint_formation",
     "waypoint_multi_agent",
     "waypoint_large_team",
+    "wvr_32_vs_32",
+    "wvr_100_vs_100",
+    "bvr_32_vs_32",
+    "bvr_100_vs_100",
+    "bvr_ctf_32_vs_32",
+    "bvr_ctf_100_vs_100",
+    "waypoint_64_agent",
+    "waypoint_200_agent",
 ]
 
 
@@ -91,21 +99,29 @@ def test_scenario_builder_can_select_waypoint_environment():
     assert env.n_agents == 1
 
 
-def test_large_builtin_scenarios_expose_every_aircraft_row():
-    """Large-N built-ins widen fixed observations instead of silently dropping agents."""
-    for name, expected_agents in [
+def test_large_builtin_scenarios_use_one_bounded_local_aircraft_schema():
+    """Large built-ins keep ego plus at most eight other aircraft rows."""
+    cases = [
         ("wvr_8_vs_8", 16),
         ("wvr_12_vs_12", 24),
+        ("wvr_32_vs_32", 64),
+        ("wvr_100_vs_100", 200),
         ("bvr_8_vs_8", 16),
         ("bvr_12_vs_12", 24),
+        ("bvr_32_vs_32", 64),
+        ("bvr_100_vs_100", 200),
         ("bvr_ctf_8_vs_8", 16),
         ("bvr_ctf_12_vs_12", 24),
-        ("waypoint_multi_agent", 8),
-        ("waypoint_large_team", 12),
-    ]:
+        ("bvr_ctf_32_vs_32", 64),
+        ("bvr_ctf_100_vs_100", 200),
+        ("waypoint_64_agent", 64),
+        ("waypoint_200_agent", 200),
+    ]
+    for name, expected_agents in cases:
         env = make_scenario(name)
         assert env.n_agents == expected_agents
-        assert env.max_agent_in_vec_obs >= expected_agents
+        assert env.local_aircraft_capacity == 8
+        assert env.max_agent_in_vec_obs == min(expected_agents, 9)
 
 
 def test_builtin_reward_defaults_are_sparse_and_event_driven():

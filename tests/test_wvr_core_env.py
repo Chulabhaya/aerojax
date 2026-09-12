@@ -31,7 +31,10 @@ def test_reset_is_deterministic_and_within_declared_bounds(key):
 
     agent_state, map_state = state_a
     assert int(map_state["episode_length"]) == 0
-    assert agent_state["tracked"].shape == (env.n_agents, env.n_agents)
+    assert agent_state["tracked_ids"].shape == (env.n_agents, env.local_track_capacity)
+    assert agent_state["tracked"].shape == (env.n_agents, env.local_track_capacity)
+    assert agent_state["contact_ids"].shape == (env.n_agents, max(env.local_aircraft_capacity, 1))
+    assert agent_state["contact_valid"].shape == agent_state["contact_ids"].shape
     assert jnp.all(agent_state["x"] >= 0.0)
     assert jnp.all(agent_state["x"] <= env.limits[0])
     assert jnp.all(agent_state["y"] >= 0.0)

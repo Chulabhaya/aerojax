@@ -5,7 +5,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-from tests.helpers import agent_feature_rows, make_env, make_state
+from tests.helpers import agent_feature_rows, make_env, make_state, wvr_track_quality
 
 
 def test_forward_cone_detection_populates_enemy_observation():
@@ -135,8 +135,8 @@ def test_damage_reduces_health_when_lock_is_in_weapon_cone():
         state, jnp.zeros((2, 3), dtype=jnp.float32), jax.random.PRNGKey(4)
     )
 
-    assert next_state[0]["tracked"][0, 1] > 0.0
-    assert next_state[0]["tracked"][1, 0] > 0.0
+    assert wvr_track_quality(next_state[0], observer=0, target=1) > 0.0
+    assert wvr_track_quality(next_state[0], observer=1, target=0) > 0.0
     assert jnp.all(next_state[0]["health"] < state[0]["health"])
 
 

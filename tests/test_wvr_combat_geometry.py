@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tests.helpers import agent_feature_rows, make_env, make_state
+from tests.helpers import agent_feature_rows, make_env, make_state, wvr_track_quality
 
 
 def _visible_to_agent0(env, state):
@@ -126,8 +126,8 @@ def test_damage_cone_boundary_controls_lock_even_when_view_cone_is_wider():
         view_only_state, jnp.zeros((2, 3), dtype=jnp.float32), jax.random.PRNGKey(1)
     )
 
-    assert locked_next[0]["tracked"][1, 0] > 0.0
-    assert view_only_next[0]["tracked"][1, 0] == 0.0
+    assert wvr_track_quality(locked_next[0], observer=0, target=1) > 0.0
+    assert wvr_track_quality(view_only_next[0], observer=0, target=1) == 0.0
 
 
 def test_roll_rotates_sensor_frame_for_vertical_cone_geometry():
@@ -247,7 +247,7 @@ def test_damage_tracking_has_min_time_reset_and_max_saturation():
     _, broken_state, _, _, _ = env.step(
         (broken_agent_state, map_state), actions, jax.random.PRNGKey(99)
     )
-    assert broken_state[0]["tracked"][1, 0] == 0.0
+    assert wvr_track_quality(broken_state[0], observer=0, target=1) == 0.0
 
     # At/above max tracking time, damage multiplier saturates at max-min.
     saturated_tracked = jnp.zeros((2, 2), dtype=jnp.float32).at[1, 0].set(env.max_tracking_time)
@@ -284,8 +284,14 @@ def test_observation_body_frame_forward_right_up_and_sort_order():
         heading=[0.0, 0.0, 0.0, 0.0],
         speed=[300.0, 310.0, 320.0, 330.0],
     )
-    has_detected = jnp.zeros((4, 4), dtype=jnp.float32).at[:, 0].set(1.0)
-    obs0 = env.get_observation(state, has_detected, jnp.zeros(4), jax.random.PRNGKey(0), agent_id=0)
+    agent_state, map_state = state
+    contact_ids = agent_state["contact_ids"].at[0, :3].set(jnp.array([1, 2, 3]))
+    contact_valid = agent_state["contact_valid"].at[0, :3].set(True)
+    state = (
+        {**agent_state, "contact_ids": contact_ids, "contact_valid": contact_valid},
+        map_state,
+    )
+    obs0 = env.get_observation(state, None, None, jax.random.PRNGKey(0), agent_id=0)
     rows = agent_feature_rows(env, obs0)
 
     assert jnp.all(rows[:, 0] == 1.0)

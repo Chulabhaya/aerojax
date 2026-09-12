@@ -1,4 +1,4 @@
-"""Regression checks for joint all-agent observation construction."""
+"""Regression checks for finite joint/local observation construction."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 
 from aerojax import AeroJAXBVR, AeroJAXBVRCaptureFlag, AeroJAXWVR
-from aerojax.base_env import _pairwise_agent_geometry
 
 
 def _teams(n: int) -> jax.Array:
@@ -21,93 +20,79 @@ def _assert_numerically_equivalent(left: jax.Array, right: jax.Array) -> None:
 
 
 @pytest.mark.parametrize("n", [4, 8, 24])
-@pytest.mark.parametrize("stochastic_comm", [False, True])
-def test_wvr_joint_builder_matches_scalar_vmap(n: int, stochastic_comm: bool) -> None:
+def test_wvr_scalar_compatibility_matches_finite_joint_builder(n: int) -> None:
     env = AeroJAXWVR(
         n_agents=n,
         per_agent_team=_teams(n),
         maps="empty",
         use_stochastic_obs=False,
-        use_stochastic_comm=stochastic_comm,
-        max_agent_in_vec_obs=min(n, 15),
+        use_stochastic_comm=False,
     )
     _, state = env.reset(jax.random.key(100 + n))
-    agent_state, _ = state
-    geometry = _pairwise_agent_geometry(agent_state)
-
-    idx = jnp.arange(n)
-    target = idx[:, None]
-    observer = idx[None, :]
-    has_detected = (
-        (env._per_agent_team[:, None] != env._per_agent_team[None, :])
-        & (((target + 2 * observer) % 3) != 0)
-    ).astype(jnp.float32)
-    keys = jax.random.split(jax.random.key(701 + n), n)
-    distance = geometry["distance"].T
-
-    joint_seen = env._get_seen_masks_all(has_detected, agent_state["alive"], distance, keys)
-    scalar_seen = jax.vmap(env._get_seen_mask, in_axes=(None, None, 0, 0, 0))(
-        has_detected,
-        agent_state["alive"],
-        distance,
-        keys,
-        env._agent_indices,
+    root_key = jax.random.key(701 + n)
+    obs_keys = jax.random.split(root_key, n)
+    joint = env._build_local_observations(state, obs_keys)
+    scalar = jnp.stack(
+        [env.get_observation(state, None, None, root_key, i) for i in range(n)],
+        axis=0,
     )
-    np.testing.assert_array_equal(np.asarray(joint_seen), np.asarray(scalar_seen))
+    _assert_numerically_equivalent(joint, scalar)
+    assert joint.shape == (n, env.observation_space.shape[0])
+    assert env.max_agent_in_vec_obs == min(n, 9)
 
-    joint = env._build_observations(state, has_detected, geometry, keys)
-    legacy = env.v_get_observation(
-        state,
-        has_detected,
-        distance,
-        keys,
-        env._agent_indices,
+
+def test_wvr_stochastic_local_observations_are_key_deterministic() -> None:
+    env = AeroJAXWVR(
+        n_agents=24,
+        per_agent_team=_teams(24),
+        maps="empty",
+        use_stochastic_obs=True,
+        use_stochastic_comm=True,
     )
-    _assert_numerically_equivalent(joint, legacy)
+    _, state = env.reset(jax.random.key(811))
+    keys = jax.random.split(jax.random.key(812), env.n_agents)
+    first = env._build_local_observations(state, keys)
+    second = env._build_local_observations(state, keys)
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(second))
 
 
 @pytest.mark.parametrize("env_cls", [AeroJAXBVR, AeroJAXBVRCaptureFlag])
 @pytest.mark.parametrize("n", [4, 8])
-def test_bvr_joint_builder_matches_scalar_vmap_during_rollout(env_cls, n: int) -> None:
+def test_bvr_scalar_compatibility_matches_finite_builder_during_rollout(env_cls, n: int) -> None:
     env = env_cls(
         n_agents=n,
         per_agent_team=_teams(n),
         maps="empty",
         use_stochastic_obs=False,
         use_stochastic_comm=False,
-        max_agent_in_vec_obs=n,
         max_episode_length=200,
     )
     obs, state = env.reset(jax.random.key(900 + n))
     assert obs.shape == (n, env.observation_space.shape[0])
 
-    for step in range(6):
-        key = jax.random.key(1200 + 31 * n + step)
+    for step_index in range(6):
+        key = jax.random.key(1200 + 31 * n + step_index)
         flight = jax.random.uniform(jax.random.fold_in(key, 1), (n, 3), minval=-0.45, maxval=0.45)
-        fire = jnp.where((jnp.arange(n) + step) % 3 == 0, 1.0, -1.0)[:, None]
+        fire = jnp.where((jnp.arange(n) + step_index) % 3 == 0, 1.0, -1.0)[:, None]
         actions = jnp.concatenate([flight, fire], axis=1)
         obs, state, _, _, _ = env.step(state, actions, key)
+        expected = env._build_observations(state, jax.random.split(key, n))
+        _assert_numerically_equivalent(obs, expected)
 
-        bvr_state = state[2]
-        obs_keys = jax.random.split(key, n)
-        legacy = env.v_get_observation(
-            state,
-            bvr_state["radar_track"],
-            jnp.zeros(n, dtype=jnp.float32),
-            obs_keys,
-            env._agent_indices,
+        scalar = jnp.stack(
+            [env.get_observation(state, None, None, key, i) for i in range(n)],
+            axis=0,
         )
-        _assert_numerically_equivalent(obs, legacy)
+        _assert_numerically_equivalent(expected, scalar)
 
 
-def test_joint_paths_jit_and_vmap() -> None:
+def test_finite_paths_jit_and_outer_vmap() -> None:
     env = AeroJAXBVR(
         n_agents=8,
         per_agent_team=_teams(8),
         maps="empty",
         use_stochastic_obs=False,
         use_stochastic_comm=False,
-        max_agent_in_vec_obs=8,
     )
     reset = jax.jit(env.reset)
     step = jax.jit(env.step)

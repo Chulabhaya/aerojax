@@ -13,6 +13,7 @@ from aerojax.base_env import (
 from aerojax.locality import (
     block_target_ids,
     compose_local_slots,
+    merge_nearest,
     observer_target_geometry,
     select_nearest_from_ids,
     tiled_collision_mask,
@@ -979,6 +980,66 @@ class AeroJAXBVR(AeroJAXBase):
             return vector_obs
         return jnp.concatenate([vector_obs] + additional_obs)
 
+    def _fused_contact_file(
+        self, agent_states: dict, bvr_state: dict
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Fuse direct and all in-range teammate radar files into a bounded picture.
+
+        Every live same-team aircraft inside ``datalink_range`` may contribute its
+        finite radar file, even when that teammate is not one of the aircraft shown
+        in the observer's local aircraft rows. Candidate teammates are scanned in
+        fixed-width blocks, and only the nearest ``max_fused_contacts`` unique hostile
+        target IDs are retained. Thus datalink semantics remain exact with respect to
+        physical range while persistent/temporary memory stays bounded.
+        """
+        track_ids = bvr_state["radar_track_ids"]
+        track_quality = bvr_state["radar_track"]
+        direct_valid = (track_ids >= 0) & (track_quality >= self.min_launch_track_quality)
+        fused = select_nearest_from_ids(
+            agent_states, track_ids, direct_valid, self.max_fused_contacts
+        )
+
+        n = self.n_agents
+        block = self.interaction_tile_size
+        n_blocks = (n + block - 1) // block
+        observers = self._agent_indices[:, None]
+        alive = agent_states["alive"] > 0
+        datalink_range_sq = self.datalink_range * self.datalink_range
+
+        def body(i, carry):
+            friend_ids, valid_friend_ids = block_target_ids(n, i, block)
+            friend_geometry = observer_target_geometry(agent_states, friend_ids, valid_friend_ids)
+            friend_ok = (
+                valid_friend_ids[None, :]
+                & alive[:, None]
+                & alive[friend_ids][None, :]
+                & (self._per_agent_team[friend_ids][None, :] == self._per_agent_team[:, None])
+                & (friend_ids[None, :] != observers)
+                & (friend_geometry["dist_sq"] <= datalink_range_sq)
+            )
+
+            contributed_ids = track_ids[friend_ids]
+            contributed_valid = (contributed_ids >= 0) & (
+                track_quality[friend_ids] >= self.min_launch_track_quality
+            )
+            candidate_ids = jnp.broadcast_to(
+                contributed_ids[None, :, :],
+                (n, block, self.max_radar_tracks),
+            ).reshape(n, -1)
+            candidate_valid = (friend_ok[:, :, None] & contributed_valid[None, :, :]).reshape(n, -1)
+            candidate_geometry = observer_target_geometry(
+                agent_states, candidate_ids, candidate_valid
+            )
+            return merge_nearest(
+                *carry,
+                candidate_ids,
+                candidate_geometry["dist_sq"],
+                candidate_valid,
+                self.max_fused_contacts,
+            )
+
+        return jax.lax.fori_loop(0, n_blocks, body, fused)
+
     def _inbound_missile_file(
         self, agent_states: dict, bvr_state: dict
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -1046,17 +1107,7 @@ class AeroJAXBVR(AeroJAXBase):
             relation="friendly",
             max_range=self.datalink_range,
         )
-        safe_friends = jnp.clip(friend_ids, 0, self.n_agents - 1)
-        shared_ids = track_ids[safe_friends].reshape(self.n_agents, -1)
-        shared_valid = (direct_valid[safe_friends] & friend_valid[:, :, None]).reshape(
-            self.n_agents, -1
-        )
-        hostile_ids, _, hostile_valid = select_nearest_from_ids(
-            agent_states,
-            jnp.concatenate([track_ids, shared_ids], axis=1),
-            jnp.concatenate([direct_valid, shared_valid], axis=1),
-            self.max_fused_contacts,
-        )
+        hostile_ids, _, hostile_valid = self._fused_contact_file(agent_states, bvr_state)
         # Observation hostiles use the same eight-contact fused tactical picture; if a
         # caller chooses a smaller local-aircraft capacity it is truncated here.
         hostile_ids = hostile_ids[:, :k]
@@ -1146,7 +1197,7 @@ class AeroJAXBVR(AeroJAXBase):
         """Compatibility scalar accessor for the finite joint BVR observation builder."""
         del has_detected, took_damage
         keys = jax.random.split(rng, self.n_agents)
-        return self._build_observations(states, keys)[agent_id]
+        return AeroJAXBVR._build_observations(self, states, keys)[agent_id]
 
     def get_render_data(self, states: tuple[dict, dict, dict]):
         """Return aircraft render metadata plus active missile positions."""

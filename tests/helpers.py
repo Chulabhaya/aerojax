@@ -47,6 +47,13 @@ def _legacy_wvr_tracks_to_file(env: AeroJAXWVR, tracked) -> tuple[jax.Array, jax
     return jnp.asarray(ids), jnp.asarray(quality)
 
 
+def wvr_track_quality(agent_state: dict, observer: int, target: int) -> jax.Array:
+    """Return one observer-target lock quality from the finite WVR track file."""
+    ids = agent_state["tracked_ids"][observer]
+    quality = agent_state["tracked"][observer]
+    return jnp.max(jnp.where(ids == target, quality, 0.0))
+
+
 def make_state(
     env: AeroJAXWVR,
     *,
