@@ -1,0 +1,101 @@
+name: Benchmark joint observations
+
+on:
+  push:
+    branches: [refactor-joint-observations]
+    paths:
+      - .github/workflows/benchmark-joint-observations.yml
+
+permissions:
+  contents: read
+
+env:
+  JAX_PLATFORM_NAME: cpu
+  JAX_PLATFORMS: cpu
+  XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refactor-joint-observations
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install branch dependencies
+        run: python -m pip install -e .
+      - name: Benchmark main and branch
+        run: |
+          cat > /tmp/bench_aerojax.py <<'PY'
+          import os
+          import sys
+          import time
+          import jax
+          import jax.numpy as jnp
+
+          sys.path.insert(0, os.environ["AEROJAX_SRC"])
+          from aerojax import AeroJAXBVR, AeroJAXWVR
+
+          def teams(n):
+              return jnp.concatenate([
+                  jnp.zeros(n // 2, dtype=jnp.int32),
+                  jnp.ones(n - n // 2, dtype=jnp.int32),
+              ])
+
+          def run(kind, n):
+              cls = AeroJAXWVR if kind == "wvr" else AeroJAXBVR
+              kwargs = dict(
+                  n_agents=n,
+                  per_agent_team=teams(n),
+                  maps="empty",
+                  max_agent_in_vec_obs=n,
+                  max_episode_length=10000,
+                  use_stochastic_obs=False,
+                  use_stochastic_comm=False,
+              )
+              env = cls(**kwargs)
+              action_dim = env.action_dim
+              actions = jnp.zeros((64, n, action_dim), dtype=jnp.float32)
+              if action_dim == 4:
+                  actions = actions.at[:, :, 3].set(-1.0)
+
+              def rollout(state, base_key, action_seq):
+                  def body(carry, xs):
+                      state, key = carry
+                      action, step_id = xs
+                      key, step_key = jax.random.split(key)
+                      _, state, _, _, _ = env.step(state, action, step_key)
+                      return (state, key), None
+                  return jax.lax.scan(
+                      body,
+                      (state, base_key),
+                      (action_seq, jnp.arange(action_seq.shape[0])),
+                  )[0][0]
+
+              compiled = jax.jit(rollout)
+              _, state = env.reset(jax.random.key(0))
+              state = compiled(state, jax.random.key(1), actions)
+              jax.tree.leaves(state)[0].block_until_ready()
+              repeats = 8
+              start = time.perf_counter()
+              for i in range(repeats):
+                  state = compiled(state, jax.random.key(10 + i), actions)
+              jax.tree.leaves(state)[0].block_until_ready()
+              elapsed = time.perf_counter() - start
+              steps = repeats * actions.shape[0]
+              print(f"{kind} n={n}: {steps / elapsed:.2f} env-steps/s ({elapsed:.4f}s)")
+
+          for kind in ("wvr", "bvr"):
+              for n in (16, 24):
+                  run(kind, n)
+          PY
+          git worktree add /tmp/aerojax-main origin/main
+          echo "=== main ==="
+          AEROJAX_SRC=/tmp/aerojax-main python /tmp/bench_aerojax.py
+          echo "=== refactor-joint-observations ==="
+          AEROJAX_SRC="$GITHUB_WORKSPACE" python /tmp/bench_aerojax.py
