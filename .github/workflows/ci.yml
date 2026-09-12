@@ -72,6 +72,7 @@ jobs:
       - name: Collect pytest suite
         run: python -m pytest --collect-only -q
 
+  # Exact locality/capacity regressions stay in normal CI after one-shot scale stress is removed.
   tests:
     name: Tests (${{ matrix.test_file }})
     runs-on: ubuntu-latest
