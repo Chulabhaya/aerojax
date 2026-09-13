@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from tests.helpers import agent_feature_rows, make_env, make_state, wvr_track_quality
 
@@ -79,33 +80,22 @@ def test_deterministic_comm_does_not_leak_enemy_observer_detections():
         y=[1.0, 1.0, 1.0],
         z=[5.0, 5.0, 5.0],
     )
-    # Matrix convention: rows are targets, columns are observers. Only the enemy
-    # observer (agent 2) sees target agent 1. Agent 0 must not receive that column.
-    has_detected = jnp.array(
-        [
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [0.0, 0.0, 0.0],
-        ],
-        dtype=jnp.float32,
-    )
+    # Only enemy observer 2 has a contact, and that contact is ally 1. Agent 0 may
+    # communicate with ally 1, but must never consume observer 2's enemy-team file.
+    agent_state, map_state = state
+    contact_ids = agent_state["contact_ids"].at[2, 0].set(1)
+    contact_valid = agent_state["contact_valid"].at[2, 0].set(True)
+    state = ({**agent_state, "contact_ids": contact_ids, "contact_valid": contact_valid}, map_state)
 
-    distance = jnp.sqrt(
-        jnp.square(state[0]["x"][0] - state[0]["x"])
-        + jnp.square(state[0]["y"][0] - state[0]["y"])
-        + jnp.square(state[0]["z"][0] - state[0]["z"])
+    obs = env._build_local_observations(
+        state, jax.random.split(jax.random.PRNGKey(3), env.n_agents)
     )
-    seen = env._get_seen_mask(
-        has_detected,
-        state[0]["alive"],
-        distance,
-        jax.random.PRNGKey(3),
-        agent_id=0,
-    )
+    rows = agent_feature_rows(env, obs[0])
+    seen = np.asarray(rows[:, 0]) > 0.5
+    same_team = np.asarray(rows[:, 1]) > 0.5
 
-    assert bool(seen[0])  # self
-    assert bool(seen[1])  # deterministic same-team comm reveals live ally/self diagonal
-    assert not bool(seen[2])  # enemy observer's detections must not leak across teams
+    assert np.sum(seen & same_team) == 2  # ego + communicating ally
+    assert np.sum(seen & ~same_team) == 0  # enemy observer's file cannot leak across teams
 
 
 def test_damage_reduces_health_when_lock_is_in_weapon_cone():

@@ -2,9 +2,9 @@
 
 The base class is intentionally not a trainable environment. It owns only code that
 all task variants reuse: aircraft dynamics, heuristic autopilot dynamics, map/reset
-sampling, local/tiled interaction geometry, render metadata, and vectorized API setup. WVR, BVR,
-and Waypoint each define their own state schema, sensors/objectives, rewards, and
-complete ``reset``/``step``/``get_observation`` hot paths in separate modules.
+sampling, local/tiled interaction geometry, render metadata, and vectorized API setup.
+WVR, BVR, BVR CTF, and Waypoint define their task-specific state, observations,
+rewards, and complete ``reset``/``step``/``get_observation`` hot paths separately.
 
 Based on Gigastep: https://github.com/mlech26l/gigastep
 """
@@ -42,65 +42,6 @@ def _aircraft_forward_vector(agent_states: dict) -> jax.Array:
     return jnp.stack([cos_pitch * cos_heading, cos_pitch * sin_heading, sin_pitch], axis=-1)
 
 
-def _pairwise_agent_geometry(agent_states: dict) -> dict[str, jax.Array]:
-    """Pairwise line-of-sight geometry with rows=targets and cols=observers."""
-    dx = agent_states["x"][:, None] - agent_states["x"][None, :]
-    dy = agent_states["y"][:, None] - agent_states["y"][None, :]
-    dz = agent_states["z"][:, None] - agent_states["z"][None, :]
-    dist_sq = dx * dx + dy * dy + dz * dz
-
-    cos_pitch = jnp.cos(agent_states["pitch"])
-    sin_pitch = jnp.sin(agent_states["pitch"])
-    cos_heading = jnp.cos(agent_states["heading"])
-    sin_heading = jnp.sin(agent_states["heading"])
-    forward_x = cos_pitch * cos_heading
-    forward_y = cos_pitch * sin_heading
-    forward_z = sin_pitch
-
-    right_norm = jnp.sqrt(forward_x * forward_x + forward_y * forward_y)
-    right_x_raw = -forward_y / jnp.maximum(right_norm, 1e-6)
-    right_y_raw = forward_x / jnp.maximum(right_norm, 1e-6)
-    right_x = jnp.where(right_norm > 1e-6, right_x_raw, 1.0)
-    right_y = jnp.where(right_norm > 1e-6, right_y_raw, 0.0)
-    right_z = jnp.zeros_like(right_x)
-
-    up_x = -forward_z * right_y
-    up_y = forward_z * right_x
-    up_z = forward_x * right_y - forward_y * right_x
-
-    roll = agent_states["roll"]
-    cos_roll = jnp.cos(roll)
-    sin_roll = jnp.sin(roll)
-    body_right_x = cos_roll * right_x - sin_roll * up_x
-    body_right_y = cos_roll * right_y - sin_roll * up_y
-    body_right_z = cos_roll * right_z - sin_roll * up_z
-    body_up_x = sin_roll * right_x + cos_roll * up_x
-    body_up_y = sin_roll * right_y + cos_roll * up_y
-    body_up_z = sin_roll * right_z + cos_roll * up_z
-
-    los_forward = dx * forward_x[None, :] + dy * forward_y[None, :] + dz * forward_z[None, :]
-    los_right = dx * body_right_x[None, :] + dy * body_right_y[None, :] + dz * body_right_z[None, :]
-    los_up = dx * body_up_x[None, :] + dy * body_up_y[None, :] + dz * body_up_z[None, :]
-
-    yaw_error = jnp.arctan2(los_right, los_forward)
-    pitch_error = jnp.arctan2(
-        los_up,
-        jnp.maximum(jnp.sqrt(jnp.maximum(0.0, los_forward**2 + los_right**2)), 1e-6),
-    )
-    return {
-        "dx": dx,
-        "dy": dy,
-        "dz": dz,
-        "dist_sq": dist_sq,
-        "distance": jnp.sqrt(jnp.maximum(dist_sq, 0.0)),
-        "body_x": los_forward,
-        "body_y": los_right,
-        "body_z": los_up,
-        "yaw_error": yaw_error,
-        "pitch_error": pitch_error,
-    }
-
-
 class AeroJAXBase(ABC):
     """Shared aircraft, map, geometry, and vectorization utilities."""
 
@@ -127,14 +68,14 @@ class AeroJAXBase(ABC):
         limit_z: float = 15,
         n_agents: int = 10,
         maps: str = "empty",
-        per_agent_type: jax.Array = None,
-        per_agent_thrust: jax.Array = None,
-        per_agent_max_health: jax.Array = None,
-        per_agent_range: jax.Array = None,
-        per_agent_damage_range: jax.Array = None,
-        per_agent_team: jax.Array = None,
-        per_agent_idle_reward: jax.Array = None,
-        num_agent_types: int = None,
+        per_agent_type: jax.Array | None = None,
+        per_agent_thrust: jax.Array | None = None,
+        per_agent_max_health: jax.Array | None = None,
+        per_agent_range: jax.Array | None = None,
+        per_agent_damage_range: jax.Array | None = None,
+        per_agent_team: jax.Array | None = None,
+        per_agent_idle_reward: jax.Array | None = None,
+        num_agent_types: int | None = None,
         reward_game_won=5.0,
         reward_defeat_one_opponent=2.0,
         reward_detection=0,
@@ -148,7 +89,7 @@ class AeroJAXBase(ABC):
         local_aircraft_capacity: int = 8,
         local_track_capacity: int = 8,
         interaction_tile_size: int = 32,
-        max_episode_length: int = 1000,
+        max_episode_length: int | None = 1000,
         episode_ends_one_team_dead: bool = True,
         heuristic_model_team0: bool = False,
         heuristic_model_team1: bool = False,
@@ -201,7 +142,7 @@ class AeroJAXBase(ABC):
             divide_reward_by_team_size: Normalize team event counts by each team's initial
                 roster size. Shared team reward magnitudes therefore stay comparable as N
                 changes. Defaults to True.
-            max_agent_in_vec_obs: Optional legacy total aircraft-row capacity, including ego.
+            max_agent_in_vec_obs: Optional explicit total aircraft-row capacity, including ego.
                 If omitted, observations use ego plus ``local_aircraft_capacity`` other aircraft.
             local_aircraft_capacity: Maximum other-aircraft contacts exposed to one agent.
                 Defaults to 8 for every scenario scale.
@@ -221,8 +162,8 @@ class AeroJAXBase(ABC):
         if max_agent_in_vec_obs is None:
             self.max_agent_in_vec_obs = min(self.n_agents, self.local_aircraft_capacity + 1)
         else:
-            # Preserve the historical explicit override for custom callers/tests: the
-            # legacy value counts ego. Built-ins intentionally use the unified local cap.
+            # An explicit total row count includes ego. Built-ins use the unified
+            # ``local_aircraft_capacity`` control instead.
             self.max_agent_in_vec_obs = min(self.n_agents, max(int(max_agent_in_vec_obs), 1))
             self.local_aircraft_capacity = max(self.max_agent_in_vec_obs - 1, 0)
         self.local_track_capacity = max(int(local_track_capacity), 1)
@@ -468,7 +409,7 @@ class AeroJAXBase(ABC):
         # reset/step/observation vmaps are configured by concrete subclasses after their
         # action and observation schemas are known.
         self._v_step_agents = jax.vmap(self._step_agents, in_axes=(0, 0, 0))
-        self._v_heuristic_step_agents = jax.vmap(self._heuristic_step_agents, in_axes=(0, 0, 0))
+        self._v_heuristic_step_agents = jax.vmap(self._heuristic_step_agents, in_axes=(0, 0))
 
     def _configure_environment_api(
         self,
@@ -527,7 +468,7 @@ class AeroJAXBase(ABC):
         """Return zero-sum attrition values normalized by each side's initial roster.
 
         A loss is converted to a fraction of the roster that actually suffered it.
-        This preserves the historical symmetric-team behavior while keeping custom
+        This preserves symmetric-team behavior while keeping custom
         asymmetric scenarios zero-sum and scale-independent.
         """
         team0_loss_fraction = team0_losses * self._team_event_scale(0)
@@ -571,9 +512,7 @@ class AeroJAXBase(ABC):
 
     # Shared physics models.
 
-    def _heuristic_step_agents(
-        self, state: dict, action: jax.Array, _max_thrust_unused: float
-    ) -> dict:
+    def _heuristic_step_agents(self, state: dict, action: jax.Array) -> dict:
         """Step one scripted aircraft with high-level autopilot setpoints.
 
         The heuristic model is used by rule-based opponents and debugging scripts. Its
@@ -586,8 +525,6 @@ class AeroJAXBase(ABC):
         Args:
             state: Single-agent aircraft state.
             action: Setpoint action ``[heading, speed, altitude]`` in ``[-1, 1]``.
-            _max_thrust_unused: Kept for signature compatibility with the learned
-                physics kernel; the autopilot computes speed response directly.
 
         Returns:
             Updated single-agent aircraft state with the same fixed keys.
@@ -1270,7 +1207,7 @@ class AeroJAXBase(ABC):
     ) -> dict:
         """Step a homogeneous group of agents with one physics model."""
         if use_heuristic:
-            return self._v_heuristic_step_agents(agent_states, actions, self._per_agent_thrust)
+            return self._v_heuristic_step_agents(agent_states, actions)
         return self._v_step_agents(agent_states, actions, self._per_agent_thrust)
 
     def _step_indexed_physics_model(
@@ -1285,9 +1222,9 @@ class AeroJAXBase(ABC):
             lambda x: jnp.take(x, team_indices, axis=0), agent_states
         )
         team_actions = jnp.take(actions, team_indices, axis=0)
-        team_thrust = jnp.take(self._per_agent_thrust, team_indices, axis=0)
         if use_heuristic:
-            return self._v_heuristic_step_agents(team_states, team_actions, team_thrust)
+            return self._v_heuristic_step_agents(team_states, team_actions)
+        team_thrust = jnp.take(self._per_agent_thrust, team_indices, axis=0)
         return self._v_step_agents(team_states, team_actions, team_thrust)
 
     def _step_agent_models(self, agent_states: dict, actions: jax.Array) -> dict:
@@ -1334,8 +1271,8 @@ class AeroJAXBase(ABC):
 
         ``selected_indices`` is observer-major and must put ego in column zero.  Every
         later column is a bounded local contact.  The row encoding is intentionally the
-        same as the historical observation schema so MAPX and existing policies only
-        see the deliberate change in which contacts are exposed.
+        same as the established observation row schema so MAPX sees only the deliberate
+        change in which contacts are exposed.
         """
         safe = jnp.clip(selected_indices, 0, max(self.n_agents - 1, 0))
         geometry = observer_target_geometry(agent_states, safe, selected_valid)
@@ -1375,86 +1312,6 @@ class AeroJAXBase(ABC):
             ],
             axis=2,
         ).reshape(self.n_agents, -1)
-        ego_attitude = jnp.stack(
-            [
-                (agent_states["angle_of_attack"] - self.angle_of_attack_min)
-                / (self.angle_of_attack_max - self.angle_of_attack_min),
-                (agent_states["flight_path_angle"] - self.flight_path_angle_min)
-                / (self.flight_path_angle_max - self.flight_path_angle_min),
-                (agent_states["pitch"] - self.pitch_angle_min)
-                / (self.pitch_angle_max - self.pitch_angle_min),
-                (agent_states["roll"] - self.roll_min) / (self.roll_max - self.roll_min),
-            ],
-            axis=1,
-        ).astype(jnp.float32)
-        return aircraft_rows, ego_attitude
-
-    def _build_aircraft_observation_rows_all(
-        self,
-        agent_states: dict,
-        geometry: dict[str, jax.Array],
-        seen: jax.Array,
-        selected_indices: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
-        """Build aircraft rows for all observers from one pairwise geometry cache.
-
-        ``geometry`` uses the environment convention ``[target, observer]`` while
-        ``seen`` and ``selected_indices`` are observer-major. The returned row tensor
-        is flattened per observer to match the historical scalar observation builder.
-        """
-        selected_indices = selected_indices[:, : self.max_agent_in_vec_obs]
-        observer_indices = self._agent_indices
-        eye = observer_indices[:, None] == observer_indices[None, :]
-
-        body_x = geometry["body_x"].T
-        body_y = geometry["body_y"].T
-        body_z = geometry["body_z"].T
-        rel_heading = _wrap_pi(agent_states["heading"][None, :] - agent_states["heading"][:, None])
-        rel_v = agent_states["v"][None, :] - agent_states["v"][:, None]
-
-        body_x = jnp.where(eye, agent_states["x"][:, None], body_x)
-        body_y = jnp.where(eye, agent_states["y"][:, None], body_y)
-        body_z = jnp.where(eye, agent_states["z"][:, None], body_z)
-        rel_heading = jnp.where(eye, agent_states["heading"][:, None], rel_heading)
-        rel_v = jnp.where(eye, agent_states["v"][:, None], rel_v)
-
-        def gather(matrix: jax.Array) -> jax.Array:
-            return jnp.take_along_axis(matrix, selected_indices, axis=1)
-
-        selected_seen = gather(seen.astype(jnp.float32))
-        same_team = self._per_agent_team[:, None] == self._per_agent_team[None, :]
-        selected_same_team = gather(same_team.astype(jnp.float32))
-        selected_x = gather(body_x)
-        selected_y = gather(body_y)
-        selected_z = gather(body_z)
-        selected_heading = gather(rel_heading)
-        selected_v = gather(rel_v)
-        selected_health = agent_states["health"][selected_indices]
-        selected_max_health = self._per_agent_max_health[selected_indices]
-        selected_types = self._agent_type_one_hot[selected_indices]
-
-        speed_denominator = jnp.maximum(self.v_max - self.v_min, 1e-6)
-        speed_values = selected_seen * selected_v / speed_denominator
-        speed_values = speed_values.at[:, 0].set(
-            selected_seen[:, 0] * (selected_v[:, 0] - self.v_min) / speed_denominator
-        )
-
-        aircraft_rows = jnp.concatenate(
-            [
-                selected_seen[..., None],
-                (selected_seen * selected_same_team)[..., None],
-                (selected_seen * selected_x)[..., None] / self.limits[0],
-                (selected_seen * selected_y)[..., None] / self.limits[1],
-                (selected_seen * selected_z)[..., None] / self.limits[2],
-                (selected_seen * selected_heading / jnp.pi)[..., None],
-                speed_values[..., None],
-                (selected_seen * selected_health)[..., None]
-                / jnp.maximum(selected_max_health[..., None], 1e-6),
-                selected_seen[..., None] * selected_types,
-            ],
-            axis=2,
-        ).reshape(self.n_agents, -1)
-
         ego_attitude = jnp.stack(
             [
                 (agent_states["angle_of_attack"] - self.angle_of_attack_min)
@@ -1777,7 +1634,7 @@ class AeroJAXBase(ABC):
         map_state = {**map_state, "aux_rewards_factor": aux_rewards_factor}
         return (agent_states, map_state, *extra_state)
 
-    def reset_done_episodes(self, obs, states: tuple[dict, dict], ep_dones, rng_key):
+    def reset_done_episodes(self, obs, states, ep_dones, rng_key):
         """Reset only the episodes that have terminated in a vectorized batch.
 
         Used for efficient parallel training where multiple environment instances
@@ -1785,7 +1642,7 @@ class AeroJAXBase(ABC):
 
         Args:
             obs: Current observation array of shape (batch_size, n_agents, obs_dim).
-            states: Current states tuple for batch.
+            states: Current batched state pytree; the concrete environment may add task state.
             ep_dones: Boolean array of shape (batch_size,) indicating which
                 episodes are done.
             rng_key: JAX random key for reset randomization.

@@ -35,11 +35,7 @@ def test_heuristic_physics_tracks_heading_altitude_and_speed_setpoints():
     env = make_env(n_agents=1, per_agent_team=jnp.array([0], dtype=jnp.int32))
     state = make_state(env, x=[5.0], y=[5.0], z=[5.0], heading=[0.0], speed=[250.0])[0]
 
-    stepped = env._heuristic_step_agents(
-        state,
-        jnp.array([0.5, 1.0, 1.0], dtype=jnp.float32),
-        _max_thrust_unused=1.0,
-    )
+    stepped = env._heuristic_step_agents(state, jnp.array([0.5, 1.0, 1.0], dtype=jnp.float32))
 
     assert stepped["heading"] > state["heading"]
     assert stepped["flight_path_angle"] > state["flight_path_angle"]

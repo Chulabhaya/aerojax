@@ -136,7 +136,7 @@ def merge_nearest(
     """Merge candidate rows and retain the nearest ``capacity`` unique IDs.
 
     Duplicate IDs are removed by a stable ID sort rather than an observer-by-width-by-
-    width equality tensor. This preserves the original "first valid occurrence wins"
+    width equality tensor. This preserves the deterministic "first valid occurrence wins"
     rule while keeping temporary duplicate-selection memory linear in candidate width.
     """
     if capacity <= 0:

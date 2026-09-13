@@ -9,6 +9,64 @@ import numpy as np
 from aerojax import AeroJAXWVR
 
 
+def dense_pairwise_agent_geometry(agent_states: dict) -> dict[str, jax.Array]:
+    """Independent dense geometry oracle used only by small-N regression tests."""
+    dx = agent_states["x"][:, None] - agent_states["x"][None, :]
+    dy = agent_states["y"][:, None] - agent_states["y"][None, :]
+    dz = agent_states["z"][:, None] - agent_states["z"][None, :]
+    dist_sq = dx * dx + dy * dy + dz * dz
+
+    cos_pitch = jnp.cos(agent_states["pitch"])
+    sin_pitch = jnp.sin(agent_states["pitch"])
+    cos_heading = jnp.cos(agent_states["heading"])
+    sin_heading = jnp.sin(agent_states["heading"])
+    forward_x = cos_pitch * cos_heading
+    forward_y = cos_pitch * sin_heading
+    forward_z = sin_pitch
+
+    right_norm = jnp.sqrt(forward_x * forward_x + forward_y * forward_y)
+    right_x_raw = -forward_y / jnp.maximum(right_norm, 1e-6)
+    right_y_raw = forward_x / jnp.maximum(right_norm, 1e-6)
+    right_x = jnp.where(right_norm > 1e-6, right_x_raw, 1.0)
+    right_y = jnp.where(right_norm > 1e-6, right_y_raw, 0.0)
+    right_z = jnp.zeros_like(right_x)
+
+    up_x = -forward_z * right_y
+    up_y = forward_z * right_x
+    up_z = forward_x * right_y - forward_y * right_x
+
+    roll = agent_states["roll"]
+    cos_roll = jnp.cos(roll)
+    sin_roll = jnp.sin(roll)
+    body_right_x = cos_roll * right_x - sin_roll * up_x
+    body_right_y = cos_roll * right_y - sin_roll * up_y
+    body_right_z = cos_roll * right_z - sin_roll * up_z
+    body_up_x = sin_roll * right_x + cos_roll * up_x
+    body_up_y = sin_roll * right_y + cos_roll * up_y
+    body_up_z = sin_roll * right_z + cos_roll * up_z
+
+    los_forward = dx * forward_x[None, :] + dy * forward_y[None, :] + dz * forward_z[None, :]
+    los_right = dx * body_right_x[None, :] + dy * body_right_y[None, :] + dz * body_right_z[None, :]
+    los_up = dx * body_up_x[None, :] + dy * body_up_y[None, :] + dz * body_up_z[None, :]
+    yaw_error = jnp.arctan2(los_right, los_forward)
+    pitch_error = jnp.arctan2(
+        los_up,
+        jnp.maximum(jnp.sqrt(jnp.maximum(0.0, los_forward**2 + los_right**2)), 1e-6),
+    )
+    return {
+        "dx": dx,
+        "dy": dy,
+        "dz": dz,
+        "dist_sq": dist_sq,
+        "distance": jnp.sqrt(jnp.maximum(dist_sq, 0.0)),
+        "body_x": los_forward,
+        "body_y": los_right,
+        "body_z": los_up,
+        "yaw_error": yaw_error,
+        "pitch_error": pitch_error,
+    }
+
+
 def make_env(**kwargs) -> AeroJAXWVR:
     """Create a small deterministic environment with test-friendly defaults."""
     defaults = dict(
@@ -31,8 +89,8 @@ def make_env(**kwargs) -> AeroJAXWVR:
     return AeroJAXWVR(**defaults)
 
 
-def _legacy_wvr_tracks_to_file(env: AeroJAXWVR, tracked) -> tuple[jax.Array, jax.Array]:
-    """Convert legacy ``tracked[target, observer]`` fixtures to finite track files."""
+def _dense_wvr_tracks_to_file(env: AeroJAXWVR, tracked) -> tuple[jax.Array, jax.Array]:
+    """Convert dense ``tracked[target, observer]`` test fixtures to finite track files."""
     dense = np.asarray(tracked, dtype=np.float32)
     n = dense.shape[0]
     ids = np.full((n, env.local_track_capacity), -1, dtype=np.int32)
@@ -109,7 +167,7 @@ def make_state(
         tracked_ids = jnp.full((n, env.local_track_capacity), -1, dtype=jnp.int32)
         tracked_file = jnp.zeros((n, env.local_track_capacity), dtype=jnp.float32)
     else:
-        tracked_ids, tracked_file = _legacy_wvr_tracks_to_file(env, tracked)
+        tracked_ids, tracked_file = _dense_wvr_tracks_to_file(env, tracked)
 
     vxy = speed * jnp.cos(flight_path_angle)
     contact_width = max(env.local_aircraft_capacity, 1)

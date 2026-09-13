@@ -7,7 +7,12 @@ import jax.numpy as jnp
 import numpy as np
 
 from aerojax.locality import tiled_nearest_agents
-from tests.bvr_helpers import make_bvr_env, make_bvr_state
+from tests.bvr_helpers import (
+    dense_radar_track_from_file,
+    make_bvr_env,
+    make_bvr_state,
+    radar_score_matrix,
+)
 from tests.helpers import agent_feature_rows
 
 
@@ -30,7 +35,7 @@ def test_radar_track_builds_only_for_live_hostiles_in_forward_range():
     agent_state, _, bvr_state = state
 
     updated = env._update_radar_track_file(agent_state, bvr_state)
-    track = env._reconstruct_dense_radar_track(updated)
+    track = dense_radar_track_from_file(env, updated)
 
     assert track[2, 0] > 0.5  # Enemy 2 is in front with strong but range-scaled evidence.
     assert track[2, 0] < 1.0  # Continuous track gain does not saturate instantly.
@@ -54,7 +59,7 @@ def test_radar_score_is_continuous_in_range_and_azimuth():
         heading=[0.0, 0.0, 0.0, 0.0],
     )
 
-    score = env._compute_radar_score(state[0])
+    score = radar_score_matrix(env, state[0])
 
     assert score[1, 0] > score[2, 0]  # Same boresight angle, farther target.
     assert score[1, 0] > score[3, 0]  # Same forward range, larger azimuth error.
@@ -78,7 +83,7 @@ def test_radar_score_respects_independent_vertical_scan_limit():
         heading=[0.0, 0.0, 0.0],
     )
 
-    score = env._compute_radar_score(state[0])
+    score = radar_score_matrix(env, state[0])
 
     assert score[1, 0] > 0.0  # Same-altitude target is inside the vertical gate.
     assert score[2, 0] == 0.0  # High target exceeds the ±10° elevation limit.
@@ -109,11 +114,11 @@ def test_track_quality_builds_slowly_at_scan_edge_and_decays_when_lost():
         radar_track=jnp.array([[0.0, 0.0], [0.5, 0.0]], dtype=jnp.float32),
     )
 
-    edge_track = env._reconstruct_dense_radar_track(
-        env._update_radar_track_file(edge_state[0], edge_state[2])
+    edge_track = dense_radar_track_from_file(
+        env, env._update_radar_track_file(edge_state[0], edge_state[2])
     )
-    decayed_track = env._reconstruct_dense_radar_track(
-        env._update_radar_track_file(lost_state[0], lost_state[2])
+    decayed_track = dense_radar_track_from_file(
+        env, env._update_radar_track_file(lost_state[0], lost_state[2])
     )
 
     assert 0.0 < edge_track[1, 0] < 0.05
@@ -135,7 +140,7 @@ def test_radar_track_decays_and_masks_dead_targets():
     )
     agent_state, _, _ = state
 
-    track = env._reconstruct_dense_radar_track(env._update_radar_track_file(agent_state, state[2]))
+    track = dense_radar_track_from_file(env, env._update_radar_track_file(agent_state, state[2]))
 
     assert track[1, 0] == 0.0  # Dead target is immediately invalid.
     assert track[0, 1] == 0.0  # Dead observer cannot keep tracks either.
@@ -266,11 +271,11 @@ def test_bvr_radar_tracks_are_global_yaw_rotation_invariant():
         heading=[base_heading + jnp.pi / 2.0, jnp.pi / 2.0],
     )
 
-    base_track = env._reconstruct_dense_radar_track(
-        env._update_radar_track_file(base_state[0], base_state[2])
+    base_track = dense_radar_track_from_file(
+        env, env._update_radar_track_file(base_state[0], base_state[2])
     )
-    rotated_track = env._reconstruct_dense_radar_track(
-        env._update_radar_track_file(rotated_state[0], rotated_state[2])
+    rotated_track = dense_radar_track_from_file(
+        env, env._update_radar_track_file(rotated_state[0], rotated_state[2])
     )
 
     np.testing.assert_allclose(base_track[1, 0], rotated_track[1, 0], atol=1e-6)

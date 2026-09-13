@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 
 from aerojax import AeroJAXBVRCaptureFlag, make_scenario
-from tests.bvr_helpers import make_bvr_state
+from tests.bvr_helpers import make_bvr_state, radar_score_matrix
 
 
 def make_ctf_env(**kwargs) -> AeroJAXBVRCaptureFlag:
@@ -261,7 +261,7 @@ def test_ctf_uses_continuous_bvr_radar_scoring():
         heading=jnp.array([0.0, 0.0, 0.0]),
     )
 
-    score = env._compute_radar_score(state[0])
+    score = radar_score_matrix(env, state[0])
 
     assert score[1, 0] > score[2, 0]
     assert score[2, 0] > 0.0

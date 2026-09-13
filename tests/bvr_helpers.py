@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
 from aerojax import AeroJAXBVR
+from tests.helpers import dense_pairwise_agent_geometry
 
 
 def make_bvr_env(**kwargs) -> AeroJAXBVR:
@@ -36,7 +38,7 @@ def make_bvr_env(**kwargs) -> AeroJAXBVR:
 
 
 def dense_radar_to_file(env: AeroJAXBVR, radar_track) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Convert legacy ``radar_track[target, observer]`` fixtures to finite files."""
+    """Convert dense ``radar_track[target, observer]`` test fixtures to finite files."""
     dense = np.asarray(radar_track, dtype=np.float32)
     n = dense.shape[0]
     ids = np.full((n, env.max_radar_tracks), -1, dtype=np.int32)
@@ -51,6 +53,48 @@ def dense_radar_to_file(env: AeroJAXBVR, radar_track) -> tuple[jnp.ndarray, jnp.
             ids[observer, :count] = selected
             quality[observer, :count] = dense[selected, observer]
     return jnp.asarray(ids), jnp.asarray(quality)
+
+
+def radar_score_matrix(env: AeroJAXBVR, agent_state: dict) -> jax.Array:
+    """Evaluate the production finite radar scorer for every observer-target pair."""
+    ids = jnp.broadcast_to(
+        jnp.arange(env.n_agents, dtype=jnp.int32)[None, :],
+        (env.n_agents, env.n_agents),
+    )
+    valid = jnp.ones_like(ids, dtype=bool)
+    return env._radar_score_for_ids(agent_state, ids, valid).T
+
+
+def dense_radar_track_from_file(env: AeroJAXBVR, bvr_state: dict) -> jax.Array:
+    """Expand a finite radar file into target-major dense form for assertions only."""
+    ids = np.asarray(bvr_state["radar_track_ids"])
+    quality = np.asarray(bvr_state["radar_track"])
+    dense = np.zeros((env.n_agents, env.n_agents), dtype=np.float32)
+    for observer in range(env.n_agents):
+        for slot, target in enumerate(ids[observer]):
+            if target >= 0:
+                dense[target, observer] = quality[observer, slot]
+    return jnp.asarray(dense)
+
+
+def dense_radar_track_step_reference(
+    env: AeroJAXBVR, agent_state: dict, previous_track: jax.Array
+) -> jax.Array:
+    """Independent dense small-N oracle for radar integration and decay."""
+    geometry = dense_pairwise_agent_geometry(agent_state)
+    distance = jnp.sqrt(jnp.maximum(geometry["dist_sq"], 1e-6))
+    range_score = jnp.clip(1.0 - distance / jnp.maximum(env.radar_range, 1e-6), 0.0, 1.0)
+    az_limit = jnp.maximum(env.radar_half_horizontal_angle, 1e-6)
+    el_limit = jnp.maximum(env.radar_half_vertical_angle, 1e-6)
+    az_score = jnp.clip(1.0 - jnp.abs(geometry["yaw_error"]) / az_limit, 0.0, 1.0)
+    el_score = jnp.clip(1.0 - jnp.abs(geometry["pitch_error"]) / el_limit, 0.0, 1.0)
+    alive = agent_state["alive"]
+    enemy_pairs = (env._per_agent_team[:, None] != env._per_agent_team[None, :]).astype(jnp.float32)
+    can_track = enemy_pairs * alive[:, None] * alive[None, :]
+    radar_score = range_score * az_score * el_score * can_track
+    no_evidence = (radar_score <= 0.0).astype(jnp.float32)
+    delta = radar_score * env.radar_track_gain - no_evidence * env.radar_track_decay
+    return jnp.clip(previous_track + env.time_delta * delta, 0.0, 1.0) * can_track
 
 
 def make_bvr_state(

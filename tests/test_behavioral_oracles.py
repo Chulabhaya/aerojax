@@ -6,13 +6,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from aerojax.base_env import _pairwise_agent_geometry
 from tests.bvr_helpers import make_bvr_env, make_bvr_state
-from tests.helpers import make_env, make_state
+from tests.helpers import dense_pairwise_agent_geometry, make_env, make_state
 
 
 def _dense_wvr_track(ids: jax.Array, quality: jax.Array, n_agents: int) -> jax.Array:
-    """Expand observer-major finite WVR lock files to legacy target/observer form."""
+    """Expand observer-major finite WVR lock files to target/observer form."""
     out = np.zeros((n_agents, n_agents), dtype=np.float32)
     ids_np = np.asarray(ids)
     quality_np = np.asarray(quality)
@@ -28,8 +27,8 @@ def _dense_wvr_oracle(
     agent_state: dict,
     previous_track: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Reproduce the original dense deterministic WVR sensing/lock equations."""
-    geometry = _pairwise_agent_geometry(agent_state)
+    """Dense deterministic WVR sensing/lock oracle for small-N equivalence checks."""
+    geometry = dense_pairwise_agent_geometry(agent_state)
     dist_sq = geometry["dist_sq"]
     alive = agent_state["alive"] > 0
     teams = env._per_agent_team

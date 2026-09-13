@@ -1,14 +1,8 @@
-"""Utility classes for JAX-based action and observation spaces.
-
-This module provides lightweight implementations of Box and Discrete spaces
-compatible with JAX's functional programming paradigm.
-"""
+"""Lightweight JAX-compatible continuous space used by AeroJAX APIs."""
 
 import jax
 import jax.numpy as jnp
 from jax import Array
-
-# Space classes.
 
 
 class Box:
@@ -63,51 +57,3 @@ class Box:
             jax.random.uniform(rng, self.low.shape, self.low.dtype) * (self.high - self.low)
             + self.low
         )
-
-
-class Discrete:
-    """Discrete space with n possible integer values [0, n-1].
-
-    Represents a space with a finite number of discrete choices,
-    typically used for discrete actions.
-
-    Attributes:
-        n: Number of discrete values (int).
-    """
-
-    def __init__(self, n: int) -> None:
-        """Initialize a Discrete space.
-
-        Args:
-            n: Number of discrete values in the space.
-        """
-        self.n = n
-
-    @property
-    def shape(self) -> tuple:
-        """Get the shape of the space.
-
-        Returns:
-            Empty tuple (scalar space).
-        """
-        return ()
-
-    @property
-    def dtype(self) -> jnp.dtype:
-        """Get the data type of the space.
-
-        Returns:
-            jnp.int32 dtype.
-        """
-        return jnp.int32
-
-    def sample(self, rng: jax.Array) -> Array:
-        """Sample uniformly from the discrete space.
-
-        Args:
-            rng: JAX random number generator key.
-
-        Returns:
-            Random integer in range [0, n-1].
-        """
-        return jax.random.randint(rng, (), 0, self.n)

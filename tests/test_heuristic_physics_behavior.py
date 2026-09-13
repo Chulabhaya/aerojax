@@ -42,11 +42,7 @@ def test_dead_heuristic_aircraft_freezes_full_state_and_display_controls() -> No
         "thr_cmd": jnp.asarray([0.35], dtype=jnp.float32),
         "n": jnp.asarray([1.3], dtype=jnp.float32),
     }
-    stepped = env._heuristic_step_agents(
-        state,
-        jnp.asarray([1.0, 1.0, 1.0], dtype=jnp.float32),
-        _max_thrust_unused=1.0,
-    )
+    stepped = env._heuristic_step_agents(state, jnp.asarray([1.0, 1.0, 1.0], dtype=jnp.float32))
 
     frozen = (
         "x",
@@ -97,7 +93,7 @@ def test_heuristic_autopilot_reduces_heading_speed_and_altitude_errors() -> None
     initial_altitude_error = abs(altitude_target - float(state["z"][0]))
 
     for _ in range(25):
-        state = env._heuristic_step_agents(state, action, _max_thrust_unused=1.0)
+        state = env._heuristic_step_agents(state, action)
         values = np.asarray(
             [
                 state["x"][0],
@@ -136,7 +132,7 @@ def test_heuristic_heading_controller_takes_shortest_path_across_pi_wrap() -> No
         dtype=jnp.float32,
     )
     before = float(_wrap_pi(target - start))
-    stepped = env._heuristic_step_agents(state, action, _max_thrust_unused=1.0)
+    stepped = env._heuristic_step_agents(state, action)
     delta = float(_wrap_pi(stepped["heading"][0] - start))
     after = float(_wrap_pi(target - stepped["heading"][0]))
 
@@ -168,7 +164,7 @@ def test_heuristic_long_rollout_preserves_velocity_and_attitude_invariants() -> 
             ],
             dtype=jnp.float32,
         )
-        state = env._heuristic_step_agents(state, action, _max_thrust_unused=1.0)
+        state = env._heuristic_step_agents(state, action)
         velocity_norm = jnp.sqrt(state["vx"] ** 2 + state["vy"] ** 2 + state["vz"] ** 2)
         np.testing.assert_allclose(
             np.asarray(velocity_norm), np.asarray(state["v"]), rtol=2e-5, atol=2e-3

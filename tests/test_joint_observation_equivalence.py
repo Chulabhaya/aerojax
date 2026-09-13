@@ -20,7 +20,7 @@ def _assert_numerically_equivalent(left: jax.Array, right: jax.Array) -> None:
 
 
 @pytest.mark.parametrize("n", [4, 8, 24])
-def test_wvr_scalar_compatibility_matches_finite_joint_builder(n: int) -> None:
+def test_wvr_scalar_accessor_matches_finite_joint_builder(n: int) -> None:
     env = AeroJAXWVR(
         n_agents=n,
         per_agent_team=_teams(n),
@@ -58,7 +58,7 @@ def test_wvr_stochastic_local_observations_are_key_deterministic() -> None:
 
 @pytest.mark.parametrize("env_cls", [AeroJAXBVR, AeroJAXBVRCaptureFlag])
 @pytest.mark.parametrize("n", [4, 8])
-def test_bvr_scalar_compatibility_matches_finite_builder_during_rollout(env_cls, n: int) -> None:
+def test_bvr_scalar_accessor_matches_finite_builder_during_rollout(env_cls, n: int) -> None:
     env = env_cls(
         n_agents=n,
         per_agent_team=_teams(n),

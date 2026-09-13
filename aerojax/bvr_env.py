@@ -4,12 +4,7 @@ import jax
 import jax.numpy as jnp
 
 from aerojax.action_spec import ActionBlock, ActionSpec
-from aerojax.base_env import (
-    AeroJAXBase,
-    _aircraft_forward_vector,
-    _pairwise_agent_geometry,
-    _wrap_pi,
-)
+from aerojax.base_env import AeroJAXBase, _aircraft_forward_vector
 from aerojax.locality import (
     block_target_ids,
     compose_local_slots,
@@ -181,66 +176,6 @@ class AeroJAXBVR(AeroJAXBase):
             "missile_fuel": zeros_m,
         }
 
-    def _compute_radar_score(
-        self, agent_states: dict, geometry: dict[str, jax.Array] | None = None
-    ) -> jax.Array:
-        """Return continuous BVR radar evidence with rows=targets, cols=observers.
-
-        Radar uses the same body-frame line-of-sight convention as WVR, but with a
-        longer range and continuous quality instead of a binary gate. A target near
-        the radar boresight and close to the shooter contributes strong track gain;
-        targets near the scan-volume edge contribute weaker evidence; targets outside
-        range or angular limits contribute zero. This makes the horizontal and
-        vertical radar-angle parameters literal while still keeping the hot path as
-        fixed-shape array math.
-        """
-        if geometry is None:
-            geometry = _pairwise_agent_geometry(agent_states)
-        distance = jnp.sqrt(jnp.maximum(geometry["dist_sq"], 1e-6))
-
-        # Range evidence is strongest close in and decays smoothly to zero at the
-        # radar range limit. Self/enemy/alive masks are applied after scoring.
-        range_score = jnp.clip(1.0 - distance / jnp.maximum(self.radar_range, 1e-6), 0.0, 1.0)
-
-        # Independent azimuth/elevation scores make the configured horizontal and
-        # vertical scan angles physically interpretable. A zero-width scan is guarded
-        # to avoid division by zero while still producing a zero score off boresight.
-        az_limit = jnp.maximum(self.radar_half_horizontal_angle, 1e-6)
-        el_limit = jnp.maximum(self.radar_half_vertical_angle, 1e-6)
-        az_score = jnp.clip(1.0 - jnp.abs(geometry["yaw_error"]) / az_limit, 0.0, 1.0)
-        el_score = jnp.clip(1.0 - jnp.abs(geometry["pitch_error"]) / el_limit, 0.0, 1.0)
-
-        alive = agent_states["alive"]
-        enemy_pairs = (self._per_agent_team[:, None] != self._per_agent_team[None, :]).astype(
-            jnp.float32
-        )
-        can_track = enemy_pairs * alive[:, None] * alive[None, :]
-        return range_score * az_score * el_score * can_track
-
-    def _compute_radar_track(
-        self,
-        agent_states: dict,
-        prev_track: jax.Array,
-        geometry: dict[str, jax.Array] | None = None,
-    ) -> jax.Array:
-        """Update long-range BVR radar track quality.
-
-        Track quality integrates continuous radar evidence up and decays when the
-        shooter has no useful radar evidence. The result stays in ``[0, 1]`` and is
-        masked by live hostile pairs, so downstream launch and observation logic can
-        use a single threshold without additional validity checks.
-        """
-        radar_score = self._compute_radar_score(agent_states, geometry)
-        alive = agent_states["alive"]
-        enemy_pairs = (self._per_agent_team[:, None] != self._per_agent_team[None, :]).astype(
-            jnp.float32
-        )
-        can_track = enemy_pairs * alive[:, None] * alive[None, :]
-        no_evidence = (radar_score <= 0.0).astype(jnp.float32)
-        track_delta = radar_score * self.radar_track_gain - no_evidence * self.radar_track_decay
-        track = jnp.clip(prev_track + self.time_delta * track_delta, 0.0, 1.0)
-        return track * can_track
-
     def _radar_score_for_ids(
         self,
         agent_states: dict,
@@ -269,7 +204,7 @@ class AeroJAXBVR(AeroJAXBase):
         return self._radar_score_for_ids(agent_states, ids, valid)
 
     def _update_radar_track_file(self, agent_states: dict, bvr_state: dict) -> dict:
-        """Update eight persistent tracks per observer while scanning every target."""
+        """Update each observer's bounded persistent radar file while scanning every target."""
         prev_ids = bvr_state["radar_track_ids"]
         prev_quality = bvr_state["radar_track"]
         existing_valid = prev_ids >= 0
@@ -338,19 +273,6 @@ class AeroJAXBVR(AeroJAXBase):
         next_state["radar_track_ids"] = jnp.where(valid, ids, -1).astype(jnp.int32)
         next_state["radar_track"] = jnp.where(valid, quality, 0.0).astype(jnp.float32)
         return next_state
-
-    def _reconstruct_dense_radar_track(self, bvr_state: dict) -> jax.Array:
-        """Reconstruct [target, observer] quality for tests/debug, never the hot path."""
-        ids = bvr_state["radar_track_ids"]
-        quality = bvr_state["radar_track"]
-        valid = ids >= 0
-        safe = jnp.clip(ids, 0, self.n_agents - 1)
-        dense_observer_major = (
-            jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32)
-            .at[self._agent_indices[:, None], safe]
-            .max(jnp.where(valid, quality, 0.0))
-        )
-        return dense_observer_major.T
 
     def _target_validity(
         self,
@@ -877,115 +799,6 @@ class AeroJAXBVR(AeroJAXBase):
         boxes = self._maps["boxes"][map_state["map_idx"]]
         return [(boxes / self._box_normalizer).flatten()]
 
-    def _build_aircraft_observation_rows(
-        self,
-        agent_states: dict,
-        seen: jax.Array,
-        sorted_indices: jax.Array,
-        agent_id: int | jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
-        """Build aircraft rows and ego-attitude features for this observation schema.
-
-        The first row is the ego aircraft and uses absolute position, heading, and speed.
-        Other rows are expressed in the ego body frame with relative heading and speed.
-        The ``seen`` mask zeroes unknown aircraft while preserving fixed row count.
-        """
-        sorted_indices = sorted_indices[: self.max_agent_in_vec_obs]
-
-        same_team = (self._per_agent_team == self._per_agent_team[agent_id]).astype(jnp.float32)
-        relative_x = agent_states["x"] - agent_states["x"][agent_id]
-        relative_y = agent_states["y"] - agent_states["y"][agent_id]
-        relative_z = agent_states["z"] - agent_states["z"][agent_id]
-
-        pitch_ego = agent_states["pitch"][agent_id]
-        heading_ego = agent_states["heading"][agent_id]
-        roll_ego = agent_states["roll"][agent_id]
-        cos_pitch = jnp.cos(pitch_ego)
-        sin_pitch = jnp.sin(pitch_ego)
-        cos_heading = jnp.cos(heading_ego)
-        sin_heading = jnp.sin(heading_ego)
-        forward = jnp.array(
-            [cos_pitch * cos_heading, cos_pitch * sin_heading, sin_pitch],
-            dtype=jnp.float32,
-        )
-
-        right_horizontal = jnp.cross(self._world_up, forward)
-        right_horizontal_norm = jnp.linalg.norm(right_horizontal)
-        right_horizontal = jnp.where(
-            right_horizontal_norm > 1e-6,
-            right_horizontal / right_horizontal_norm,
-            self._right_fallback,
-        )
-        up_horizontal = jnp.cross(forward, right_horizontal)
-
-        cos_roll = jnp.cos(roll_ego)
-        sin_roll = jnp.sin(roll_ego)
-        right = cos_roll * right_horizontal - sin_roll * up_horizontal
-        up = sin_roll * right_horizontal + cos_roll * up_horizontal
-
-        relative_position_world = jnp.stack([relative_x, relative_y, relative_z], axis=-1)
-        relative_x_body = jnp.sum(relative_position_world * forward[None, :], axis=-1)
-        relative_y_body = jnp.sum(relative_position_world * right[None, :], axis=-1)
-        relative_z_body = jnp.sum(relative_position_world * up[None, :], axis=-1)
-
-        relative_heading = _wrap_pi(agent_states["heading"] - agent_states["heading"][agent_id])
-        relative_v = agent_states["v"] - agent_states["v"][agent_id]
-
-        # The ego slot is absolute; every non-ego slot remains ego-relative.
-        relative_x_body = relative_x_body.at[agent_id].set(agent_states["x"][agent_id])
-        relative_y_body = relative_y_body.at[agent_id].set(agent_states["y"][agent_id])
-        relative_z_body = relative_z_body.at[agent_id].set(agent_states["z"][agent_id])
-        relative_heading = relative_heading.at[agent_id].set(agent_states["heading"][agent_id])
-        relative_v = relative_v.at[agent_id].set(agent_states["v"][agent_id])
-
-        selected_seen = seen[sorted_indices].astype(jnp.float32)
-        selected_indices = sorted_indices
-        selected_health = agent_states["health"][selected_indices]
-        selected_max_health = self._per_agent_max_health[selected_indices]
-        selected_relative_v = relative_v[selected_indices]
-        speed_denominator = jnp.maximum(self.v_max - self.v_min, 1e-6)
-        speed_values = selected_seen * selected_relative_v / speed_denominator
-        speed_values = speed_values.at[0].set(
-            selected_seen[0] * (selected_relative_v[0] - self.v_min) / speed_denominator
-        )
-
-        aircraft_rows = jnp.concatenate(
-            [
-                selected_seen[..., None],
-                (selected_seen * same_team[selected_indices])[..., None],
-                (selected_seen * relative_x_body[selected_indices])[..., None] / self.limits[0],
-                (selected_seen * relative_y_body[selected_indices])[..., None] / self.limits[1],
-                (selected_seen * relative_z_body[selected_indices])[..., None] / self.limits[2],
-                (selected_seen * relative_heading[selected_indices] / jnp.pi)[..., None],
-                speed_values[..., None],
-                (selected_seen * selected_health)[..., None]
-                / jnp.maximum(selected_max_health[..., None], 1e-6),
-                selected_seen[..., None] * self._agent_type_one_hot[selected_indices],
-            ],
-            axis=1,
-        ).flatten()
-
-        ego_attitude = jnp.array(
-            [
-                (agent_states["angle_of_attack"][agent_id] - self.angle_of_attack_min)
-                / (self.angle_of_attack_max - self.angle_of_attack_min),
-                (agent_states["flight_path_angle"][agent_id] - self.flight_path_angle_min)
-                / (self.flight_path_angle_max - self.flight_path_angle_min),
-                (agent_states["pitch"][agent_id] - self.pitch_angle_min)
-                / (self.pitch_angle_max - self.pitch_angle_min),
-                (agent_states["roll"][agent_id] - self.roll_min) / (self.roll_max - self.roll_min),
-            ],
-            dtype=jnp.float32,
-        )
-        return aircraft_rows, ego_attitude
-
-    def _append_observation_tail(self, vector_obs: jax.Array, map_state: dict) -> jax.Array:
-        """Append obstacle features to an observation vector when a map is active."""
-        additional_obs = self._observation_tail(map_state)
-        if len(additional_obs) == 0:
-            return vector_obs
-        return jnp.concatenate([vector_obs] + additional_obs)
-
     def _fused_contact_file(
         self, agent_states: dict, bvr_state: dict
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -1114,8 +927,8 @@ class AeroJAXBVR(AeroJAXBase):
             max_range=self.datalink_range,
         )
         hostile_ids, _, hostile_valid = self._fused_contact_file(agent_states, bvr_state)
-        # Observation hostiles use the same eight-contact fused tactical picture; if a
-        # caller chooses a smaller local-aircraft capacity it is truncated here.
+        # Observation hostiles use the same bounded fused tactical picture; if the
+        # local-aircraft capacity is smaller, it is truncated here.
         hostile_ids = hostile_ids[:, :k]
         hostile_valid = hostile_valid[:, :k]
         selected_ids, selected_valid = compose_local_slots(
@@ -1201,7 +1014,7 @@ class AeroJAXBVR(AeroJAXBase):
     def get_observation(
         self, states: tuple[dict, dict, dict], has_detected, took_damage, rng, agent_id
     ):
-        """Compatibility scalar accessor for the finite joint BVR observation builder."""
+        """Return one agent observation from the finite joint BVR builder."""
         del has_detected, took_damage
         keys = jax.random.split(rng, self.n_agents)
         return AeroJAXBVR._build_observations(self, states, keys)[agent_id]

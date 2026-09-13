@@ -4,7 +4,7 @@ import jax
 import jax.numpy as jnp
 
 from aerojax.action_spec import ActionBlock, ActionSpec
-from aerojax.base_env import AeroJAXBase, _wrap_pi
+from aerojax.base_env import AeroJAXBase
 from aerojax.locality import (
     block_target_ids,
     compose_local_slots,
@@ -399,9 +399,7 @@ class AeroJAXWVR(AeroJAXBase):
             )
 
             new_ids = jnp.broadcast_to(ids[None, :], (n, block))
-            direct = merge_nearest_disjoint(
-                *direct, new_ids, dist_sq, detected, k_contact
-            )
+            direct = merge_nearest_disjoint(*direct, new_ids, dist_sq, detected, k_contact)
 
             previous_match = prev_track_ids[:, :, None] == ids[None, None, :]
             previous_time = jnp.max(jnp.where(previous_match, prev_track[:, :, None], 0.0), axis=1)
@@ -458,7 +456,7 @@ class AeroJAXWVR(AeroJAXBase):
         states: tuple[dict, dict],
         obs_keys: jax.Array,
     ) -> jax.Array:
-        """Build ego + eight-other-aircraft local observations with comm backfill."""
+        """Build bounded local aircraft observations with teammate communication backfill."""
         agent_states, map_state = states
         k = max(self.local_aircraft_capacity, 1)
         friend_ids, _, friend_valid = tiled_nearest_agents(
@@ -506,103 +504,6 @@ class AeroJAXWVR(AeroJAXBase):
             axis=1,
         )
 
-    def _get_seen_masks_all(
-        self,
-        has_detected: jax.Array,
-        alive: jax.Array,
-        distance: jax.Array,
-        obs_keys: jax.Array,
-    ) -> jax.Array:
-        """Return the observer-major visibility matrix for every aircraft at once."""
-        teams = self._per_agent_team
-        same_team = teams[:, None] == teams[None, :]
-        eye = self._agent_indices[:, None] == self._agent_indices[None, :]
-        allied_observer = same_team & (alive[None, :] > 0) & (~eye)
-
-        if self.use_stochastic_comm:
-            safe_range = jnp.maximum(self.max_communication_range, 1e-6)
-            comm_probability = jnp.clip(1.0 - distance / safe_range, 0.0, 1.0)
-            comm_probability = jnp.where(self.max_communication_range > 0, comm_probability, 0.0)
-            random_values = jax.vmap(
-                lambda rng: jax.random.uniform(rng, shape=(self.n_agents,), dtype=jnp.float32)
-            )(obs_keys)
-            communicate = allied_observer & (random_values <= comm_probability)
-        else:
-            communicate = allied_observer & (distance <= self.max_communication_range)
-
-        direct_seen = has_detected.T > 0
-        shared_seen = jnp.any((has_detected[None, :, :] > 0) & communicate[:, None, :], axis=2)
-        return direct_seen | shared_seen | communicate | eye
-
-    def _build_observations(
-        self,
-        states: tuple[dict, dict],
-        has_detected: jax.Array,
-        geometry: dict[str, jax.Array],
-        obs_keys: jax.Array,
-    ) -> jax.Array:
-        """Build every WVR observation from one shared interaction cache."""
-        agent_states, map_state = states
-        distance = geometry["distance"].T
-        seen = self._get_seen_masks_all(has_detected, agent_states["alive"], distance, obs_keys)
-
-        ranking = jnp.where(seen, distance, self._far_distance)
-        eye = self._agent_indices[:, None] == self._agent_indices[None, :]
-        ranking = jnp.where(eye, -1.0, ranking)
-        ranking = (
-            ranking + self._agent_indices[None, :].astype(jnp.float32) * jnp.finfo(jnp.float32).eps
-        )
-        selected_indices = jnp.argsort(ranking, axis=1)[:, : self.max_agent_in_vec_obs]
-
-        aircraft_rows, ego_attitude = self._build_aircraft_observation_rows_all(
-            agent_states, geometry, seen, selected_indices
-        )
-        vector_obs = jnp.concatenate([aircraft_rows, ego_attitude], axis=1)
-        additional_obs = self._observation_tail(map_state)
-        if not additional_obs:
-            return vector_obs
-        tail = jnp.concatenate(additional_obs)
-        tail = jnp.broadcast_to(tail[None, :], (self.n_agents, tail.shape[0]))
-        return jnp.concatenate([vector_obs, tail], axis=1)
-
-    def _get_seen_mask(
-        self,
-        has_detected: jax.Array,
-        alive: jax.Array,
-        distance: jax.Array,
-        rng: jax.Array,
-        agent_id: int | jax.Array,
-    ) -> jax.Array:
-        """Return targets known to ``agent_id`` after applying communication rules.
-
-        ``has_detected`` uses rows as targets and columns as observers. Direct
-        detections are therefore filtered by the observer columns that this
-        agent can communicate with. The returned mask is the single source of
-        truth for which aircraft rows are populated in WVR observations.
-        """
-        teams = self._per_agent_team
-
-        direct_seen = has_detected[:, agent_id] > 0
-        ego_seen = self._agent_indices == agent_id
-        observer_distance = distance
-        allied_observer = (
-            (teams == teams[agent_id]) & (alive > 0) & (self._agent_indices != agent_id)
-        )
-
-        if self.use_stochastic_comm:
-            safe_range = jnp.maximum(self.max_communication_range, 1e-6)
-            comm_probability = jnp.clip(1.0 - observer_distance / safe_range, 0.0, 1.0)
-            comm_probability = jnp.where(self.max_communication_range > 0, comm_probability, 0.0)
-            rand = jax.random.uniform(rng, shape=observer_distance.shape, dtype=jnp.float32)
-            communicate = allied_observer & (rand <= comm_probability)
-        else:
-            communicate = allied_observer & (observer_distance <= self.max_communication_range)
-
-        shared_seen = jnp.any((has_detected > 0) & communicate[None, :], axis=1)
-        # A communicating teammate also reveals its own aircraft row, matching the
-        # previous eye-matrix semantics without coupling local sensing to comms.
-        return direct_seen | shared_seen | communicate | ego_seen
-
     def _observation_tail(self, map_state: dict) -> list[jax.Array]:
         """Return obstacle-map features for WVR observations."""
         if self._maps_names == "empty":
@@ -610,117 +511,8 @@ class AeroJAXWVR(AeroJAXBase):
         boxes = self._maps["boxes"][map_state["map_idx"]]
         return [(boxes / self._box_normalizer).flatten()]
 
-    def _build_aircraft_observation_rows(
-        self,
-        agent_states: dict,
-        seen: jax.Array,
-        sorted_indices: jax.Array,
-        agent_id: int | jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
-        """Build aircraft rows and ego-attitude features for this observation schema.
-
-        The first row is the ego aircraft and uses absolute position, heading, and speed.
-        Other rows are expressed in the ego body frame with relative heading and speed.
-        The ``seen`` mask zeroes unknown aircraft while preserving fixed row count.
-        """
-        sorted_indices = sorted_indices[: self.max_agent_in_vec_obs]
-
-        same_team = (self._per_agent_team == self._per_agent_team[agent_id]).astype(jnp.float32)
-        relative_x = agent_states["x"] - agent_states["x"][agent_id]
-        relative_y = agent_states["y"] - agent_states["y"][agent_id]
-        relative_z = agent_states["z"] - agent_states["z"][agent_id]
-
-        pitch_ego = agent_states["pitch"][agent_id]
-        heading_ego = agent_states["heading"][agent_id]
-        roll_ego = agent_states["roll"][agent_id]
-        cos_pitch = jnp.cos(pitch_ego)
-        sin_pitch = jnp.sin(pitch_ego)
-        cos_heading = jnp.cos(heading_ego)
-        sin_heading = jnp.sin(heading_ego)
-        forward = jnp.array(
-            [cos_pitch * cos_heading, cos_pitch * sin_heading, sin_pitch],
-            dtype=jnp.float32,
-        )
-
-        right_horizontal = jnp.cross(self._world_up, forward)
-        right_horizontal_norm = jnp.linalg.norm(right_horizontal)
-        right_horizontal = jnp.where(
-            right_horizontal_norm > 1e-6,
-            right_horizontal / right_horizontal_norm,
-            self._right_fallback,
-        )
-        up_horizontal = jnp.cross(forward, right_horizontal)
-
-        cos_roll = jnp.cos(roll_ego)
-        sin_roll = jnp.sin(roll_ego)
-        right = cos_roll * right_horizontal - sin_roll * up_horizontal
-        up = sin_roll * right_horizontal + cos_roll * up_horizontal
-
-        relative_position_world = jnp.stack([relative_x, relative_y, relative_z], axis=-1)
-        relative_x_body = jnp.sum(relative_position_world * forward[None, :], axis=-1)
-        relative_y_body = jnp.sum(relative_position_world * right[None, :], axis=-1)
-        relative_z_body = jnp.sum(relative_position_world * up[None, :], axis=-1)
-
-        relative_heading = _wrap_pi(agent_states["heading"] - agent_states["heading"][agent_id])
-        relative_v = agent_states["v"] - agent_states["v"][agent_id]
-
-        # The ego slot is absolute; every non-ego slot remains ego-relative.
-        relative_x_body = relative_x_body.at[agent_id].set(agent_states["x"][agent_id])
-        relative_y_body = relative_y_body.at[agent_id].set(agent_states["y"][agent_id])
-        relative_z_body = relative_z_body.at[agent_id].set(agent_states["z"][agent_id])
-        relative_heading = relative_heading.at[agent_id].set(agent_states["heading"][agent_id])
-        relative_v = relative_v.at[agent_id].set(agent_states["v"][agent_id])
-
-        selected_seen = seen[sorted_indices].astype(jnp.float32)
-        selected_indices = sorted_indices
-        selected_health = agent_states["health"][selected_indices]
-        selected_max_health = self._per_agent_max_health[selected_indices]
-        selected_relative_v = relative_v[selected_indices]
-        speed_denominator = jnp.maximum(self.v_max - self.v_min, 1e-6)
-        speed_values = selected_seen * selected_relative_v / speed_denominator
-        speed_values = speed_values.at[0].set(
-            selected_seen[0] * (selected_relative_v[0] - self.v_min) / speed_denominator
-        )
-
-        aircraft_rows = jnp.concatenate(
-            [
-                selected_seen[..., None],
-                (selected_seen * same_team[selected_indices])[..., None],
-                (selected_seen * relative_x_body[selected_indices])[..., None] / self.limits[0],
-                (selected_seen * relative_y_body[selected_indices])[..., None] / self.limits[1],
-                (selected_seen * relative_z_body[selected_indices])[..., None] / self.limits[2],
-                (selected_seen * relative_heading[selected_indices] / jnp.pi)[..., None],
-                speed_values[..., None],
-                (selected_seen * selected_health)[..., None]
-                / jnp.maximum(selected_max_health[..., None], 1e-6),
-                selected_seen[..., None] * self._agent_type_one_hot[selected_indices],
-            ],
-            axis=1,
-        ).flatten()
-
-        ego_attitude = jnp.array(
-            [
-                (agent_states["angle_of_attack"][agent_id] - self.angle_of_attack_min)
-                / (self.angle_of_attack_max - self.angle_of_attack_min),
-                (agent_states["flight_path_angle"][agent_id] - self.flight_path_angle_min)
-                / (self.flight_path_angle_max - self.flight_path_angle_min),
-                (agent_states["pitch"][agent_id] - self.pitch_angle_min)
-                / (self.pitch_angle_max - self.pitch_angle_min),
-                (agent_states["roll"][agent_id] - self.roll_min) / (self.roll_max - self.roll_min),
-            ],
-            dtype=jnp.float32,
-        )
-        return aircraft_rows, ego_attitude
-
-    def _append_observation_tail(self, vector_obs: jax.Array, map_state: dict) -> jax.Array:
-        """Append obstacle features to an observation vector when a map is active."""
-        additional_obs = self._observation_tail(map_state)
-        if len(additional_obs) == 0:
-            return vector_obs
-        return jnp.concatenate([vector_obs] + additional_obs)
-
     def get_observation(self, states, has_detected, distance, rng, agent_id):
-        """Compatibility scalar observation builder using the finite local schema."""
+        """Return one agent observation from the finite joint observation builder."""
         del has_detected, distance
         keys = jax.random.split(rng, self.n_agents)
         return self._build_local_observations(states, keys)[agent_id]

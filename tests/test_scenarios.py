@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import jax.numpy as jnp
-import pytest
 
 from aerojax import (
     AeroJAXBVR,
@@ -68,12 +67,6 @@ def test_representative_builtin_scenarios_construct_expected_env_classes():
         assert env.n_agents == env._per_agent_team.shape[0]
         assert env.obs_var_count == env.observation_space.shape[0]
         assert env.n_agents_team0 + env.n_agents_team1 == env.n_agents
-
-
-def test_removed_legacy_variant_scenarios_are_not_registered():
-    """Verify old generated suffix scenarios are intentionally removed."""
-    with pytest.raises(ValueError):
-        make_scenario("identical_2_vs_2_pobs_vec_void_cont")
 
 
 def test_scenario_builder_remaps_arbitrary_type_ids_to_dense_one_hot_indices():

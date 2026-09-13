@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 
 from aerojax import make_scenario
-from aerojax.base_env import _pairwise_agent_geometry
 from aerojax.locality import (
     compose_local_slots,
     merge_nearest,
@@ -17,8 +16,13 @@ from aerojax.locality import (
     tiled_collision_mask,
     tiled_nearest_agents,
 )
-from tests.bvr_helpers import make_bvr_env, make_bvr_state
-from tests.helpers import make_env, make_state
+from tests.bvr_helpers import (
+    dense_radar_track_from_file,
+    dense_radar_track_step_reference,
+    make_bvr_env,
+    make_bvr_state,
+)
+from tests.helpers import dense_pairwise_agent_geometry, make_env, make_state
 
 
 def _teams(n: int) -> jax.Array:
@@ -94,7 +98,7 @@ def test_observer_target_geometry_matches_dense_pairwise_gathers() -> None:
     )
     valid = jnp.ones_like(selected, dtype=bool)
     local = observer_target_geometry(state, selected, valid)
-    dense = _pairwise_agent_geometry(state)
+    dense = dense_pairwise_agent_geometry(state)
 
     for key in (
         "dx",
@@ -185,16 +189,14 @@ def test_disjoint_merge_matches_generic_stable_merge(capacity: int) -> None:
         new_dist = jax.random.randint(k1, (n, block), 0, 5).astype(jnp.float32)
         new_valid = jax.random.bernoulli(k2, 0.7, (n, block))
         reference = merge_nearest(ids, dist, valid, new_ids, new_dist, new_valid, capacity)
-        actual = merge_nearest_disjoint(
-            ids, dist, valid, new_ids, new_dist, new_valid, capacity
-        )
+        actual = merge_nearest_disjoint(ids, dist, valid, new_ids, new_dist, new_valid, capacity)
         for expected, observed in zip(reference, actual, strict=True):
             np.testing.assert_array_equal(np.asarray(observed), np.asarray(expected))
 
 
 @pytest.mark.parametrize("capacity", [0, 1, 4, 8])
 def test_generic_merge_linear_dedup_matches_pairwise_reference(capacity: int) -> None:
-    """Linear-memory dedup keeps the historical first-valid-ID rule exactly."""
+    """Linear-memory dedup keeps the deterministic first-valid-ID rule exactly."""
 
     def reference(ids, dist, valid, new_ids, new_dist, new_valid):
         if capacity <= 0:
@@ -228,13 +230,9 @@ def test_generic_merge_linear_dedup_matches_pairwise_reference(capacity: int) ->
         new_dist = jax.random.randint(k2, (n, width), 0, 7).astype(jnp.float32)
         new_valid = jax.random.bernoulli(k3, 0.7, (n, width))
         expected = reference(ids, dist, valid, new_ids, new_dist, new_valid)
-        observed = merge_nearest(
-            ids, dist, valid, new_ids, new_dist, new_valid, capacity
-        )
+        observed = merge_nearest(ids, dist, valid, new_ids, new_dist, new_valid, capacity)
         for expected_array, observed_array in zip(expected, observed, strict=True):
-            np.testing.assert_array_equal(
-                np.asarray(observed_array), np.asarray(expected_array)
-            )
+            np.testing.assert_array_equal(np.asarray(observed_array), np.asarray(expected_array))
 
 
 def test_compose_local_slots_balances_and_backfills_capacity() -> None:
@@ -295,14 +293,16 @@ def test_bvr_finite_radar_matches_dense_oracle_when_capacity_does_not_bind() -> 
         heading=[0.0, 0.0, 0.0, jnp.pi, jnp.pi, jnp.pi],
     )
 
-    dense1 = env._compute_radar_track(agent_state, jnp.zeros((n, n), dtype=jnp.float32))
+    dense1 = dense_radar_track_step_reference(
+        env, agent_state, jnp.zeros((n, n), dtype=jnp.float32)
+    )
     finite1 = env._update_radar_track_file(agent_state, bvr_state)
-    reconstructed1 = env._reconstruct_dense_radar_track(finite1)
+    reconstructed1 = dense_radar_track_from_file(env, finite1)
     np.testing.assert_allclose(np.asarray(reconstructed1), np.asarray(dense1), rtol=2e-5, atol=2e-7)
 
-    dense2 = env._compute_radar_track(agent_state, dense1)
+    dense2 = dense_radar_track_step_reference(env, agent_state, dense1)
     finite2 = env._update_radar_track_file(agent_state, finite1)
-    reconstructed2 = env._reconstruct_dense_radar_track(finite2)
+    reconstructed2 = dense_radar_track_from_file(env, finite2)
     np.testing.assert_allclose(np.asarray(reconstructed2), np.asarray(dense2), rtol=2e-5, atol=2e-7)
 
 
@@ -454,7 +454,7 @@ def test_large_environments_do_not_cache_dense_agent_pair_arrays() -> None:
 
 
 def test_bvr_track_count_normalization_preserves_small_n_semantics() -> None:
-    """A full finite radar file keeps the historical all-other-aircraft fraction."""
+    """A full finite radar file keeps the expected all-other-aircraft fraction."""
     n = 4
     teams = jnp.array([0, 1, 1, 1], dtype=jnp.int32)
     env = make_bvr_env(

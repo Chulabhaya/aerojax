@@ -1,3 +1,9 @@
+"""Regenerate README demo GIFs with lightweight illustrative scripted controllers.
+
+These controllers exist only to produce documentation visuals; MAPX owns the benchmark
+heuristic opponents used for training and evaluation.
+"""
+
 import io
 from pathlib import Path
 
@@ -6,7 +12,6 @@ import jax.numpy as jnp
 import matplotlib
 
 matplotlib.use("Agg")
-import sys
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -14,7 +19,6 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aerojax import make_scenario
 
 OUT_DIR = Path(__file__).resolve().parent / "docs" / "gifs"

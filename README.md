@@ -167,7 +167,7 @@ The default scale controls are:
 
 Tiling is an implementation-memory strategy, not a spatial approximation. Exact operations such as collision checks still scan every physical aircraft. Nearest-contact selection also scans the full world, but continuously retains only the best fixed number of contacts. Consequently, temporary interaction memory scales approximately as `O(N * tile_size)` rather than `O(N^2)`, while retained local information scales as `O(N * capacity)`.
 
-The local capacities determine information available to an agent; `interaction_tile_size` does **not** change environment semantics. Custom callers can still use the legacy `max_agent_in_vec_obs` override when an explicit total aircraft-row count is required.
+The local capacities determine information available to an agent; `interaction_tile_size` does **not** change environment semantics. Custom callers can use `max_agent_in_vec_obs` when they need an explicit total aircraft-row count (including ego); otherwise `local_aircraft_capacity` is the preferred scale control.
 
 ---
 
@@ -252,14 +252,23 @@ waypoint_200_agent
 
 ## Install
 
+AeroJAX targets **Python 3.12+** and **JAX 0.11.1+**; the minimum JAX version is required for stable `lax.top_k` contact selection. The runtime package intentionally depends only on JAX.
+
 ```bash
 pip install -e .
 ```
 
-The core package intentionally depends only on JAX. Test and lint tooling live in the optional `dev` extra:
+Test and lint tooling live in the optional `dev` extra:
 
 ```bash
-pip install -e .[dev]
+pip install -e ".[dev]"
+```
+
+The README GIF generator additionally uses Matplotlib and Pillow:
+
+```bash
+pip install -e ".[docs]"
+python generate_readme_gifs.py
 ```
 
 ## Quick start
@@ -304,7 +313,7 @@ env = builder.make(limit_z=25.0, max_episode_length=800)
 
 ## Testing
 
-The test suite covers reset/step behavior, aircraft physics, WVR combat geometry and rewards, BVR radar/tracking/missile logic, CTF objective behavior, Waypoint cooperation, scenario construction, JIT/vectorization invariants, behavioral oracles, reward scaling, and dense-vs-tiled locality equivalence.
+The test suite covers reset/step behavior, aircraft physics, WVR combat geometry and rewards, BVR radar/tracking/missile logic, CTF objective behavior, Waypoint cooperation, scenario construction, JIT/vectorization invariants, behavioral oracles, reward scaling, and small-N dense test oracles against the tiled production paths.
 
 ```bash
 pytest
