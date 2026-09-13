@@ -171,6 +171,20 @@ The local capacities determine information available to an agent; `interaction_t
 
 ---
 
+## Reward scaling across team sizes
+
+Canonical rewards are designed so numerical return scale does not grow with roster size.
+
+- Combat attrition uses **fractions of the roster that actually suffered the loss**. With the default `divide_reward_by_team_size=True`, eliminating an entire opposing roster has the same total attrition value whether that roster contains 1, 12, or 100 aircraft.
+- The normalization is zero-sum for both symmetric and asymmetric team sizes: each side's losses are normalized by that side's own initial roster before the two loss fractions are differenced.
+- WVR/BVR use `reward_defeat_one_opponent=2.0` by default, so a complete one-sided opposing-roster loss contributes at most `+2` cumulative attrition reward before terminal reward. CTF intentionally uses a smaller default combat coefficient (`1.0`) so its `±10` capture/prevention objective remains dominant.
+- WVR/BVR terminal outcome magnitude and CTF objective magnitude are independent of population size. Waypoint checkpoint and team-failure rewards are also shared fixed team scalars rather than sums over agents.
+- Optional collision, disabled-aircraft, missile-fire, missile-miss, detection, and damage terms use the same team-size normalization when enabled.
+
+This keeps value/advantage targets in a comparable numerical range as scenarios grow. It does **not** remove the large-team credit-assignment problem: in a common-payoff Dec-POMDP, many agents can receive the same team event even when only a local subset causally contributed. Large-scale learning may therefore benefit from curriculum/transfer, centralized training, or locality-aware/counterfactual credit assignment even though the environment reward itself is scale-stable.
+
+---
+
 ## Cooperative reward semantics
 
 The canonical multi-agent tasks use sparse **common-payoff** rewards.
@@ -290,7 +304,7 @@ env = builder.make(limit_z=25.0, max_episode_length=800)
 
 ## Testing
 
-The test suite covers reset/step behavior, aircraft physics, WVR combat geometry and rewards, BVR radar/tracking/missile logic, CTF objective behavior, Waypoint cooperation, scenario construction, JIT/vectorization invariants, behavioral oracles, and dense-vs-tiled locality equivalence.
+The test suite covers reset/step behavior, aircraft physics, WVR combat geometry and rewards, BVR radar/tracking/missile logic, CTF objective behavior, Waypoint cooperation, scenario construction, JIT/vectorization invariants, behavioral oracles, reward scaling, and dense-vs-tiled locality equivalence.
 
 ```bash
 pytest
