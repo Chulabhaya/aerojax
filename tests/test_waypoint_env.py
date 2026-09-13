@@ -133,10 +133,10 @@ def test_waypoint_step_is_jit_and_vectorization_compatible():
 
 def test_waypoint_builtin_scenario_constructs_waypoint_env():
     """Verify built-in waypoint scenarios instantiate AeroJAXWaypoint."""
-    env = make_scenario("waypoint_single_agent")
+    env = make_scenario("waypoint_8_agent")
 
     assert isinstance(env, AeroJAXWaypoint)
-    assert env.n_agents == 1
+    assert env.n_agents == 8
     assert env.action_dim == 3
     assert env.n_agents_team1 == 0
 

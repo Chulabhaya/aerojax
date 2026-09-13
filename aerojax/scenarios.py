@@ -149,223 +149,75 @@ def _team(count: int) -> dict[str, int]:
     return {"default": count}
 
 
+# Canonical research scales use an approximately geometric ladder so experiments can
+# probe population growth without carrying toy 1v1/2v2/4v4 benchmarks in the public
+# registry. Arena area grows approximately with population to avoid increasing density
+# solely as a side effect of scaling the team size.
+_WVR_SCALE_SPECS: dict[int, tuple[int, int]] = {
+    8: (30, 10_000),
+    16: (40, 12_000),
+    32: (50, 15_000),
+    64: (70, 18_000),
+    128: (100, 20_000),
+}
+_BVR_SCALE_SPECS: dict[int, tuple[int, int]] = {
+    8: (100, 10_000),
+    16: (120, 12_000),
+    32: (165, 15_000),
+    64: (230, 18_000),
+    128: (330, 20_000),
+}
+_WAYPOINT_SCALE_SPECS: dict[int, tuple[int, int]] = {
+    8: (30, 10_000),
+    16: (40, 12_000),
+    32: (50, 15_000),
+    64: (70, 18_000),
+    128: (100, 20_000),
+}
+
+
+def _combat_scenarios(
+    prefix: str,
+    environment: str,
+    scale_specs: dict[int, tuple[int, int]],
+) -> dict[str, dict[str, Any]]:
+    """Build the canonical symmetric combat ladder for one task family."""
+    return {
+        f"{prefix}_{team_size}_vs_{team_size}": {
+            "environment": environment,
+            "team_0": _team(team_size),
+            "team_1": _team(team_size),
+            "map": "empty",
+            "map_size": (map_size, map_size),
+            "kwargs": {"max_episode_length": horizon},
+        }
+        for team_size, (map_size, horizon) in scale_specs.items()
+    }
+
+
+def _waypoint_scenarios() -> dict[str, dict[str, Any]]:
+    """Build the canonical single-team waypoint population ladder."""
+    return {
+        f"waypoint_{team_size}_agent": {
+            "environment": "waypoint",
+            "team_0": _team(team_size),
+            "team_1": {},
+            "map": "empty",
+            "map_size": (map_size, map_size),
+            "kwargs": {
+                "max_episode_length": horizon,
+                "reward_hit_waypoint": 10.0,
+            },
+        }
+        for team_size, (map_size, horizon) in _WAYPOINT_SCALE_SPECS.items()
+    }
+
+
 _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
-    "wvr_1_vs_1": {
-        "environment": "wvr",
-        "team_0": _team(1),
-        "team_1": _team(1),
-        "map": "empty",
-        "map_size": (20, 20),
-        "kwargs": {"max_episode_length": 5000},
-    },
-    "wvr_2_vs_2": {
-        "environment": "wvr",
-        "team_0": _team(2),
-        "team_1": _team(2),
-        "map": "empty",
-        "map_size": (20, 20),
-        "kwargs": {"max_episode_length": 5000},
-    },
-    "wvr_4_vs_4": {
-        "environment": "wvr",
-        "team_0": _team(4),
-        "team_1": _team(4),
-        "map": "empty",
-        "map_size": (20, 20),
-        "kwargs": {"max_episode_length": 5000},
-    },
-    "wvr_8_vs_8": {
-        "environment": "wvr",
-        "team_0": _team(8),
-        "team_1": _team(8),
-        "map": "empty",
-        "map_size": (30, 30),
-        "kwargs": {"max_episode_length": 10000},
-    },
-    "wvr_12_vs_12": {
-        "environment": "wvr",
-        "team_0": _team(12),
-        "team_1": _team(12),
-        "map": "empty",
-        "map_size": (30, 30),
-        "kwargs": {"max_episode_length": 10000},
-    },
-    "bvr_1_vs_1": {
-        "environment": "bvr",
-        "team_0": _team(1),
-        "team_1": _team(1),
-        "map": "empty",
-        "map_size": (100, 100),
-        "kwargs": {"max_episode_length": 5000},
-    },
-    "bvr_2_vs_2": {
-        "environment": "bvr",
-        "team_0": _team(2),
-        "team_1": _team(2),
-        "map": "empty",
-        "map_size": (100, 100),
-        "kwargs": {"max_episode_length": 5000},
-    },
-    "bvr_4_vs_4": {
-        "environment": "bvr",
-        "team_0": _team(4),
-        "team_1": _team(4),
-        "map": "empty",
-        "map_size": (100, 100),
-        "kwargs": {"max_episode_length": 5000},
-    },
-    "bvr_8_vs_8": {
-        "environment": "bvr",
-        "team_0": _team(8),
-        "team_1": _team(8),
-        "map": "empty",
-        "map_size": (100, 100),
-        "kwargs": {"max_episode_length": 10000},
-    },
-    "bvr_12_vs_12": {
-        "environment": "bvr",
-        "team_0": _team(12),
-        "team_1": _team(12),
-        "map": "empty",
-        "map_size": (100, 100),
-        "kwargs": {"max_episode_length": 10000},
-    },
-    "bvr_ctf_1_vs_1": {
-        "environment": "bvr_ctf",
-        "team_0": _team(1),
-        "team_1": _team(1),
-        "map": "empty",
-        "map_size": (100, 100),
-        "kwargs": {"max_episode_length": 5000},
-    },
-    "bvr_ctf_2_vs_2": {
-        "environment": "bvr_ctf",
-        "team_0": _team(2),
-        "team_1": _team(2),
-        "map": "empty",
-        "map_size": (100, 100),
-        "kwargs": {"max_episode_length": 5000},
-    },
-    "bvr_ctf_4_vs_4": {
-        "environment": "bvr_ctf",
-        "team_0": _team(4),
-        "team_1": _team(4),
-        "map": "empty",
-        "map_size": (100, 100),
-        "kwargs": {"max_episode_length": 5000},
-    },
-    "bvr_ctf_8_vs_8": {
-        "environment": "bvr_ctf",
-        "team_0": _team(8),
-        "team_1": _team(8),
-        "map": "empty",
-        "map_size": (100, 100),
-        "kwargs": {"max_episode_length": 10000},
-    },
-    "bvr_ctf_12_vs_12": {
-        "environment": "bvr_ctf",
-        "team_0": _team(12),
-        "team_1": _team(12),
-        "map": "empty",
-        "map_size": (100, 100),
-        "kwargs": {"max_episode_length": 10000},
-    },
-    "waypoint_single_agent": {
-        "environment": "waypoint",
-        "team_0": _team(1),
-        "team_1": {},
-        "map": "empty",
-        "map_size": (20, 20),
-        "kwargs": {"max_episode_length": 5000, "reward_hit_waypoint": 10.0},
-    },
-    "waypoint_formation": {
-        "environment": "waypoint",
-        "team_0": _team(4),
-        "team_1": {},
-        "map": "empty",
-        "map_size": (20, 20),
-        "kwargs": {"max_episode_length": 5000, "reward_hit_waypoint": 10.0},
-    },
-    "waypoint_multi_agent": {
-        "environment": "waypoint",
-        "team_0": _team(8),
-        "team_1": {},
-        "map": "empty",
-        "map_size": (30, 30),
-        "kwargs": {"max_episode_length": 10000, "reward_hit_waypoint": 10.0},
-    },
-    "waypoint_large_team": {
-        "environment": "waypoint",
-        "team_0": _team(12),
-        "team_1": {},
-        "map": "empty",
-        "map_size": (30, 30),
-        "kwargs": {"max_episode_length": 10000, "reward_hit_waypoint": 10.0},
-    },
-    "wvr_32_vs_32": {
-        "environment": "wvr",
-        "team_0": _team(32),
-        "team_1": _team(32),
-        "map": "empty",
-        "map_size": (50, 50),
-        "kwargs": {"max_episode_length": 15000},
-    },
-    "wvr_100_vs_100": {
-        "environment": "wvr",
-        "team_0": _team(100),
-        "team_1": _team(100),
-        "map": "empty",
-        "map_size": (90, 90),
-        "kwargs": {"max_episode_length": 20000},
-    },
-    "bvr_32_vs_32": {
-        "environment": "bvr",
-        "team_0": _team(32),
-        "team_1": _team(32),
-        "map": "empty",
-        "map_size": (165, 165),
-        "kwargs": {"max_episode_length": 15000},
-    },
-    "bvr_100_vs_100": {
-        "environment": "bvr",
-        "team_0": _team(100),
-        "team_1": _team(100),
-        "map": "empty",
-        "map_size": (290, 290),
-        "kwargs": {"max_episode_length": 20000},
-    },
-    "bvr_ctf_32_vs_32": {
-        "environment": "bvr_ctf",
-        "team_0": _team(32),
-        "team_1": _team(32),
-        "map": "empty",
-        "map_size": (165, 165),
-        "kwargs": {"max_episode_length": 15000},
-    },
-    "bvr_ctf_100_vs_100": {
-        "environment": "bvr_ctf",
-        "team_0": _team(100),
-        "team_1": _team(100),
-        "map": "empty",
-        "map_size": (290, 290),
-        "kwargs": {"max_episode_length": 20000},
-    },
-    "waypoint_64_agent": {
-        "environment": "waypoint",
-        "team_0": _team(64),
-        "team_1": {},
-        "map": "empty",
-        "map_size": (70, 70),
-        "kwargs": {"max_episode_length": 15000, "reward_hit_waypoint": 10.0},
-    },
-    "waypoint_200_agent": {
-        "environment": "waypoint",
-        "team_0": _team(200),
-        "team_1": {},
-        "map": "empty",
-        "map_size": (125, 125),
-        "kwargs": {"max_episode_length": 20000, "reward_hit_waypoint": 10.0},
-    },
+    **_combat_scenarios("wvr", "wvr", _WVR_SCALE_SPECS),
+    **_combat_scenarios("bvr", "bvr", _BVR_SCALE_SPECS),
+    **_combat_scenarios("bvr_ctf", "bvr_ctf", _BVR_SCALE_SPECS),
+    **_waypoint_scenarios(),
 }
 
 

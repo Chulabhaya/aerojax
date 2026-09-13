@@ -438,10 +438,10 @@ def test_wvr_scans_all_hostiles_while_persisting_only_eight_files() -> None:
 def test_large_environments_do_not_cache_dense_agent_pair_arrays() -> None:
     """Large task objects must not retain static N x N aircraft-pair arrays."""
     for name in (
-        "wvr_100_vs_100",
-        "bvr_100_vs_100",
-        "bvr_ctf_100_vs_100",
-        "waypoint_200_agent",
+        "wvr_128_vs_128",
+        "bvr_128_vs_128",
+        "bvr_ctf_128_vs_128",
+        "waypoint_128_agent",
     ):
         env = make_scenario(name, use_stochastic_obs=False, use_stochastic_comm=False)
         n = env.n_agents

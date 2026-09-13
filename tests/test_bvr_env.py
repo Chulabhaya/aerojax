@@ -80,7 +80,7 @@ def test_high_altitude_missile_loses_less_speed_to_drag(key):
 
 def test_bvr_scenarios_default_to_bvr_class():
     """Verify BVR scenario names construct BVR environments."""
-    env = make_scenario("bvr_1_vs_1")
+    env = make_scenario("bvr_8_vs_8")
 
     assert isinstance(env, AeroJAXBVR)
     assert env.action_space.shape == (4,)

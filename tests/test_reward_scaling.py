@@ -5,7 +5,7 @@ from aerojax import make_scenario
 from aerojax.wvr_env import AeroJAXWVR
 
 
-@pytest.mark.parametrize("team_size", [1, 2, 4, 12, 32, 100])
+@pytest.mark.parametrize("team_size", [8, 16, 32, 64, 128])
 def test_symmetric_attrition_scale_is_population_invariant(team_size: int) -> None:
     teams = jnp.array([0] * team_size + [1] * team_size, dtype=jnp.int32)
     env = AeroJAXWVR(n_agents=2 * team_size, per_agent_team=teams)
@@ -39,15 +39,15 @@ def test_asymmetric_attrition_is_zero_sum_and_normalized_by_losing_roster() -> N
 @pytest.mark.parametrize(
     "scenario",
     [
-        "wvr_1_vs_1",
-        "wvr_12_vs_12",
-        "wvr_100_vs_100",
-        "bvr_1_vs_1",
-        "bvr_12_vs_12",
-        "bvr_100_vs_100",
-        "bvr_ctf_1_vs_1",
-        "bvr_ctf_12_vs_12",
-        "bvr_ctf_100_vs_100",
+        "wvr_8_vs_8",
+        "wvr_32_vs_32",
+        "wvr_128_vs_128",
+        "bvr_8_vs_8",
+        "bvr_32_vs_32",
+        "bvr_128_vs_128",
+        "bvr_ctf_8_vs_8",
+        "bvr_ctf_32_vs_32",
+        "bvr_ctf_128_vs_128",
     ],
 )
 def test_combat_builtins_use_size_normalized_event_rewards(scenario: str) -> None:
@@ -60,7 +60,7 @@ def test_combat_builtins_use_size_normalized_event_rewards(scenario: str) -> Non
     assert float(opponent_value) == pytest.approx(-1.0)
 
 
-@pytest.mark.parametrize("scenario", ["bvr_ctf_12_vs_12", "bvr_ctf_32_vs_32", "bvr_ctf_100_vs_100"])
+@pytest.mark.parametrize("scenario", ["bvr_ctf_16_vs_16", "bvr_ctf_64_vs_64", "bvr_ctf_128_vs_128"])
 def test_ctf_large_team_objective_quorum_is_bounded(scenario: str) -> None:
     env = make_scenario(scenario)
     assert 1 <= env.capture_quorum <= env.capture_quorum_max == 8
@@ -68,7 +68,7 @@ def test_ctf_large_team_objective_quorum_is_bounded(scenario: str) -> None:
 
 @pytest.mark.parametrize(
     "scenario",
-    ["waypoint_single_agent", "waypoint_large_team", "waypoint_64_agent", "waypoint_200_agent"],
+    ["waypoint_8_agent", "waypoint_32_agent", "waypoint_64_agent", "waypoint_128_agent"],
 )
 def test_waypoint_shared_objective_magnitude_does_not_scale_with_population(scenario: str) -> None:
     env = make_scenario(scenario)
