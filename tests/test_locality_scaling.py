@@ -11,6 +11,8 @@ from aerojax import make_scenario
 from aerojax.base_env import _pairwise_agent_geometry
 from aerojax.locality import (
     compose_local_slots,
+    merge_nearest,
+    merge_nearest_disjoint,
     observer_target_geometry,
     tiled_collision_mask,
     tiled_nearest_agents,
@@ -167,6 +169,72 @@ def test_tiled_nearest_agents_matches_dense_reference(relation: str, tile_size: 
     np.testing.assert_allclose(
         np.asarray(distances), np.asarray(expected_dist), rtol=2e-5, atol=2e-7
     )
+
+
+@pytest.mark.parametrize("capacity", [0, 1, 4, 8])
+def test_disjoint_merge_matches_generic_stable_merge(capacity: int) -> None:
+    """Disjoint tile fast path preserves nearest-contact tie semantics."""
+    n, block = 5, 17
+    for seed in range(4):
+        key = jax.random.PRNGKey(seed)
+        k1, k2 = jax.random.split(key)
+        ids = jnp.tile(jnp.arange(capacity, dtype=jnp.int32), (n, 1))
+        dist = jax.random.randint(key, (n, capacity), 0, 5).astype(jnp.float32)
+        valid = jnp.ones((n, capacity), dtype=bool)
+        new_ids = jnp.tile(jnp.arange(100, 100 + block, dtype=jnp.int32), (n, 1))
+        new_dist = jax.random.randint(k1, (n, block), 0, 5).astype(jnp.float32)
+        new_valid = jax.random.bernoulli(k2, 0.7, (n, block))
+        reference = merge_nearest(ids, dist, valid, new_ids, new_dist, new_valid, capacity)
+        actual = merge_nearest_disjoint(
+            ids, dist, valid, new_ids, new_dist, new_valid, capacity
+        )
+        for expected, observed in zip(reference, actual, strict=True):
+            np.testing.assert_array_equal(np.asarray(observed), np.asarray(expected))
+
+
+@pytest.mark.parametrize("capacity", [0, 1, 4, 8])
+def test_generic_merge_linear_dedup_matches_pairwise_reference(capacity: int) -> None:
+    """Linear-memory dedup keeps the historical first-valid-ID rule exactly."""
+
+    def reference(ids, dist, valid, new_ids, new_dist, new_valid):
+        if capacity <= 0:
+            return ids[:, :0], dist[:, :0], valid[:, :0]
+        all_ids = jnp.concatenate([ids, new_ids], axis=1)
+        all_dist = jnp.concatenate([dist, new_dist], axis=1)
+        all_valid = jnp.concatenate([valid, new_valid], axis=1)
+        width = all_ids.shape[1]
+        positions = jnp.arange(width)
+        same = all_ids[:, :, None] == all_ids[:, None, :]
+        earlier = positions[None, None, :] < positions[None, :, None]
+        duplicate = jnp.any(same & earlier & all_valid[:, None, :], axis=2)
+        all_valid = all_valid & (~duplicate) & (all_ids >= 0)
+        rank = jnp.where(all_valid, all_dist, jnp.inf)
+        order = jnp.argsort(rank, axis=1, stable=True)[:, :capacity]
+        out_valid = jnp.take_along_axis(all_valid, order, axis=1)
+        return (
+            jnp.where(out_valid, jnp.take_along_axis(all_ids, order, axis=1), -1),
+            jnp.take_along_axis(rank, order, axis=1),
+            out_valid,
+        )
+
+    n, width = 6, 64
+    for seed in range(6):
+        key = jax.random.PRNGKey(seed)
+        k0, k1, k2, k3 = jax.random.split(key, 4)
+        ids = jax.random.randint(k0, (n, capacity), 0, 16, dtype=jnp.int32)
+        dist = jax.random.randint(k1, (n, capacity), 0, 7).astype(jnp.float32)
+        valid = jax.random.bernoulli(k2, 0.8, (n, capacity))
+        new_ids = jax.random.randint(k1, (n, width), 0, 16, dtype=jnp.int32)
+        new_dist = jax.random.randint(k2, (n, width), 0, 7).astype(jnp.float32)
+        new_valid = jax.random.bernoulli(k3, 0.7, (n, width))
+        expected = reference(ids, dist, valid, new_ids, new_dist, new_valid)
+        observed = merge_nearest(
+            ids, dist, valid, new_ids, new_dist, new_valid, capacity
+        )
+        for expected_array, observed_array in zip(expected, observed, strict=True):
+            np.testing.assert_array_equal(
+                np.asarray(observed_array), np.asarray(expected_array)
+            )
 
 
 def test_compose_local_slots_balances_and_backfills_capacity() -> None:

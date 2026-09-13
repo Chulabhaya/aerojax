@@ -13,6 +13,18 @@ import jax
 import jax.numpy as jnp
 
 
+def stable_smallest_k_indices(values: jax.Array, k: int) -> jax.Array:
+    """Return stable indices for the smallest ``k`` values on the last axis.
+
+    AeroJAX targets JAX 0.11.1+, where ``lax.top_k(..., is_stable=True)`` avoids
+    sorting every candidate while preserving deterministic equal-value ordering.
+    """
+    if k <= 0:
+        return jnp.empty(values.shape[:-1] + (0,), dtype=jnp.int32)
+    _, indices = jax.lax.top_k(-values, k, is_stable=True)
+    return indices.astype(jnp.int32)
+
+
 def block_target_ids(
     n_agents: int, block_index: jax.Array, block_size: int
 ) -> tuple[jax.Array, jax.Array]:
@@ -121,21 +133,64 @@ def merge_nearest(
     new_valid: jax.Array,
     capacity: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Merge candidate rows and retain the nearest ``capacity`` unique IDs."""
+    """Merge candidate rows and retain the nearest ``capacity`` unique IDs.
+
+    Duplicate IDs are removed by a stable ID sort rather than an observer-by-width-by-
+    width equality tensor. This preserves the original "first valid occurrence wins"
+    rule while keeping temporary duplicate-selection memory linear in candidate width.
+    """
+    if capacity <= 0:
+        return ids[:, :0], dist_sq[:, :0], valid[:, :0]
+
     all_ids = jnp.concatenate([ids, new_ids], axis=1)
     all_dist = jnp.concatenate([dist_sq, new_dist_sq], axis=1)
     all_valid = jnp.concatenate([valid, new_valid], axis=1)
 
-    width = all_ids.shape[1]
-    positions = jnp.arange(width)
-    same = all_ids[:, :, None] == all_ids[:, None, :]
-    earlier = positions[None, None, :] < positions[None, :, None]
-    duplicate = jnp.any(same & earlier & all_valid[:, None, :], axis=2)
-    all_valid = all_valid & (~duplicate) & (all_ids >= 0)
+    valid_ids = all_valid & (all_ids >= 0)
+    dedupe_key = jnp.where(valid_ids, all_ids, jnp.iinfo(jnp.int32).max)
+    by_id = jnp.argsort(dedupe_key, axis=1, stable=True)
+    sorted_ids = jnp.take_along_axis(all_ids, by_id, axis=1)
+    sorted_valid = jnp.take_along_axis(valid_ids, by_id, axis=1)
+    first = jnp.concatenate(
+        [
+            jnp.ones((all_ids.shape[0], 1), dtype=bool),
+            sorted_ids[:, 1:] != sorted_ids[:, :-1],
+        ],
+        axis=1,
+    )
+    keep_sorted = sorted_valid & first
+    rows = jnp.arange(all_ids.shape[0], dtype=jnp.int32)[:, None]
+    keep = jnp.zeros_like(valid_ids).at[rows, by_id].set(keep_sorted)
+    rank = jnp.where(keep, all_dist, jnp.inf)
+    order = stable_smallest_k_indices(rank, capacity)
+    out_ids = jnp.take_along_axis(all_ids, order, axis=1)
+    out_dist = jnp.take_along_axis(rank, order, axis=1)
+    out_valid = jnp.take_along_axis(keep, order, axis=1)
+    out_ids = jnp.where(out_valid, out_ids, -1)
+    return out_ids.astype(jnp.int32), out_dist, out_valid
+
+
+def merge_nearest_disjoint(
+    ids: jax.Array,
+    dist_sq: jax.Array,
+    valid: jax.Array,
+    new_ids: jax.Array,
+    new_dist_sq: jax.Array,
+    new_valid: jax.Array,
+    capacity: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Merge disjoint physical target blocks and retain nearest contacts.
+
+    Successive target tiles from a physical world scan contain disjoint IDs by
+    construction, so the generic duplicate-removal pass is redundant on this hot path.
+    """
+    if capacity <= 0:
+        return ids[:, :0], dist_sq[:, :0], valid[:, :0]
+    all_ids = jnp.concatenate([ids, new_ids], axis=1)
+    all_dist = jnp.concatenate([dist_sq, new_dist_sq], axis=1)
+    all_valid = jnp.concatenate([valid, new_valid], axis=1) & (all_ids >= 0)
     rank = jnp.where(all_valid, all_dist, jnp.inf)
-    # Stable sort makes equal-distance behavior deterministic because candidates enter
-    # in deterministic target-ID/block order.
-    order = jnp.argsort(rank, axis=1, stable=True)[:, :capacity]
+    order = stable_smallest_k_indices(rank, capacity)
     out_ids = jnp.take_along_axis(all_ids, order, axis=1)
     out_dist = jnp.take_along_axis(rank, order, axis=1)
     out_valid = jnp.take_along_axis(all_valid, order, axis=1)
@@ -232,7 +287,7 @@ def tiled_nearest_agents(
                 candidate = candidate & (random_values <= p)
         new_ids = jnp.broadcast_to(ids[None, :], (n, block_size))
         new_dist = geometry["dist_sq"]
-        return merge_nearest(*carry, new_ids, new_dist, candidate, capacity)
+        return merge_nearest_disjoint(*carry, new_ids, new_dist, candidate, capacity)
 
     return jax.lax.fori_loop(0, n_blocks, body, init)
 

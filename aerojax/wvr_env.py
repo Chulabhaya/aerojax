@@ -8,9 +8,10 @@ from aerojax.base_env import AeroJAXBase, _wrap_pi
 from aerojax.locality import (
     block_target_ids,
     compose_local_slots,
-    merge_nearest,
+    merge_nearest_disjoint,
     observer_target_geometry,
     select_nearest_from_ids,
+    stable_smallest_k_indices,
     tiled_collision_mask,
     tiled_nearest_agents,
 )
@@ -398,7 +399,9 @@ class AeroJAXWVR(AeroJAXBase):
             )
 
             new_ids = jnp.broadcast_to(ids[None, :], (n, block))
-            direct = merge_nearest(*direct, new_ids, dist_sq, detected, k_contact)
+            direct = merge_nearest_disjoint(
+                *direct, new_ids, dist_sq, detected, k_contact
+            )
 
             previous_match = prev_track_ids[:, :, None] == ids[None, None, :]
             previous_time = jnp.max(jnp.where(previous_match, prev_track[:, :, None], 0.0), axis=1)
@@ -409,7 +412,7 @@ class AeroJAXWVR(AeroJAXBase):
             all_valid = jnp.concatenate([lock_valid, locked], axis=1)
             all_time = jnp.concatenate([lock_time, candidate_time], axis=1)
             rank = jnp.where(all_valid, all_dist, jnp.inf)
-            order = jnp.argsort(rank, axis=1, stable=True)[:, :k_track]
+            order = stable_smallest_k_indices(rank, k_track)
             lock_ids = jnp.take_along_axis(all_ids, order, axis=1)
             lock_dist = jnp.take_along_axis(rank, order, axis=1)
             lock_valid = jnp.take_along_axis(all_valid, order, axis=1)

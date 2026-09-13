@@ -16,6 +16,7 @@ from aerojax.locality import (
     merge_nearest,
     observer_target_geometry,
     select_nearest_from_ids,
+    stable_smallest_k_indices,
     tiled_collision_mask,
     tiled_nearest_agents,
 )
@@ -310,7 +311,7 @@ class AeroJAXBVR(AeroJAXBase):
             all_quality = jnp.concatenate([old_quality, candidate_quality], axis=1)
             all_valid = jnp.concatenate([old_valid, candidate_valid], axis=1)
             rank = jnp.where(all_valid, -all_quality, jnp.inf)
-            order = jnp.argsort(rank, axis=1, stable=True)[:, :k]
+            order = stable_smallest_k_indices(rank, k)
             out_ids = jnp.take_along_axis(all_ids, order, axis=1)
             out_quality = jnp.take_along_axis(all_quality, order, axis=1)
             out_valid = jnp.take_along_axis(all_valid, order, axis=1)
@@ -329,7 +330,7 @@ class AeroJAXBVR(AeroJAXBase):
         )
         selection_score = all_quality + self.radar_track_retention_bonus * retained
         rank = jnp.where(all_valid, -selection_score, jnp.inf)
-        order = jnp.argsort(rank, axis=1, stable=True)[:, :k]
+        order = stable_smallest_k_indices(rank, k)
         ids = jnp.take_along_axis(all_ids, order, axis=1)
         quality = jnp.take_along_axis(all_quality, order, axis=1)
         valid = jnp.take_along_axis(all_valid, order, axis=1)
