@@ -332,9 +332,10 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         alive_team0 = jnp.sum(alive * (teams == 0))
         alive_team1 = jnp.sum(alive * (teams == 1))
 
-        # Cooperative capture: a fixed fraction of the initial attacker roster must
-        # survive inside the zone continuously for the configured hold time. This
-        # scales with N and prevents a lone sacrificial flag rush from solving CTF.
+        # Cooperative capture: a fraction of the initial attacker roster must survive
+        # inside the zone continuously for the configured hold time, up to the bounded
+        # quorum cap. This prevents a lone sacrificial flag rush without making the
+        # simultaneous-occupancy requirement grow without bound at large team sizes.
         post_combat_states = {**agent_states, "alive": alive, "health": health}
         inside_attackers = (
             self._inside_flag_zone(post_combat_states, ctf_state) & (teams == 0) & (alive == 1)
