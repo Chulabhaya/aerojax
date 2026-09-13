@@ -1,0 +1,36 @@
+name: Final comment cleanup
+
+on:
+  push:
+    branches: [scale-100v100-locality]
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: scale-100v100-locality
+      - name: Correct capped-quorum comment
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("aerojax/bvr_ctf_env.py")
+          text = p.read_text()
+          old = '''        # Cooperative capture: a fixed fraction of the initial attacker roster must\n        # survive inside the zone continuously for the configured hold time. This\n        # scales with N and prevents a lone sacrificial flag rush from solving CTF.\n'''
+          new = '''        # Cooperative capture: a fraction of the initial attacker roster must survive\n        # inside the zone continuously for the configured hold time, up to the bounded\n        # quorum cap. This prevents a lone sacrificial flag rush without making the\n        # simultaneous-occupancy requirement grow without bound at large team sizes.\n'''
+          if old not in text:
+              raise SystemExit("expected CTF comment not found")
+          p.write_text(text.replace(old, new))
+          PY
+          rm .github/workflows/_final-comment-cleanup.yml
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Clarify capped CTF quorum semantics"
+          git push origin HEAD:scale-100v100-locality
