@@ -15,10 +15,10 @@ The task families intentionally remain separate classes because their observatio
 
 | Environment | Class | Core task | Action space | MAPX scripted opponent / baseline | Representative built-ins |
 | --- | --- | --- | --- | --- | --- |
-| WVR | `AeroJAXWVR` | Close-range dogfight with cone-based sensing and direct lock-on damage | 3 continuous flight controls | `WVRHeuristicEnemyAeroJAXWrapper`: pursuit + flanking | `wvr_1_vs_1` … `wvr_12_vs_12` |
-| BVR | `AeroJAXBVR` | Radar-track combat with explicit missiles | `[aileron, elevator, throttle, fire]` | `BVRHeuristicEnemyAeroJAXWrapper`: pursuit + flanking + disciplined missile firing | `bvr_1_vs_1` … `bvr_12_vs_12` |
-| BVR CTF | `AeroJAXBVRCaptureFlag` | Cooperative attackers penetrate and hold the defended flag zone | `[aileron, elevator, throttle, fire]` | `CTFHeuristicEnemyAeroJAXWrapper`: flag-leashed defensive interceptors | `bvr_ctf_1_vs_1` … `bvr_ctf_12_vs_12` |
-| Waypoint | `AeroJAXWaypoint` | One team cooperatively completes checkpoints | 3 continuous flight controls | No adversarial opponent; MAPX uses `WaypointAeroJAXWrapper` | `waypoint_single_agent`, `waypoint_formation`, `waypoint_multi_agent`, `waypoint_large_team` |
+| WVR | `AeroJAXWVR` | Close-range dogfight with cone-based sensing and direct lock-on damage | 3 continuous flight controls | `WVRHeuristicEnemyAeroJAXWrapper`: pursuit + flanking | `wvr_1_vs_1` … `wvr_100_vs_100` |
+| BVR | `AeroJAXBVR` | Radar-track combat with explicit missiles | `[aileron, elevator, throttle, fire]` | `BVRHeuristicEnemyAeroJAXWrapper`: pursuit + flanking + disciplined missile firing | `bvr_1_vs_1` … `bvr_100_vs_100` |
+| BVR CTF | `AeroJAXBVRCaptureFlag` | Cooperative attackers penetrate and hold the defended flag zone | `[aileron, elevator, throttle, fire]` | `CTFHeuristicEnemyAeroJAXWrapper`: flag-leashed defensive interceptors | `bvr_ctf_1_vs_1` … `bvr_ctf_100_vs_100` |
+| Waypoint | `AeroJAXWaypoint` | One team cooperatively completes checkpoints | 3 continuous flight controls | No adversarial opponent; MAPX uses `WaypointAeroJAXWrapper` | `waypoint_single_agent` … `waypoint_200_agent` |
 
 > **Heuristic-controller location.** AeroJAX owns the environment dynamics and includes a separate high-level heuristic aircraft model for scripted controllers. The benchmark opponent tactics used in training/evaluation currently live in the MAPX integration at `mapx/wrappers/aerojax.py`.
 
@@ -99,6 +99,7 @@ Capture is intentionally a **team objective**, not a one-aircraft flag rush.
 
 - A configurable fraction of the **initial attacker roster** must simultaneously occupy the flag zone.
 - Multi-aircraft teams require at least two attackers in the zone.
+- For large teams, the required simultaneous quorum is capped by `capture_quorum_max` (8 by default) so objective difficulty does not grow without bound with roster size.
 - The quorum must hold the zone continuously for `capture_hold_time`.
 - Leaving the zone or dropping below quorum resets capture progress.
 - The flag is anchored to the defenders' side of each mirrored map variant.
@@ -153,6 +154,23 @@ There is no heuristic enemy because the task contains no opponent team. The wrap
 
 ---
 
+## Scaling and locality
+
+Large-team scenarios separate **world simulation** from **per-agent information capacity**. An aircraft still exists in and interacts with the complete physical world, but observations and persistent tactical files retain only bounded local information.
+
+The default scale controls are:
+
+- `local_aircraft_capacity=8`: expose at most eight other aircraft per agent, plus ego.
+- `local_track_capacity=8`: keep a fixed-capacity WVR lock/contact memory per aircraft.
+- `interaction_tile_size=32`: scan physical targets in fixed-width blocks for exact interactions without materializing full `N x N` temporary geometry.
+- BVR uses fixed-capacity radar/fused-contact and inbound-missile files rather than population-sized track tensors.
+
+Tiling is an implementation-memory strategy, not a spatial approximation. Exact operations such as collision checks still scan every physical aircraft. Nearest-contact selection also scans the full world, but continuously retains only the best fixed number of contacts. Consequently, temporary interaction memory scales approximately as `O(N * tile_size)` rather than `O(N^2)`, while retained local information scales as `O(N * capacity)`.
+
+The local capacities determine information available to an agent; `interaction_tile_size` does **not** change environment semantics. Custom callers can still use the legacy `max_agent_in_vec_obs` override when an explicit total aircraft-row count is required.
+
+---
+
 ## Cooperative reward semantics
 
 The canonical multi-agent tasks use sparse **common-payoff** rewards.
@@ -179,6 +197,8 @@ wvr_2_vs_2
 wvr_4_vs_4
 wvr_8_vs_8
 wvr_12_vs_12
+wvr_32_vs_32
+wvr_100_vs_100
 ```
 
 ### BVR
@@ -189,6 +209,8 @@ bvr_2_vs_2
 bvr_4_vs_4
 bvr_8_vs_8
 bvr_12_vs_12
+bvr_32_vs_32
+bvr_100_vs_100
 ```
 
 ### BVR Capture-the-Flag
@@ -199,6 +221,8 @@ bvr_ctf_2_vs_2
 bvr_ctf_4_vs_4
 bvr_ctf_8_vs_8
 bvr_ctf_12_vs_12
+bvr_ctf_32_vs_32
+bvr_ctf_100_vs_100
 ```
 
 ### Waypoint
@@ -208,6 +232,8 @@ waypoint_single_agent
 waypoint_formation
 waypoint_multi_agent
 waypoint_large_team
+waypoint_64_agent
+waypoint_200_agent
 ```
 
 ## Install
@@ -264,7 +290,7 @@ env = builder.make(limit_z=25.0, max_episode_length=800)
 
 ## Testing
 
-The test suite covers reset/step behavior, aircraft physics, WVR combat geometry and rewards, BVR radar/tracking/missile logic, CTF objective behavior, Waypoint cooperation, scenario construction, and JIT/vectorization invariants.
+The test suite covers reset/step behavior, aircraft physics, WVR combat geometry and rewards, BVR radar/tracking/missile logic, CTF objective behavior, Waypoint cooperation, scenario construction, JIT/vectorization invariants, behavioral oracles, and dense-vs-tiled locality equivalence.
 
 ```bash
 pytest
