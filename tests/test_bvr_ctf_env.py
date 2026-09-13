@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 
 from aerojax import AeroJAXBVRCaptureFlag, make_scenario
-from tests.bvr_helpers import make_bvr_state
+from tests.bvr_helpers import make_bvr_state, radar_score_matrix
 
 
 def make_ctf_env(**kwargs) -> AeroJAXBVRCaptureFlag:
@@ -261,7 +261,7 @@ def test_ctf_uses_continuous_bvr_radar_scoring():
         heading=jnp.array([0.0, 0.0, 0.0]),
     )
 
-    score = env._compute_radar_score(state[0])
+    score = radar_score_matrix(env, state[0])
 
     assert score[1, 0] > score[2, 0]
     assert score[2, 0] > 0.0
@@ -287,11 +287,11 @@ def test_ctf_step_is_jittable_with_fixed_four_part_state(key):
 def test_bvr_ctf_scenarios_construct_capture_flag_environment():
     """Verify built-in CTF scenarios use the BVR CTF environment class."""
     for name, expected_agents in {
-        "bvr_ctf_1_vs_1": 2,
-        "bvr_ctf_2_vs_2": 4,
-        "bvr_ctf_4_vs_4": 8,
         "bvr_ctf_8_vs_8": 16,
-        "bvr_ctf_12_vs_12": 24,
+        "bvr_ctf_16_vs_16": 32,
+        "bvr_ctf_32_vs_32": 64,
+        "bvr_ctf_64_vs_64": 128,
+        "bvr_ctf_128_vs_128": 256,
     }.items():
         env = make_scenario(name)
         assert isinstance(env, AeroJAXBVRCaptureFlag)

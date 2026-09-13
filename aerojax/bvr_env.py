@@ -4,11 +4,16 @@ import jax
 import jax.numpy as jnp
 
 from aerojax.action_spec import ActionBlock, ActionSpec
-from aerojax.base_env import (
-    AeroJAXBase,
-    _aircraft_forward_vector,
-    _pairwise_agent_geometry,
-    _wrap_pi,
+from aerojax.base_env import AeroJAXBase, _aircraft_forward_vector
+from aerojax.locality import (
+    block_target_ids,
+    compose_local_slots,
+    merge_nearest,
+    observer_target_geometry,
+    select_nearest_from_ids,
+    stable_smallest_k_indices,
+    tiled_collision_mask,
+    tiled_nearest_agents,
 )
 
 
@@ -49,6 +54,9 @@ class AeroJAXBVR(AeroJAXBase):
         reward_missile_fire: float = 0.0,
         reward_missile_miss: float = 0.0,
         max_inbound_missiles_in_obs: int = 4,
+        max_radar_tracks: int = 8,
+        max_fused_contacts: int = 8,
+        radar_track_retention_bonus: float = 1.0e-3,
         end_on_missiles_exhausted: bool = True,
         **kwargs,
     ):
@@ -56,8 +64,8 @@ class AeroJAXBVR(AeroJAXBase):
 
         BVR uses a deliberately compact 4D action space. The fire scalar is a
         request, not a target command; target selection is computed from the
-        current radar-track matrix to keep policy outputs simple and stable while distributing
-        team fire. All
+        current fixed-capacity radar-track file to keep policy outputs simple and stable while
+        distributing team fire. All
         missile arrays are fixed-size so reset/step remain vmap- and jit-friendly.
         """
         kwargs.setdefault("limit_x", 100.0)
@@ -80,6 +88,9 @@ class AeroJAXBVR(AeroJAXBase):
         self.radar_track_decay = radar_track_decay
         self.min_launch_track_quality = min_launch_track_quality
         self.datalink_range = datalink_range
+        self.max_radar_tracks = max(int(max_radar_tracks), 1)
+        self.max_fused_contacts = max(int(max_fused_contacts), 1)
+        self.radar_track_retention_bonus = float(radar_track_retention_bonus)
 
         self.missiles_per_agent = int(missiles_per_agent)
         self.n_missiles = self.n_agents * self.missiles_per_agent
@@ -123,8 +134,6 @@ class AeroJAXBVR(AeroJAXBase):
         team0_rank = jnp.cumsum((self._per_agent_team == 0).astype(jnp.int32)) - 1
         team1_rank = jnp.cumsum((self._per_agent_team == 1).astype(jnp.int32)) - 1
         self._within_team_rank = jnp.where(self._per_agent_team == 0, team0_rank, team1_rank)
-        self._enemy_matrix = self._per_agent_team[:, None] != self._per_agent_team[None, :]
-        self._enemy_matrix_f32 = self._enemy_matrix.astype(jnp.float32)
 
         # Observation layout: aircraft rows, ego aircraft state, BVR ego cues,
         # nearest inbound missile rows, then optional obstacle-map tails.
@@ -147,14 +156,13 @@ class AeroJAXBVR(AeroJAXBase):
         )
 
     def _empty_bvr_state(self) -> dict:
-        """Create inactive fixed-slot radar/missile state for reset.
-
-        Missile slots are never appended or removed. Launching marks a slot as
-        spent/alive, while hits, misses, and timeouts only clear the alive flag.
-        """
+        """Create finite-capacity radar and fixed-slot missile state."""
         zeros_m = jnp.zeros((self.n_missiles,), dtype=jnp.float32)
         return {
-            "radar_track": jnp.zeros((self.n_agents, self.n_agents), dtype=jnp.float32),
+            "radar_track_ids": jnp.full(
+                (self.n_agents, self.max_radar_tracks), -1, dtype=jnp.int32
+            ),
+            "radar_track": jnp.zeros((self.n_agents, self.max_radar_tracks), dtype=jnp.float32),
             "missile_x": zeros_m,
             "missile_y": zeros_m,
             "missile_z": zeros_m,
@@ -168,109 +176,143 @@ class AeroJAXBVR(AeroJAXBase):
             "missile_fuel": zeros_m,
         }
 
-    def _compute_radar_score(
-        self, agent_states: dict, geometry: dict[str, jax.Array] | None = None
+    def _radar_score_for_ids(
+        self,
+        agent_states: dict,
+        target_ids: jax.Array,
+        target_valid: jax.Array,
     ) -> jax.Array:
-        """Return continuous BVR radar evidence with rows=targets, cols=observers.
-
-        Radar uses the same body-frame line-of-sight convention as WVR, but with a
-        longer range and continuous quality instead of a binary gate. A target near
-        the radar boresight and close to the shooter contributes strong track gain;
-        targets near the scan-volume edge contribute weaker evidence; targets outside
-        range or angular limits contribute zero. This makes the horizontal and
-        vertical radar-angle parameters literal while still keeping the hot path as
-        fixed-shape array math.
-        """
-        if geometry is None:
-            geometry = _pairwise_agent_geometry(agent_states)
+        """Radar evidence for observer-specific finite target IDs."""
+        safe = jnp.clip(target_ids, 0, self.n_agents - 1)
+        geometry = observer_target_geometry(agent_states, safe, target_valid)
         distance = jnp.sqrt(jnp.maximum(geometry["dist_sq"], 1e-6))
-
-        # Range evidence is strongest close in and decays smoothly to zero at the
-        # radar range limit. Self/enemy/alive masks are applied after scoring.
         range_score = jnp.clip(1.0 - distance / jnp.maximum(self.radar_range, 1e-6), 0.0, 1.0)
-
-        # Independent azimuth/elevation scores make the configured horizontal and
-        # vertical scan angles physically interpretable. A zero-width scan is guarded
-        # to avoid division by zero while still producing a zero score off boresight.
         az_limit = jnp.maximum(self.radar_half_horizontal_angle, 1e-6)
         el_limit = jnp.maximum(self.radar_half_vertical_angle, 1e-6)
         az_score = jnp.clip(1.0 - jnp.abs(geometry["yaw_error"]) / az_limit, 0.0, 1.0)
         el_score = jnp.clip(1.0 - jnp.abs(geometry["pitch_error"]) / el_limit, 0.0, 1.0)
+        alive = agent_states["alive"] > 0
+        hostile = self._per_agent_team[safe] != self._per_agent_team[:, None]
+        can_track = target_valid & hostile & alive[:, None] & alive[safe]
+        return range_score * az_score * el_score * can_track.astype(jnp.float32)
 
-        alive = agent_states["alive"]
-        can_track = self._enemy_matrix_f32 * alive[:, None] * alive[None, :]
-        return range_score * az_score * el_score * can_track
-
-    def _compute_radar_track(
-        self,
-        agent_states: dict,
-        prev_track: jax.Array,
-        geometry: dict[str, jax.Array] | None = None,
+    def _radar_score_block(
+        self, agent_states: dict, target_ids: jax.Array, target_valid: jax.Array
     ) -> jax.Array:
-        """Update long-range BVR radar track quality.
+        ids = jnp.broadcast_to(target_ids[None, :], (self.n_agents, target_ids.shape[0]))
+        valid = jnp.broadcast_to(target_valid[None, :], ids.shape)
+        return self._radar_score_for_ids(agent_states, ids, valid)
 
-        Track quality integrates continuous radar evidence up and decays when the
-        shooter has no useful radar evidence. The result stays in ``[0, 1]`` and is
-        masked by live hostile pairs, so downstream launch and observation logic can
-        use a single threshold without additional validity checks.
-        """
-        radar_score = self._compute_radar_score(agent_states, geometry)
-        alive = agent_states["alive"]
-        can_track = self._enemy_matrix_f32 * alive[:, None] * alive[None, :]
-        no_evidence = (radar_score <= 0.0).astype(jnp.float32)
-        track_delta = radar_score * self.radar_track_gain - no_evidence * self.radar_track_decay
-        track = jnp.clip(prev_track + self.time_delta * track_delta, 0.0, 1.0)
-        return track * can_track
+    def _update_radar_track_file(self, agent_states: dict, bvr_state: dict) -> dict:
+        """Update each observer's bounded persistent radar file while scanning every target."""
+        prev_ids = bvr_state["radar_track_ids"]
+        prev_quality = bvr_state["radar_track"]
+        existing_valid = prev_ids >= 0
+        existing_score = self._radar_score_for_ids(agent_states, prev_ids, existing_valid)
+        existing_delta = (
+            existing_score * self.radar_track_gain
+            - (existing_score <= 0.0).astype(jnp.float32) * self.radar_track_decay
+        )
+        existing_quality = jnp.clip(prev_quality + self.time_delta * existing_delta, 0.0, 1.0)
+        safe_existing = jnp.clip(prev_ids, 0, self.n_agents - 1)
+        existing_valid = (
+            existing_valid
+            & (existing_quality > 0.0)
+            & (agent_states["alive"][:, None] > 0)
+            & (agent_states["alive"][safe_existing] > 0)
+            & (self._per_agent_team[safe_existing] != self._per_agent_team[:, None])
+        )
+        existing_quality = jnp.where(existing_valid, existing_quality, 0.0)
+        existing_ids = jnp.where(existing_valid, prev_ids, -1)
+
+        k = self.max_radar_tracks
+        block = self.interaction_tile_size
+        n_blocks = (self.n_agents + block - 1) // block
+        new_init = (
+            jnp.full((self.n_agents, k), -1, dtype=jnp.int32),
+            jnp.zeros((self.n_agents, k), dtype=jnp.float32),
+            jnp.zeros((self.n_agents, k), dtype=bool),
+        )
+
+        def scan_new(i, carry):
+            ids, valid_ids = block_target_ids(self.n_agents, i, block)
+            score = self._radar_score_block(agent_states, ids, valid_ids)
+            candidate_ids = jnp.broadcast_to(ids[None, :], score.shape)
+            already = jnp.any(existing_ids[:, :, None] == candidate_ids[:, None, :], axis=1)
+            candidate_valid = (score > 0.0) & valid_ids[None, :] & (~already)
+            candidate_quality = jnp.clip(self.time_delta * score * self.radar_track_gain, 0.0, 1.0)
+            old_ids, old_quality, old_valid = carry
+            all_ids = jnp.concatenate([old_ids, candidate_ids], axis=1)
+            all_quality = jnp.concatenate([old_quality, candidate_quality], axis=1)
+            all_valid = jnp.concatenate([old_valid, candidate_valid], axis=1)
+            rank = jnp.where(all_valid, -all_quality, jnp.inf)
+            order = stable_smallest_k_indices(rank, k)
+            out_ids = jnp.take_along_axis(all_ids, order, axis=1)
+            out_quality = jnp.take_along_axis(all_quality, order, axis=1)
+            out_valid = jnp.take_along_axis(all_valid, order, axis=1)
+            return (
+                jnp.where(out_valid, out_ids, -1).astype(jnp.int32),
+                jnp.where(out_valid, out_quality, 0.0),
+                out_valid,
+            )
+
+        new_ids, new_quality, new_valid = jax.lax.fori_loop(0, n_blocks, scan_new, new_init)
+        all_ids = jnp.concatenate([existing_ids, new_ids], axis=1)
+        all_quality = jnp.concatenate([existing_quality, new_quality], axis=1)
+        all_valid = jnp.concatenate([existing_valid, new_valid], axis=1)
+        retained = jnp.concatenate([existing_valid, jnp.zeros_like(new_valid)], axis=1).astype(
+            jnp.float32
+        )
+        selection_score = all_quality + self.radar_track_retention_bonus * retained
+        rank = jnp.where(all_valid, -selection_score, jnp.inf)
+        order = stable_smallest_k_indices(rank, k)
+        ids = jnp.take_along_axis(all_ids, order, axis=1)
+        quality = jnp.take_along_axis(all_quality, order, axis=1)
+        valid = jnp.take_along_axis(all_valid, order, axis=1)
+        next_state = dict(bvr_state)
+        next_state["radar_track_ids"] = jnp.where(valid, ids, -1).astype(jnp.int32)
+        next_state["radar_track"] = jnp.where(valid, quality, 0.0).astype(jnp.float32)
+        return next_state
 
     def _target_validity(
         self,
         agent_states: dict,
-        radar_track: jax.Array,
-        geometry: dict[str, jax.Array] | None = None,
-    ) -> tuple[jax.Array, jax.Array]:
-        """Return launch-valid target pairs and their squared ranges."""
-        if geometry is None:
-            dx = agent_states["x"][:, None] - agent_states["x"][None, :]
-            dy = agent_states["y"][:, None] - agent_states["y"][None, :]
-            dz = agent_states["z"][:, None] - agent_states["z"][None, :]
-            dist_sq = dx * dx + dy * dy + dz * dz
-        else:
-            dist_sq = geometry["dist_sq"]
-        alive = agent_states["alive"]
+        bvr_state: dict,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Return launch-valid finite track slots, squared range, and safe target IDs."""
+        ids = bvr_state["radar_track_ids"]
+        quality = bvr_state["radar_track"]
+        valid_ids = ids >= 0
+        safe = jnp.clip(ids, 0, self.n_agents - 1)
+        geometry = observer_target_geometry(agent_states, safe, valid_ids)
+        alive = agent_states["alive"] > 0
         valid = (
-            self._enemy_matrix
-            & (alive[:, None] == 1)
-            & (alive[None, :] == 1)
-            & (radar_track >= self.min_launch_track_quality)
-            & (dist_sq <= self.missile_launch_max_range_sq)
+            valid_ids
+            & (quality >= self.min_launch_track_quality)
+            & alive[:, None]
+            & alive[safe]
+            & (self._per_agent_team[safe] != self._per_agent_team[:, None])
+            & (geometry["dist_sq"] <= self.missile_launch_max_range_sq)
         )
-        return valid, dist_sq
+        return valid, geometry["dist_sq"], safe
 
-    def _has_auto_target(
-        self,
-        agent_states: dict,
-        radar_track: jax.Array,
-        geometry: dict[str, jax.Array] | None = None,
-    ) -> jax.Array:
-        valid, _ = self._target_validity(agent_states, radar_track, geometry)
-        return jnp.any(valid, axis=0)
+    def _has_auto_target(self, agent_states: dict, bvr_state: dict) -> jax.Array:
+        valid, _, _ = self._target_validity(agent_states, bvr_state)
+        return jnp.any(valid, axis=1)
 
     def _select_auto_targets(
-        self,
-        agent_states: dict,
-        radar_track: jax.Array,
-        geometry: dict[str, jax.Array] | None = None,
+        self, agent_states: dict, bvr_state: dict
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Select the same formation-deconflicted launch target as the legacy path."""
-        valid, dist_sq = self._target_validity(agent_states, radar_track, geometry)
-        invalid_distance = jnp.square(self.limits[0] + self.limits[1] + self.limits[2]) + 1.0
-        masked_dist = jnp.where(valid, dist_sq, invalid_distance)
-        shooter_sorted_targets = jnp.argsort(masked_dist.T, axis=1)
-        valid_count = jnp.sum(valid, axis=0).astype(jnp.int32)
+        """Allocate shooters across the four nearest launch-valid finite tracks."""
+        valid, dist_sq, safe_ids = self._target_validity(agent_states, bvr_state)
+        masked = jnp.where(valid, dist_sq, jnp.inf)
+        order = jnp.argsort(masked, axis=1, stable=True)
+        valid_count = jnp.sum(valid, axis=1).astype(jnp.int32)
         task_width = jnp.minimum(jnp.maximum(valid_count, 1), 4)
         shooter_rank = jnp.mod(self._within_team_rank, task_width)
-        target = shooter_sorted_targets[self._agent_indices, shooter_rank].astype(jnp.int32)
-        return target, valid_count > 0, dist_sq
+        slot = order[self._agent_indices, shooter_rank]
+        target = safe_ids[self._agent_indices, slot]
+        return target.astype(jnp.int32), valid_count > 0, dist_sq
 
     def _spent_by_owner(self, bvr_state: dict) -> jax.Array:
         """Count expended slots using the owner-major fixed missile layout."""
@@ -294,16 +336,9 @@ class AeroJAXBVR(AeroJAXBase):
         )
 
     def action_availability(self, states) -> jax.Array:
-        """Mark the fire slot dead while a launch request could not be honoured.
-
-        The mask is derived from the stored radar track represented in the current
-        observation, so a masked fire slot is precisely one the environment would discard. Slots
-        that carry flight commands stay live: masking never removes a real choice, only
-        no-ops that would otherwise absorb policy-gradient signal.
-        """
+        """Mark fire unavailable exactly when a request could not launch."""
         agent_states, _, bvr_state = states[0], states[1], states[2]
-        radar_track = bvr_state["radar_track"]
-        has_target = self._has_auto_target(agent_states, radar_track)
+        has_target = self._has_auto_target(agent_states, bvr_state)
         can_launch = self._can_launch(agent_states, self._spent_by_owner(bvr_state), has_target)
         available = jnp.ones((self.n_agents, self.action_dim), dtype=jnp.bool_)
         return available.at[:, self.action_spec.slot("fire")].set(can_launch)
@@ -527,7 +562,7 @@ class AeroJAXBVR(AeroJAXBase):
         next_state["missile_fuel"] = jnp.where(active, fuel_next, bvr_state["missile_fuel"])
 
         hit_by_agent = (
-            jnp.sum(hit[:, None] * (target[:, None] == self._agent_indices[None, :]), axis=0) > 0
+            jnp.zeros((self.n_agents,), dtype=jnp.int32).at[target].add(hit.astype(jnp.int32)) > 0
         )
         miss_by_owner = jnp.sum(
             miss.reshape(self.n_agents, self.missiles_per_agent), axis=1
@@ -535,13 +570,12 @@ class AeroJAXBVR(AeroJAXBase):
         return next_state, hit_by_agent, miss_by_owner
 
     def reset(self, key: jax.Array) -> tuple[jax.Array, tuple[dict, dict, dict]]:
-        """Reset aircraft, map, radar, and missile state for a BVR episode."""
+        """Reset aircraft, finite radar file, and missile state."""
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
         bvr_state = self._empty_bvr_state()
         state = (agent_state, map_state, bvr_state)
         obs_key = jax.random.split(key, self.n_agents)
-        geometry = _pairwise_agent_geometry(agent_state)
-        obs = self._build_observations(state, geometry, obs_key)
+        obs = self._build_observations(state, obs_key)
         return obs, state
 
     def step(self, states: tuple[dict, dict, dict], actions: jax.Array | int, key: jax.Array):
@@ -553,8 +587,7 @@ class AeroJAXBVR(AeroJAXBase):
 
         # Fire decisions use pre-movement radar tracks so actions correspond to the
         # observation that produced them. Aircraft and missiles move after launch.
-        radar_track_pre = bvr_state["radar_track"]
-        target_for_agent, has_target, _ = self._select_auto_targets(agent_states, radar_track_pre)
+        target_for_agent, has_target, _ = self._select_auto_targets(agent_states, bvr_state)
         bvr_state, launch_count_by_agent = self._launch_missiles(
             agent_states, bvr_state, actions, target_for_agent, has_target
         )
@@ -580,18 +613,13 @@ class AeroJAXBVR(AeroJAXBase):
             | (z > self.limits[2])
         )
         alive = alive * (1 - out_of_bounds)
-        geometry = _pairwise_agent_geometry(agent_states)
-        dx = geometry["dx"]
-        dy = geometry["dy"]
-        dz = geometry["dz"]
-        collided = (
-            (jnp.square(dx) + jnp.square(dy) < self.collision_range)
-            & (jnp.abs(dz) < self.collision_altitude)
-            & (alive[:, None] == 1)
-            & (alive[None, :] == 1)
-            & self._non_self_mask
+        collided = tiled_collision_mask(
+            agent_states,
+            alive,
+            collision_range_sq=self.collision_range,
+            collision_altitude=self.collision_altitude,
+            block_size=self.interaction_tile_size,
         )
-        collided = jnp.any(collided, axis=1)
         alive = alive * (1 - collided)
         if self._maps_names != "empty":
             boxes = self._maps["boxes"][map_state["map_idx"]]
@@ -616,16 +644,13 @@ class AeroJAXBVR(AeroJAXBase):
         alive_team0 = jnp.sum(alive * (teams == 0))
         alive_team1 = jnp.sum(alive * (teams == 1))
 
-        # Recompute tracks after all deaths so observations never expose dead targets.
-        radar_track_next = self._compute_radar_track(
-            {**agent_states, "alive": alive}, radar_track_pre, geometry
-        )
+        # Update the finite track file after all deaths so dead contacts cannot leak.
+        bvr_state = self._update_radar_track_file({**agent_states, "alive": alive}, bvr_state)
         map_state = {
             "map_idx": map_state["map_idx"],
             "aux_rewards_factor": map_state["aux_rewards_factor"],
             "episode_length": map_state["episode_length"] + 1,
         }
-        bvr_state = {**bvr_state, "radar_track": radar_track_next}
 
         # Common-payoff, event-driven reward. Defaults are intentionally sparse:
         # attrition events and the terminal outcome are the only non-zero signals.
@@ -636,8 +661,9 @@ class AeroJAXBVR(AeroJAXBase):
         team1_losses = alive_team1_pre - alive_team1
 
         if self.reward_defeat_one_opponent > 0:
-            team0_attrition = (team1_losses - team0_losses) * self._team_event_scale(0)
-            team1_attrition = (team0_losses - team1_losses) * self._team_event_scale(1)
+            team0_attrition, team1_attrition = self._normalized_attrition_values(
+                team0_losses, team1_losses
+            )
             auxiliary_reward = (
                 auxiliary_reward
                 + self.reward_defeat_one_opponent
@@ -745,7 +771,10 @@ class AeroJAXBVR(AeroJAXBase):
             "health": health,
             "alive": alive,
             "type": agent_states["type"],
-            "tracked": radar_track_next,
+            "tracked_ids": bvr_state["radar_track_ids"],
+            "tracked": bvr_state["radar_track"],
+            "contact_ids": agent_states["contact_ids"],
+            "contact_valid": agent_states["contact_valid"],
             "ail_cmd": agent_states["ail_cmd"],
             "ele_cmd": agent_states["ele_cmd"],
             "thr_cmd": agent_states["thr_cmd"],
@@ -753,7 +782,7 @@ class AeroJAXBVR(AeroJAXBase):
         }
         next_states = (agent_states, map_state, bvr_state)
         obs_key = jax.random.split(key, num_agents)
-        obs = self._build_observations(next_states, geometry, obs_key)
+        obs = self._build_observations(next_states, obs_key)
         dones = (1 - alive).astype(jnp.bool_)
         episode_done = (alive_team0 == 0) & (alive_team1 == 0)
         if self.episode_ends_one_team_dead:
@@ -770,221 +799,231 @@ class AeroJAXBVR(AeroJAXBase):
         boxes = self._maps["boxes"][map_state["map_idx"]]
         return [(boxes / self._box_normalizer).flatten()]
 
-    def _build_aircraft_observation_rows(
-        self,
-        agent_states: dict,
-        seen: jax.Array,
-        sorted_indices: jax.Array,
-        agent_id: int | jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
-        """Build aircraft rows and ego-attitude features for this observation schema.
+    def _fused_contact_file(
+        self, agent_states: dict, bvr_state: dict
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Fuse direct and all in-range teammate radar files into a bounded picture.
 
-        The first row is the ego aircraft and uses absolute position, heading, and speed.
-        Other rows are expressed in the ego body frame with relative heading and speed.
-        The ``seen`` mask zeroes unknown aircraft while preserving fixed row count.
+        Every live same-team aircraft inside ``datalink_range`` may contribute its
+        finite radar file, even when that teammate is not one of the aircraft shown
+        in the observer's local aircraft rows. Candidate teammates are scanned in
+        fixed-width blocks, and only the nearest ``max_fused_contacts`` unique hostile
+        target IDs are retained. Thus datalink semantics remain exact with respect to
+        physical range while persistent/temporary memory stays bounded.
         """
-        sorted_indices = sorted_indices[: self.max_agent_in_vec_obs]
-
-        same_team = (self._per_agent_team == self._per_agent_team[agent_id]).astype(jnp.float32)
-        relative_x = agent_states["x"] - agent_states["x"][agent_id]
-        relative_y = agent_states["y"] - agent_states["y"][agent_id]
-        relative_z = agent_states["z"] - agent_states["z"][agent_id]
-
-        pitch_ego = agent_states["pitch"][agent_id]
-        heading_ego = agent_states["heading"][agent_id]
-        roll_ego = agent_states["roll"][agent_id]
-        cos_pitch = jnp.cos(pitch_ego)
-        sin_pitch = jnp.sin(pitch_ego)
-        cos_heading = jnp.cos(heading_ego)
-        sin_heading = jnp.sin(heading_ego)
-        forward = jnp.array(
-            [cos_pitch * cos_heading, cos_pitch * sin_heading, sin_pitch],
-            dtype=jnp.float32,
+        track_ids = bvr_state["radar_track_ids"]
+        track_quality = bvr_state["radar_track"]
+        direct_valid = (track_ids >= 0) & (track_quality >= self.min_launch_track_quality)
+        fused = select_nearest_from_ids(
+            agent_states, track_ids, direct_valid, self.max_fused_contacts
         )
 
-        right_horizontal = jnp.cross(self._world_up, forward)
-        right_horizontal_norm = jnp.linalg.norm(right_horizontal)
-        right_horizontal = jnp.where(
-            right_horizontal_norm > 1e-6,
-            right_horizontal / right_horizontal_norm,
-            self._right_fallback,
+        n = self.n_agents
+        block = self.interaction_tile_size
+        n_blocks = (n + block - 1) // block
+        observers = self._agent_indices[:, None]
+        alive = agent_states["alive"] > 0
+        datalink_range_sq = self.datalink_range * self.datalink_range
+
+        def body(i, carry):
+            friend_ids, valid_friend_ids = block_target_ids(n, i, block)
+            friend_geometry = observer_target_geometry(agent_states, friend_ids, valid_friend_ids)
+            friend_ok = (
+                valid_friend_ids[None, :]
+                & alive[:, None]
+                & alive[friend_ids][None, :]
+                & (self._per_agent_team[friend_ids][None, :] == self._per_agent_team[:, None])
+                & (friend_ids[None, :] != observers)
+                & (friend_geometry["dist_sq"] <= datalink_range_sq)
+            )
+
+            contributed_ids = track_ids[friend_ids]
+            contributed_valid = (contributed_ids >= 0) & (
+                track_quality[friend_ids] >= self.min_launch_track_quality
+            )
+            candidate_ids = jnp.broadcast_to(
+                contributed_ids[None, :, :],
+                (n, block, self.max_radar_tracks),
+            ).reshape(n, -1)
+            candidate_valid = (friend_ok[:, :, None] & contributed_valid[None, :, :]).reshape(n, -1)
+            candidate_geometry = observer_target_geometry(
+                agent_states, candidate_ids, candidate_valid
+            )
+            return merge_nearest(
+                *carry,
+                candidate_ids,
+                candidate_geometry["dist_sq"],
+                candidate_valid,
+                self.max_fused_contacts,
+            )
+
+        return jax.lax.fori_loop(0, n_blocks, body, fused)
+
+    def _inbound_missile_file(
+        self, agent_states: dict, bvr_state: dict
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Find each aircraft's nearest inbound missiles with segmented reductions.
+
+        Each missile already has exactly one assigned target, so scanning missile slots
+        sequentially is unnecessary. For each retained observation slot, reduce all
+        candidate missiles by target to find the nearest range, then the lowest missile
+        ID as the deterministic equal-range tie break. ``k`` is a small static
+        observation capacity (four by default), so this loop is unrolled by JAX while
+        work over the population-sized missile array remains parallel.
+
+        Scaling caveat: the two segmented reductions per slot are serially dependent
+        through ``remaining``, so cost grows as ``O(k * n_missiles)`` and the unrolled
+        chain cannot overlap. Measured on 128v128 BVR this is 0.011 s at ``k = 4``,
+        0.037 s at ``k = 16`` and 0.075 s at ``k = 32``. If
+        ``max_inbound_missiles_in_obs`` ever needs to grow past roughly eight, replace
+        the loop with a single ``jnp.lexsort((range_sq, targets))`` plus a
+        ``searchsorted`` for each target's segment start, then slice ``k`` entries per
+        segment: one sort of a length ``n_missiles`` vector is essentially independent
+        of ``k`` (0.018 s at ``k = 4``, 0.022 s at ``k = 32``) and yields identical
+        results because sorting by range with a stable ID order reproduces the same tie
+        break. The sort loses at small ``k`` only because it pays for the full ordering
+        up front, so keep the reductions while ``k`` stays small.
+        """
+        k = self.max_inbound_missiles_in_obs
+        if k <= 0:
+            shape = (self.n_agents, 0)
+            return (
+                jnp.empty(shape, dtype=jnp.int32),
+                jnp.empty(shape, dtype=jnp.float32),
+                jnp.empty(shape, dtype=bool),
+            )
+
+        targets = jnp.clip(bvr_state["missile_target"], 0, self.n_agents - 1)
+        dx = bvr_state["missile_x"] - agent_states["x"][targets]
+        dy = bvr_state["missile_y"] - agent_states["y"][targets]
+        dz = bvr_state["missile_z"] - agent_states["z"][targets]
+        range_sq = dx * dx + dy * dy + dz * dz
+        candidate = (
+            bvr_state["missile_alive"]
+            & (agent_states["alive"][targets] > 0)
+            & (self._missile_team != self._per_agent_team[targets])
         )
-        up_horizontal = jnp.cross(forward, right_horizontal)
+        missile_ids = self._missile_indices
 
-        cos_roll = jnp.cos(roll_ego)
-        sin_roll = jnp.sin(roll_ego)
-        right = cos_roll * right_horizontal - sin_roll * up_horizontal
-        up = sin_roll * right_horizontal + cos_roll * up_horizontal
+        out_ids = []
+        out_ranges = []
+        out_valid = []
+        remaining = candidate
+        for _ in range(k):
+            nearest_range = jax.ops.segment_min(
+                jnp.where(remaining, range_sq, jnp.inf),
+                targets,
+                num_segments=self.n_agents,
+                indices_are_sorted=False,
+            )
+            tied_for_nearest = remaining & (range_sq == nearest_range[targets])
+            nearest_id = jax.ops.segment_min(
+                jnp.where(tied_for_nearest, missile_ids, self.n_missiles),
+                targets,
+                num_segments=self.n_agents,
+                indices_are_sorted=False,
+            )
+            valid = nearest_id < self.n_missiles
+            out_ids.append(jnp.where(valid, nearest_id, -1).astype(jnp.int32))
+            out_ranges.append(jnp.where(valid, nearest_range, jnp.inf))
+            out_valid.append(valid)
+            remaining = remaining & (missile_ids != nearest_id[targets])
 
-        relative_position_world = jnp.stack([relative_x, relative_y, relative_z], axis=-1)
-        relative_x_body = jnp.sum(relative_position_world * forward[None, :], axis=-1)
-        relative_y_body = jnp.sum(relative_position_world * right[None, :], axis=-1)
-        relative_z_body = jnp.sum(relative_position_world * up[None, :], axis=-1)
-
-        relative_heading = _wrap_pi(agent_states["heading"] - agent_states["heading"][agent_id])
-        relative_v = agent_states["v"] - agent_states["v"][agent_id]
-
-        # The ego slot is absolute; every non-ego slot remains ego-relative.
-        relative_x_body = relative_x_body.at[agent_id].set(agent_states["x"][agent_id])
-        relative_y_body = relative_y_body.at[agent_id].set(agent_states["y"][agent_id])
-        relative_z_body = relative_z_body.at[agent_id].set(agent_states["z"][agent_id])
-        relative_heading = relative_heading.at[agent_id].set(agent_states["heading"][agent_id])
-        relative_v = relative_v.at[agent_id].set(agent_states["v"][agent_id])
-
-        selected_seen = seen[sorted_indices].astype(jnp.float32)
-        selected_indices = sorted_indices
-        selected_health = agent_states["health"][selected_indices]
-        selected_max_health = self._per_agent_max_health[selected_indices]
-        selected_relative_v = relative_v[selected_indices]
-        speed_denominator = jnp.maximum(self.v_max - self.v_min, 1e-6)
-        speed_values = selected_seen * selected_relative_v / speed_denominator
-        speed_values = speed_values.at[0].set(
-            selected_seen[0] * (selected_relative_v[0] - self.v_min) / speed_denominator
+        return (
+            jnp.stack(out_ids, axis=1),
+            jnp.stack(out_ranges, axis=1),
+            jnp.stack(out_valid, axis=1),
         )
-
-        aircraft_rows = jnp.concatenate(
-            [
-                selected_seen[..., None],
-                (selected_seen * same_team[selected_indices])[..., None],
-                (selected_seen * relative_x_body[selected_indices])[..., None] / self.limits[0],
-                (selected_seen * relative_y_body[selected_indices])[..., None] / self.limits[1],
-                (selected_seen * relative_z_body[selected_indices])[..., None] / self.limits[2],
-                (selected_seen * relative_heading[selected_indices] / jnp.pi)[..., None],
-                speed_values[..., None],
-                (selected_seen * selected_health)[..., None]
-                / jnp.maximum(selected_max_health[..., None], 1e-6),
-                selected_seen[..., None] * self._agent_type_one_hot[selected_indices],
-            ],
-            axis=1,
-        ).flatten()
-
-        ego_attitude = jnp.array(
-            [
-                (agent_states["angle_of_attack"][agent_id] - self.angle_of_attack_min)
-                / (self.angle_of_attack_max - self.angle_of_attack_min),
-                (agent_states["flight_path_angle"][agent_id] - self.flight_path_angle_min)
-                / (self.flight_path_angle_max - self.flight_path_angle_min),
-                (agent_states["pitch"][agent_id] - self.pitch_angle_min)
-                / (self.pitch_angle_max - self.pitch_angle_min),
-                (agent_states["roll"][agent_id] - self.roll_min) / (self.roll_max - self.roll_min),
-            ],
-            dtype=jnp.float32,
-        )
-        return aircraft_rows, ego_attitude
-
-    def _append_observation_tail(self, vector_obs: jax.Array, map_state: dict) -> jax.Array:
-        """Append obstacle features to an observation vector when a map is active."""
-        additional_obs = self._observation_tail(map_state)
-        if len(additional_obs) == 0:
-            return vector_obs
-        return jnp.concatenate([vector_obs] + additional_obs)
 
     def _build_observations(
         self,
         states: tuple[dict, dict, dict],
-        geometry: dict[str, jax.Array],
         obs_keys: jax.Array,
     ) -> jax.Array:
-        """Build all BVR observations from shared aircraft and missile interactions."""
+        """Build bounded local BVR observations from finite radar/datalink files."""
         del obs_keys
         agent_states, map_state, bvr_state = states
-        alive = agent_states["alive"]
-        teams = self._per_agent_team
-        direct_tracks = bvr_state["radar_track"] >= self.min_launch_track_quality
+        k = max(self.local_aircraft_capacity, 1)
+        track_ids = bvr_state["radar_track_ids"]
+        track_quality = bvr_state["radar_track"]
+        direct_valid = (track_ids >= 0) & (track_quality >= self.min_launch_track_quality)
 
-        distance = geometry["distance"].T
-        same_team = teams[:, None] == teams[None, :]
-        in_datalink = same_team & (alive[None, :] == 1) & (distance <= self.datalink_range)
-        shared_tracks = jnp.any(direct_tracks[None, :, :] & in_datalink[:, None, :], axis=2)
-        seen = (direct_tracks.T | shared_tracks) & (alive[None, :] == 1)
-        seen = seen | in_datalink
-        eye = self._agent_indices[:, None] == self._agent_indices[None, :]
-        seen = seen | eye
-
-        selected_indices = (
-            self._agent_indices[:, None] + self._agent_indices[None, :]
-        ) % self.n_agents
-        selected_indices = selected_indices[:, : self.max_agent_in_vec_obs]
-        aircraft_rows, ego_attitude = self._build_aircraft_observation_rows_all(
-            agent_states, geometry, seen, selected_indices
+        friend_ids, _, friend_valid = tiled_nearest_agents(
+            agent_states,
+            self._per_agent_team,
+            capacity=k,
+            block_size=self.interaction_tile_size,
+            relation="friendly",
+            max_range=self.datalink_range,
+        )
+        hostile_ids, _, hostile_valid = self._fused_contact_file(agent_states, bvr_state)
+        # Observation hostiles use the same bounded fused tactical picture; if the
+        # local-aircraft capacity is smaller, it is truncated here.
+        hostile_ids = hostile_ids[:, :k]
+        hostile_valid = hostile_valid[:, :k]
+        selected_ids, selected_valid = compose_local_slots(
+            self._agent_indices,
+            hostile_ids,
+            hostile_valid,
+            friend_ids,
+            friend_valid,
+            other_capacity=self.local_aircraft_capacity,
+            total_slots=self.max_agent_in_vec_obs,
+        )
+        aircraft_rows, ego_attitude = self._build_selected_aircraft_observation_rows(
+            agent_states, selected_ids, selected_valid
         )
 
-        has_target = self._has_auto_target(agent_states, bvr_state["radar_track"], geometry)
+        has_target = self._has_auto_target(agent_states, bvr_state)
         spent_by_owner = self._spent_by_owner(bvr_state)
         ammo_frac = (self.missiles_per_agent - spent_by_owner) / jnp.maximum(
             self.missiles_per_agent, 1
         )
-        enemy_track_count = jnp.sum(
-            (bvr_state["radar_track"] >= self.min_launch_track_quality) & self._enemy_matrix,
-            axis=0,
-        ) / jnp.maximum(self.n_agents - 1, 1)
+        track_count_denominator = max(min(self.max_radar_tracks, self.n_agents - 1), 1)
+        enemy_track_count = jnp.sum(direct_valid, axis=1) / track_count_denominator
         own_energy = (
             0.5 * (agent_states["v"] - self.v_min) / (self.v_max - self.v_min)
             + 0.5 * agent_states["z"] / self.limits[2]
         )
 
-        inbound = (
-            bvr_state["missile_alive"][None, :]
-            & (bvr_state["missile_target"][None, :] == self._agent_indices[:, None])
-            & (self._missile_team[None, :] != teams[:, None])
+        missile_ids, missile_range_sq, inbound_valid = self._inbound_missile_file(
+            agent_states, bvr_state
         )
-        missile_dx = bvr_state["missile_x"][None, :] - agent_states["x"][:, None]
-        missile_dy = bvr_state["missile_y"][None, :] - agent_states["y"][:, None]
-        missile_dz = bvr_state["missile_z"][None, :] - agent_states["z"][:, None]
-        missile_range_sq = (
-            missile_dx * missile_dx + missile_dy * missile_dy + missile_dz * missile_dz
-        )
+        safe_missile = jnp.clip(missile_ids, 0, self.n_missiles - 1)
+        missile_dx = bvr_state["missile_x"][safe_missile] - agent_states["x"][:, None]
+        missile_dy = bvr_state["missile_y"][safe_missile] - agent_states["y"][:, None]
+        missile_dz = bvr_state["missile_z"][safe_missile] - agent_states["z"][:, None]
+        rel_vx = bvr_state["missile_vx"][safe_missile] - agent_states["vx"][:, None]
+        rel_vy = bvr_state["missile_vy"][safe_missile] - agent_states["vy"][:, None]
+        rel_vz = bvr_state["missile_vz"][safe_missile] - agent_states["vz"][:, None]
         missile_range = jnp.sqrt(jnp.maximum(missile_range_sq, 0.0))
-        missing_rank = jnp.square(self.limits[0] + self.limits[1] + self.limits[2])
-        missile_rank = jnp.where(inbound, missile_range, missing_rank)
-        missile_order = jnp.argsort(missile_rank, axis=1)[:, : self.max_inbound_missiles_in_obs]
-        inbound_mask = jnp.take_along_axis(inbound, missile_order, axis=1).astype(jnp.float32)
-
-        rel_vx = bvr_state["missile_vx"][None, :] - agent_states["vx"][:, None]
-        rel_vy = bvr_state["missile_vy"][None, :] - agent_states["vy"][:, None]
-        rel_vz = bvr_state["missile_vz"][None, :] - agent_states["vz"][:, None]
-        range_safe = jnp.maximum(missile_range, 1e-6)
-        closing_speed = (
-            -(
-                missile_dx * rel_vx * 0.001
-                + missile_dy * rel_vy * 0.001
-                + missile_dz * rel_vz * 0.001
-            )
-            / range_safe
-        )
-
-        def gather_missiles(values: jax.Array) -> jax.Array:
-            return jnp.take_along_axis(values, missile_order, axis=1)
-
+        closing_speed = -(
+            missile_dx * rel_vx * 0.001 + missile_dy * rel_vy * 0.001 + missile_dz * rel_vz * 0.001
+        ) / jnp.maximum(missile_range, 1e-6)
+        mask = inbound_valid.astype(jnp.float32)
         inbound_rows = jnp.stack(
             [
-                inbound_mask,
-                inbound_mask * gather_missiles(missile_dx) / self.limits[0],
-                inbound_mask * gather_missiles(missile_dy) / self.limits[1],
-                inbound_mask * gather_missiles(missile_dz) / self.limits[2],
-                inbound_mask * gather_missiles(rel_vx) / self.missile_max_speed,
-                inbound_mask * gather_missiles(rel_vy) / self.missile_max_speed,
-                inbound_mask
-                * gather_missiles(closing_speed)
-                / jnp.maximum(self.missile_max_speed * 0.001, 1e-6),
+                mask,
+                mask * missile_dx / self.limits[0],
+                mask * missile_dy / self.limits[1],
+                mask * missile_dz / self.limits[2],
+                mask * rel_vx / self.missile_max_speed,
+                mask * rel_vy / self.missile_max_speed,
+                mask * closing_speed / jnp.maximum(self.missile_max_speed * 0.001, 1e-6),
             ],
             axis=2,
         ).reshape(self.n_agents, -1)
-
-        nearest_inbound = jnp.min(
-            jnp.where(
-                inbound,
-                missile_range / jnp.maximum(jnp.sqrt(self.radar_range_sq), 1e-6),
-                1.0,
-            ),
-            axis=1,
+        nearest_inbound = jnp.where(
+            jnp.any(inbound_valid, axis=1),
+            missile_range[:, 0] / jnp.maximum(self.radar_range, 1e-6),
+            1.0,
         )
         bvr_ego_obs = jnp.stack(
             [
                 ammo_frac.astype(jnp.float32),
                 has_target.astype(jnp.float32),
                 enemy_track_count.astype(jnp.float32),
-                jnp.any(inbound, axis=1).astype(jnp.float32),
+                jnp.any(inbound_valid, axis=1).astype(jnp.float32),
                 nearest_inbound.astype(jnp.float32),
                 own_energy.astype(jnp.float32),
             ],
@@ -997,124 +1036,18 @@ class AeroJAXBVR(AeroJAXBase):
         if not additional_obs:
             return vector_obs
         tail = jnp.concatenate(additional_obs)
-        tail = jnp.broadcast_to(tail[None, :], (self.n_agents, tail.shape[0]))
-        return jnp.concatenate([vector_obs, tail], axis=1)
+        return jnp.concatenate(
+            [vector_obs, jnp.broadcast_to(tail[None, :], (self.n_agents, tail.shape[0]))],
+            axis=1,
+        )
 
     def get_observation(
         self, states: tuple[dict, dict, dict], has_detected, took_damage, rng, agent_id
     ):
-        """Build one BVR observation with radar tracks and inbound-missile cues.
-
-        The first aircraft row is ego. Remaining aircraft rows use a fixed cyclic
-        ordering rather than nearest-neighbor sorting, which keeps observation
-        construction cheaper under vmap/jit. Missile rows are sorted by inbound
-        range because immediate threats are few and tactically important.
-        """
-        del has_detected, took_damage, rng
-        agent_states, map_state, bvr_state = states
-        num_agents = agent_states["x"].shape[0]
-        x = agent_states["x"]
-        y = agent_states["y"]
-        z = agent_states["z"]
-        alive = agent_states["alive"]
-        teams = self._per_agent_team
-        direct_tracks = bvr_state["radar_track"][:, agent_id] >= self.min_launch_track_quality
-
-        distance_to_allies = jnp.sqrt(
-            jnp.square(x[agent_id] - x) + jnp.square(y[agent_id] - y) + jnp.square(z[agent_id] - z)
-        )
-        in_datalink = (
-            (teams == teams[agent_id]) & (alive == 1) & (distance_to_allies <= self.datalink_range)
-        )
-        shared_tracks = jnp.any(
-            (bvr_state["radar_track"] >= self.min_launch_track_quality) & in_datalink[None, :],
-            axis=1,
-        )
-        seen = ((direct_tracks | shared_tracks) & (alive == 1)) | in_datalink
-        seen = seen | (jnp.arange(num_agents) == agent_id)
-        # Keep BVR observations permutation-stable without sort-heavy nearest-neighbor
-        # ranking in the hot path: the ego row is first, followed by a cyclic scan of
-        # the other fixed agent slots. Unknown rows are still zeroed by ``seen``.
-        sorted_indices = (self._agent_indices + agent_id) % num_agents
-
-        aircraft_rows, ego_attitude = self._build_aircraft_observation_rows(
-            agent_states, seen, sorted_indices, agent_id
-        )
-        has_target = self._has_auto_target(agent_states, bvr_state["radar_track"])
-        spent_by_owner = self._spent_by_owner(bvr_state)
-        ammo_frac = (self.missiles_per_agent - spent_by_owner[agent_id]) / jnp.maximum(
-            self.missiles_per_agent, 1
-        )
-        enemy_track_count = jnp.sum(
-            (bvr_state["radar_track"][:, agent_id] >= self.min_launch_track_quality)
-            & (teams != teams[agent_id])
-        ) / jnp.maximum(self.n_agents_team1 + self.n_agents_team0 - 1, 1)
-        own_energy = (
-            0.5 * (agent_states["v"][agent_id] - self.v_min) / (self.v_max - self.v_min)
-            + 0.5 * agent_states["z"][agent_id] / self.limits[2]
-        )
-
-        # Inbound missile rows expose the nearest hostile threats only; inactive or
-        # friendly missiles are masked out to avoid leaking irrelevant state.
-        inbound = (
-            bvr_state["missile_alive"]
-            & (bvr_state["missile_target"] == agent_id)
-            & (self._missile_team != teams[agent_id])
-        )
-        missile_dx = bvr_state["missile_x"] - agent_states["x"][agent_id]
-        missile_dy = bvr_state["missile_y"] - agent_states["y"][agent_id]
-        missile_dz = bvr_state["missile_z"] - agent_states["z"][agent_id]
-        missile_range = jnp.sqrt(
-            jnp.square(missile_dx) + jnp.square(missile_dy) + jnp.square(missile_dz)
-        )
-        missing_missile_rank = jnp.square(self.limits[0] + self.limits[1] + self.limits[2])
-        missile_rank = jnp.where(inbound, missile_range, missing_missile_rank)
-        missile_order = jnp.argsort(missile_rank)[: self.max_inbound_missiles_in_obs]
-        inbound_mask = inbound[missile_order].astype(jnp.float32)
-        rel_vx = bvr_state["missile_vx"] - agent_states["vx"][agent_id]
-        rel_vy = bvr_state["missile_vy"] - agent_states["vy"][agent_id]
-        rel_vz = bvr_state["missile_vz"] - agent_states["vz"][agent_id]
-        range_safe = jnp.maximum(missile_range, 1e-6)
-        closing_speed = (
-            -(
-                missile_dx * rel_vx * 0.001
-                + missile_dy * rel_vy * 0.001
-                + missile_dz * rel_vz * 0.001
-            )
-            / range_safe
-        )
-        inbound_rows = jnp.stack(
-            [
-                inbound_mask,
-                inbound_mask * missile_dx[missile_order] / self.limits[0],
-                inbound_mask * missile_dy[missile_order] / self.limits[1],
-                inbound_mask * missile_dz[missile_order] / self.limits[2],
-                inbound_mask * rel_vx[missile_order] / self.missile_max_speed,
-                inbound_mask * rel_vy[missile_order] / self.missile_max_speed,
-                inbound_mask
-                * closing_speed[missile_order]
-                / jnp.maximum(self.missile_max_speed * 0.001, 1e-6),
-            ],
-            axis=1,
-        ).flatten()
-        bvr_ego_obs = jnp.array(
-            [
-                ammo_frac,
-                has_target[agent_id].astype(jnp.float32),
-                enemy_track_count,
-                jnp.any(inbound).astype(jnp.float32),
-                jnp.min(
-                    jnp.where(
-                        inbound,
-                        missile_range / jnp.maximum(self.radar_range_sq**0.5, 1e-6),
-                        1.0,
-                    )
-                ),
-                own_energy,
-            ]
-        )
-        vector_obs = jnp.concatenate([aircraft_rows, ego_attitude, bvr_ego_obs, inbound_rows])
-        return self._append_observation_tail(vector_obs, map_state)
+        """Return one agent observation from the finite joint BVR builder."""
+        del has_detected, took_damage
+        keys = jax.random.split(rng, self.n_agents)
+        return AeroJAXBVR._build_observations(self, states, keys)[agent_id]
 
     def get_render_data(self, states: tuple[dict, dict, dict]):
         """Return aircraft render metadata plus active missile positions."""

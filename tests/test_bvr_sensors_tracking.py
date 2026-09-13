@@ -6,7 +6,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tests.bvr_helpers import make_bvr_env, make_bvr_state
+from aerojax.locality import tiled_nearest_agents
+from tests.bvr_helpers import (
+    dense_radar_track_from_file,
+    make_bvr_env,
+    make_bvr_state,
+    radar_score_matrix,
+)
 from tests.helpers import agent_feature_rows
 
 
@@ -28,7 +34,8 @@ def test_radar_track_builds_only_for_live_hostiles_in_forward_range():
     )
     agent_state, _, bvr_state = state
 
-    track = env._compute_radar_track(agent_state, bvr_state["radar_track"])
+    updated = env._update_radar_track_file(agent_state, bvr_state)
+    track = dense_radar_track_from_file(env, updated)
 
     assert track[2, 0] > 0.5  # Enemy 2 is in front with strong but range-scaled evidence.
     assert track[2, 0] < 1.0  # Continuous track gain does not saturate instantly.
@@ -52,7 +59,7 @@ def test_radar_score_is_continuous_in_range_and_azimuth():
         heading=[0.0, 0.0, 0.0, 0.0],
     )
 
-    score = env._compute_radar_score(state[0])
+    score = radar_score_matrix(env, state[0])
 
     assert score[1, 0] > score[2, 0]  # Same boresight angle, farther target.
     assert score[1, 0] > score[3, 0]  # Same forward range, larger azimuth error.
@@ -76,7 +83,7 @@ def test_radar_score_respects_independent_vertical_scan_limit():
         heading=[0.0, 0.0, 0.0],
     )
 
-    score = env._compute_radar_score(state[0])
+    score = radar_score_matrix(env, state[0])
 
     assert score[1, 0] > 0.0  # Same-altitude target is inside the vertical gate.
     assert score[2, 0] == 0.0  # High target exceeds the ±10° elevation limit.
@@ -107,8 +114,12 @@ def test_track_quality_builds_slowly_at_scan_edge_and_decays_when_lost():
         radar_track=jnp.array([[0.0, 0.0], [0.5, 0.0]], dtype=jnp.float32),
     )
 
-    edge_track = env._compute_radar_track(edge_state[0], edge_state[2]["radar_track"])
-    decayed_track = env._compute_radar_track(lost_state[0], lost_state[2]["radar_track"])
+    edge_track = dense_radar_track_from_file(
+        env, env._update_radar_track_file(edge_state[0], edge_state[2])
+    )
+    decayed_track = dense_radar_track_from_file(
+        env, env._update_radar_track_file(lost_state[0], lost_state[2])
+    )
 
     assert 0.0 < edge_track[1, 0] < 0.05
     assert decayed_track[1, 0] < 0.5
@@ -129,7 +140,7 @@ def test_radar_track_decays_and_masks_dead_targets():
     )
     agent_state, _, _ = state
 
-    track = env._compute_radar_track(agent_state, prev_track)
+    track = dense_radar_track_from_file(env, env._update_radar_track_file(agent_state, state[2]))
 
     assert track[1, 0] == 0.0  # Dead target is immediately invalid.
     assert track[0, 1] == 0.0  # Dead observer cannot keep tracks either.
@@ -161,9 +172,7 @@ def test_auto_target_selection_chooses_nearest_valid_hostile_track():
     )
     agent_state, _, bvr_state = state
 
-    target_for_agent, has_target, _ = env._select_auto_targets(
-        agent_state, bvr_state["radar_track"]
-    )
+    target_for_agent, has_target, _ = env._select_auto_targets(agent_state, bvr_state)
 
     assert bool(has_target[0])
     assert int(target_for_agent[0]) == 2  # Target 2 is the nearer valid hostile track.
@@ -188,7 +197,7 @@ def test_auto_target_selection_rejects_low_quality_or_out_of_range_tracks():
     )
     agent_state, _, bvr_state = state
 
-    _, has_target, _ = env._select_auto_targets(agent_state, bvr_state["radar_track"])
+    _, has_target, _ = env._select_auto_targets(agent_state, bvr_state)
 
     assert not bool(has_target[0])
 
@@ -227,9 +236,14 @@ def test_datalink_shares_allied_tracks_without_enemy_track_leakage():
     )
     rows = agent_feature_rows(env, obs0)
 
-    assert rows[2, 0] == 1.0  # Enemy 2 is visible through allied datalink.
-    assert rows[2, 1] == 0.0  # The shared track is still identified as hostile.
-    assert rows[1, 0] == 1.0  # The in-range live ally itself is known on datalink.
+    fused_ids, _, fused_valid = env._fused_contact_file(state[0], state[2])
+    agent0_fused = np.asarray(fused_ids[0])[np.asarray(fused_valid[0])].tolist()
+    assert agent0_fused == [2]  # Allied observer contributes enemy 2 only.
+
+    seen = np.asarray(rows[:, 0]) > 0.5
+    same_team = np.asarray(rows[:, 1]) > 0.5
+    assert np.sum(seen & ~same_team) == 1  # Exactly enemy 2 is shared as hostile.
+    assert np.sum(seen & same_team) == 2  # Ego and the in-range ally are known.
 
 
 def test_bvr_radar_tracks_are_global_yaw_rotation_invariant():
@@ -257,8 +271,12 @@ def test_bvr_radar_tracks_are_global_yaw_rotation_invariant():
         heading=[base_heading + jnp.pi / 2.0, jnp.pi / 2.0],
     )
 
-    base_track = env._compute_radar_track(base_state[0], base_state[2]["radar_track"])
-    rotated_track = env._compute_radar_track(rotated_state[0], rotated_state[2]["radar_track"])
+    base_track = dense_radar_track_from_file(
+        env, env._update_radar_track_file(base_state[0], base_state[2])
+    )
+    rotated_track = dense_radar_track_from_file(
+        env, env._update_radar_track_file(rotated_state[0], rotated_state[2])
+    )
 
     np.testing.assert_allclose(base_track[1, 0], rotated_track[1, 0], atol=1e-6)
     np.testing.assert_allclose(base_track[0, 1], rotated_track[0, 1], atol=1e-6)
@@ -309,16 +327,57 @@ def test_auto_target_selection_distributes_large_team_over_local_threat_set():
         min_launch_track_quality=0.1,
         missile_launch_max_range=100.0,
     )
-    agent_state = make_bvr_state(
+    track = jnp.zeros((8, 8), dtype=jnp.float32)
+    for shooter in range(4):
+        track = track.at[4:8, shooter].set(1.0)
+    agent_state, _, bvr_state = make_bvr_state(
         env,
         x=[10.0, 10.0, 10.0, 10.0, 20.0, 25.0, 30.0, 35.0],
         y=[10.0] * 8,
         z=[5.0] * 8,
-    )[0]
-    track = jnp.zeros((8, 8), dtype=jnp.float32)
-    for shooter in range(4):
-        track = track.at[4:8, shooter].set(1.0)
+        radar_track=track,
+    )
 
-    targets, has_target, _ = env._select_auto_targets(agent_state, track)
+    targets, has_target, _ = env._select_auto_targets(agent_state, bvr_state)
     assert jnp.all(has_target[:4])
     assert jnp.array_equal(targets[:4], jnp.array([4, 5, 6, 7], dtype=jnp.int32))
+
+
+def test_datalink_scans_all_in_range_teammates_before_contact_capacity():
+    """A teammate outside the eight displayed friend slots can still share a track."""
+    n = 11
+    teams = jnp.array([0] * 10 + [1], dtype=jnp.int32)
+    env = make_bvr_env(
+        n_agents=n,
+        per_agent_team=teams,
+        local_aircraft_capacity=8,
+        max_radar_tracks=8,
+        max_fused_contacts=8,
+        datalink_range=20.0,
+        min_launch_track_quality=0.5,
+    )
+    radar_track = jnp.zeros((n, n), dtype=jnp.float32).at[10, 9].set(0.9)
+    x = [10.0] + [10.5 + 0.5 * i for i in range(1, 10)] + [25.0]
+    agent_state, _, bvr_state = make_bvr_state(
+        env,
+        x=x,
+        y=[10.0] * n,
+        z=[5.0] * n,
+        radar_track=radar_track,
+    )
+
+    nearest_friend_ids, _, nearest_friend_valid = tiled_nearest_agents(
+        agent_state,
+        env._per_agent_team,
+        capacity=env.local_aircraft_capacity,
+        block_size=env.interaction_tile_size,
+        relation="friendly",
+        max_range=env.datalink_range,
+    )
+    assert 9 not in set(
+        np.asarray(nearest_friend_ids[0])[np.asarray(nearest_friend_valid[0])].tolist()
+    )
+
+    fused_ids, _, fused_valid = env._fused_contact_file(agent_state, bvr_state)
+    valid_ids = np.asarray(fused_ids[0])[np.asarray(fused_valid[0])].tolist()
+    assert 10 in valid_ids

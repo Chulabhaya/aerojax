@@ -35,11 +35,7 @@ def test_heuristic_physics_tracks_heading_altitude_and_speed_setpoints():
     env = make_env(n_agents=1, per_agent_team=jnp.array([0], dtype=jnp.int32))
     state = make_state(env, x=[5.0], y=[5.0], z=[5.0], heading=[0.0], speed=[250.0])[0]
 
-    stepped = env._heuristic_step_agents(
-        state,
-        jnp.array([0.5, 1.0, 1.0], dtype=jnp.float32),
-        _max_thrust_unused=1.0,
-    )
+    stepped = env._heuristic_step_agents(state, jnp.array([0.5, 1.0, 1.0], dtype=jnp.float32))
 
     assert stepped["heading"] > state["heading"]
     assert stepped["flight_path_angle"] > state["flight_path_angle"]
@@ -48,8 +44,8 @@ def test_heuristic_physics_tracks_heading_altitude_and_speed_setpoints():
     assert 0.0 <= stepped["thr_cmd"] <= 1.0
 
 
-def test_dead_agent_position_and_kinematics_are_frozen():
-    """Verify dead agents keep position and kinematics frozen."""
+def test_dead_agent_full_dynamic_state_is_frozen():
+    """Verify dead learned-control aircraft are fully absorbing under later actions."""
     env = make_env(n_agents=2, per_agent_team=jnp.array([0, 1], dtype=jnp.int32))
     state = make_state(
         env,
@@ -59,12 +55,38 @@ def test_dead_agent_position_and_kinematics_are_frozen():
         alive=[0.0, 1.0],
         health=[0.0, 1.0],
     )
+    per_agent = {
+        **state[0],
+        "ail_cmd": state[0]["ail_cmd"].at[0].set(-0.35),
+        "ele_cmd": state[0]["ele_cmd"].at[0].set(0.25),
+        "thr_cmd": state[0]["thr_cmd"].at[0].set(-0.15),
+        "n": state[0]["n"].at[0].set(1.45),
+    }
+    state = (per_agent, state[1])
     actions = jnp.array([[1.0, 1.0, 1.0], [0.0, 0.0, 0.0]], dtype=jnp.float32)
 
     _, next_state, reward, _, _ = env.step(state, actions, jnp.array([0, 123], dtype=jnp.uint32))
     old_agent_state = state[0]
     new_agent_state = next_state[0]
 
-    for field in ["x", "y", "z", "v", "heading", "roll", "pitch", "vx", "vy", "vz"]:
+    frozen_fields = [
+        "x",
+        "y",
+        "z",
+        "v",
+        "heading",
+        "roll",
+        "pitch",
+        "flight_path_angle",
+        "angle_of_attack",
+        "vx",
+        "vy",
+        "vz",
+        "ail_cmd",
+        "ele_cmd",
+        "thr_cmd",
+        "n",
+    ]
+    for field in frozen_fields:
         assert new_agent_state[field][0] == old_agent_state[field][0]
     assert reward[0] == 0.0

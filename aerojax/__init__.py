@@ -1,4 +1,4 @@
-"""AeroJAX: A JAX-based multi-agent aerial combat reinforcement learning environment.
+"""AeroJAX: JAX-based multi-agent aerial reinforcement-learning environments.
 
 This package provides a low-fidelity, aerial-platform-based, multi-agent reinforcement
 learning environment with simplified 3D physics for tactical scenarios including

@@ -19,7 +19,8 @@ def test_bvr_uses_distinct_four_dimensional_action_and_state(key):
     assert obs.shape == (env.n_agents, env.obs_var_count)
     assert len(state) == 3
     assert state[2]["missile_alive"].shape == (env.n_agents * env.missiles_per_agent,)
-    assert state[2]["radar_track"].shape == (env.n_agents, env.n_agents)
+    assert state[2]["radar_track_ids"].shape == (env.n_agents, env.max_radar_tracks)
+    assert state[2]["radar_track"].shape == (env.n_agents, env.max_radar_tracks)
 
 
 def test_fire_button_launches_one_nearest_tracked_missile(key):
@@ -79,7 +80,7 @@ def test_high_altitude_missile_loses_less_speed_to_drag(key):
 
 def test_bvr_scenarios_default_to_bvr_class():
     """Verify BVR scenario names construct BVR environments."""
-    env = make_scenario("bvr_1_vs_1")
+    env = make_scenario("bvr_8_vs_8")
 
     assert isinstance(env, AeroJAXBVR)
     assert env.action_space.shape == (4,)

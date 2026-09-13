@@ -1,3 +1,9 @@
+"""Regenerate README demo GIFs with lightweight illustrative scripted controllers.
+
+These controllers exist only to produce documentation visuals; MAPX owns the benchmark
+heuristic opponents used for training and evaluation.
+"""
+
 import io
 from pathlib import Path
 
@@ -6,7 +12,6 @@ import jax.numpy as jnp
 import matplotlib
 
 matplotlib.use("Agg")
-import sys
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -14,7 +19,6 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aerojax import make_scenario
 
 OUT_DIR = Path(__file__).resolve().parent / "docs" / "gifs"
@@ -31,28 +35,28 @@ DECONFLICT_PUSH_KM = 0.6
 
 SCENARIO_CONFIG = {
     "wvr": {
-        "scenario_name": "wvr_2_vs_2",
+        "scenario_name": "wvr_8_vs_8",
         "steps": 140,
         "filename": "wvr_demo.gif",
         "title": "WVR dogfight: pursuit + flanking heuristic",
         "sample_every": 4,
     },
     "bvr": {
-        "scenario_name": "bvr_2_vs_2",
+        "scenario_name": "bvr_8_vs_8",
         "steps": 180,
         "filename": "bvr_demo.gif",
         "title": "BVR missile combat: pursuit + flanking heuristic",
         "sample_every": 4,
     },
     "ctf": {
-        "scenario_name": "bvr_ctf_2_vs_2",
+        "scenario_name": "bvr_ctf_8_vs_8",
         "steps": 180,
         "filename": "bvr_ctf_demo.gif",
         "title": "BVR CTF: attacking team vs defending heuristic",
         "sample_every": 4,
     },
     "waypoint": {
-        "scenario_name": "waypoint_formation",
+        "scenario_name": "waypoint_8_agent",
         "steps": 120,
         "filename": "waypoint_demo.gif",
         "title": "Waypoint navigation: cooperative flight team",

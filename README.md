@@ -15,10 +15,10 @@ The task families intentionally remain separate classes because their observatio
 
 | Environment | Class | Core task | Action space | MAPX scripted opponent / baseline | Representative built-ins |
 | --- | --- | --- | --- | --- | --- |
-| WVR | `AeroJAXWVR` | Close-range dogfight with cone-based sensing and direct lock-on damage | 3 continuous flight controls | `WVRHeuristicEnemyAeroJAXWrapper`: pursuit + flanking | `wvr_1_vs_1` … `wvr_12_vs_12` |
-| BVR | `AeroJAXBVR` | Radar-track combat with explicit missiles | `[aileron, elevator, throttle, fire]` | `BVRHeuristicEnemyAeroJAXWrapper`: pursuit + flanking + disciplined missile firing | `bvr_1_vs_1` … `bvr_12_vs_12` |
-| BVR CTF | `AeroJAXBVRCaptureFlag` | Cooperative attackers penetrate and hold the defended flag zone | `[aileron, elevator, throttle, fire]` | `CTFHeuristicEnemyAeroJAXWrapper`: flag-leashed defensive interceptors | `bvr_ctf_1_vs_1` … `bvr_ctf_12_vs_12` |
-| Waypoint | `AeroJAXWaypoint` | One team cooperatively completes checkpoints | 3 continuous flight controls | No adversarial opponent; MAPX uses `WaypointAeroJAXWrapper` | `waypoint_single_agent`, `waypoint_formation`, `waypoint_multi_agent`, `waypoint_large_team` |
+| WVR | `AeroJAXWVR` | Close-range dogfight with cone-based sensing and direct lock-on damage | 3 continuous flight controls | `WVRHeuristicEnemyAeroJAXWrapper`: pursuit + flanking | `wvr_8_vs_8` … `wvr_128_vs_128` |
+| BVR | `AeroJAXBVR` | Radar-track combat with explicit missiles | `[aileron, elevator, throttle, fire]` | `BVRHeuristicEnemyAeroJAXWrapper`: pursuit + flanking + disciplined missile firing | `bvr_8_vs_8` … `bvr_128_vs_128` |
+| BVR CTF | `AeroJAXBVRCaptureFlag` | Cooperative attackers penetrate and hold the defended flag zone | `[aileron, elevator, throttle, fire]` | `CTFHeuristicEnemyAeroJAXWrapper`: flag-leashed defensive interceptors | `bvr_ctf_8_vs_8` … `bvr_ctf_128_vs_128` |
+| Waypoint | `AeroJAXWaypoint` | One team cooperatively completes checkpoints | 3 continuous flight controls | No adversarial opponent; MAPX uses `WaypointAeroJAXWrapper` | `waypoint_8_agent` … `waypoint_128_agent` |
 
 > **Heuristic-controller location.** AeroJAX owns the environment dynamics and includes a separate high-level heuristic aircraft model for scripted controllers. The benchmark opponent tactics used in training/evaluation currently live in the MAPX integration at `mapx/wrappers/aerojax.py`.
 
@@ -99,6 +99,7 @@ Capture is intentionally a **team objective**, not a one-aircraft flag rush.
 
 - A configurable fraction of the **initial attacker roster** must simultaneously occupy the flag zone.
 - Multi-aircraft teams require at least two attackers in the zone.
+- For large teams, the required simultaneous quorum is capped by `capture_quorum_max` (8 by default) so objective difficulty does not grow without bound with roster size.
 - The quorum must hold the zone continuously for `capture_hold_time`.
 - Leaving the zone or dropping below quorum resets capture progress.
 - The flag is anchored to the defenders' side of each mirrored map variant.
@@ -153,6 +154,37 @@ There is no heuristic enemy because the task contains no opponent team. The wrap
 
 ---
 
+## Scaling and locality
+
+Large-team scenarios separate **world simulation** from **per-agent information capacity**. An aircraft still exists in and interacts with the complete physical world, but observations and persistent tactical files retain only bounded local information.
+
+The default scale controls are:
+
+- `local_aircraft_capacity=8`: expose at most eight other aircraft per agent, plus ego.
+- `local_track_capacity=8`: keep a fixed-capacity WVR lock/contact memory per aircraft.
+- `interaction_tile_size=32`: scan physical targets in fixed-width blocks for exact interactions without materializing full `N x N` temporary geometry.
+- BVR uses fixed-capacity radar/fused-contact and inbound-missile files rather than population-sized track tensors.
+
+Tiling is an implementation-memory strategy, not a spatial approximation. Exact operations such as collision checks still scan every physical aircraft. Nearest-contact selection also scans the full world, but continuously retains only the best fixed number of contacts. Consequently, temporary interaction memory scales approximately as `O(N * tile_size)` rather than `O(N^2)`, while retained local information scales as `O(N * capacity)`.
+
+The local capacities determine information available to an agent; `interaction_tile_size` does **not** change environment semantics. Custom callers can use `max_agent_in_vec_obs` when they need an explicit total aircraft-row count (including ego); otherwise `local_aircraft_capacity` is the preferred scale control.
+
+---
+
+## Reward scaling across team sizes
+
+Canonical rewards are designed so numerical return scale does not grow with roster size.
+
+- Combat attrition uses **fractions of the roster that actually suffered the loss**. With the default `divide_reward_by_team_size=True`, eliminating an entire opposing roster has the same total attrition value whether that roster contains 8, 32, or 128 aircraft.
+- The normalization is zero-sum for both symmetric and asymmetric team sizes: each side's losses are normalized by that side's own initial roster before the two loss fractions are differenced.
+- WVR/BVR use `reward_defeat_one_opponent=2.0` by default, so a complete one-sided opposing-roster loss contributes at most `+2` cumulative attrition reward before terminal reward. CTF intentionally uses a smaller default combat coefficient (`1.0`) so its `±10` capture/prevention objective remains dominant.
+- WVR/BVR terminal outcome magnitude and CTF objective magnitude are independent of population size. Waypoint checkpoint and team-failure rewards are also shared fixed team scalars rather than sums over agents.
+- Optional collision, disabled-aircraft, missile-fire, missile-miss, detection, and damage terms use the same team-size normalization when enabled.
+
+This keeps value/advantage targets in a comparable numerical range as scenarios grow. It does **not** remove the large-team credit-assignment problem: in a common-payoff Dec-POMDP, many agents can receive the same team event even when only a local subset causally contributed. Large-scale learning may therefore benefit from curriculum/transfer, centralized training, or locality-aware/counterfactual credit assignment even though the environment reward itself is scale-stable.
+
+---
+
 ## Cooperative reward semantics
 
 The canonical multi-agent tasks use sparse **common-payoff** rewards.
@@ -169,57 +201,71 @@ For the combat benchmarks, if team 1 is held fixed as a scripted opponent and te
 
 ## Built-in scenarios
 
-Use `aerojax.list_scenarios()` to inspect the registry.
+Use `aerojax.list_scenarios()` to inspect the registry. The canonical research ladder is
+geometric rather than toy-heavy: combat tasks use 8v8, 16v16, 32v32, 64v64, and 128v128,
+while Waypoint uses the analogous 8/16/32/64/128-agent populations. Arena size and episode
+horizon grow with the scale so increasing population does not implicitly turn into a density
+stress test.
 
 ### WVR
 
 ```text
-wvr_1_vs_1
-wvr_2_vs_2
-wvr_4_vs_4
 wvr_8_vs_8
-wvr_12_vs_12
+wvr_16_vs_16
+wvr_32_vs_32
+wvr_64_vs_64
+wvr_128_vs_128
 ```
 
 ### BVR
 
 ```text
-bvr_1_vs_1
-bvr_2_vs_2
-bvr_4_vs_4
 bvr_8_vs_8
-bvr_12_vs_12
+bvr_16_vs_16
+bvr_32_vs_32
+bvr_64_vs_64
+bvr_128_vs_128
 ```
 
 ### BVR Capture-the-Flag
 
 ```text
-bvr_ctf_1_vs_1
-bvr_ctf_2_vs_2
-bvr_ctf_4_vs_4
 bvr_ctf_8_vs_8
-bvr_ctf_12_vs_12
+bvr_ctf_16_vs_16
+bvr_ctf_32_vs_32
+bvr_ctf_64_vs_64
+bvr_ctf_128_vs_128
 ```
 
 ### Waypoint
 
 ```text
-waypoint_single_agent
-waypoint_formation
-waypoint_multi_agent
-waypoint_large_team
+waypoint_8_agent
+waypoint_16_agent
+waypoint_32_agent
+waypoint_64_agent
+waypoint_128_agent
 ```
 
 ## Install
+
+AeroJAX targets **Python 3.12+** and **JAX 0.11.1+**; the minimum JAX version is required for stable `lax.top_k` contact selection. The runtime package intentionally depends only on JAX.
 
 ```bash
 pip install -e .
 ```
 
-The core package intentionally depends only on JAX. Test and lint tooling live in the optional `dev` extra:
+Test and lint tooling live in the optional `dev` extra:
 
 ```bash
-pip install -e .[dev]
+pip install -e ".[dev]"
+```
+
+The README GIF generator additionally uses Matplotlib and Pillow:
+
+```bash
+pip install -e ".[docs]"
+python generate_readme_gifs.py
 ```
 
 ## Quick start
@@ -229,7 +275,7 @@ import jax
 import jax.numpy as jnp
 from aerojax import make_scenario
 
-env = make_scenario("wvr_4_vs_4")
+env = make_scenario("wvr_8_vs_8")
 
 key = jax.random.PRNGKey(0)
 obs, state = env.reset(key)
@@ -264,7 +310,7 @@ env = builder.make(limit_z=25.0, max_episode_length=800)
 
 ## Testing
 
-The test suite covers reset/step behavior, aircraft physics, WVR combat geometry and rewards, BVR radar/tracking/missile logic, CTF objective behavior, Waypoint cooperation, scenario construction, and JIT/vectorization invariants.
+The test suite covers reset/step behavior, aircraft physics, WVR combat geometry and rewards, BVR radar/tracking/missile logic, CTF objective behavior, Waypoint cooperation, scenario construction, JIT/vectorization invariants, behavioral oracles, reward scaling, and small-N dense test oracles against the tiled production paths.
 
 ```bash
 pytest

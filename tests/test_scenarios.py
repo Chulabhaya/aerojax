@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import jax.numpy as jnp
-import pytest
 
 from aerojax import (
     AeroJAXBVR,
@@ -16,25 +15,10 @@ from aerojax import (
 )
 
 EXPECTED_SCENARIOS = [
-    "wvr_1_vs_1",
-    "wvr_2_vs_2",
-    "wvr_4_vs_4",
-    "wvr_8_vs_8",
-    "wvr_12_vs_12",
-    "bvr_1_vs_1",
-    "bvr_2_vs_2",
-    "bvr_4_vs_4",
-    "bvr_8_vs_8",
-    "bvr_12_vs_12",
-    "bvr_ctf_1_vs_1",
-    "bvr_ctf_2_vs_2",
-    "bvr_ctf_4_vs_4",
-    "bvr_ctf_8_vs_8",
-    "bvr_ctf_12_vs_12",
-    "waypoint_single_agent",
-    "waypoint_formation",
-    "waypoint_multi_agent",
-    "waypoint_large_team",
+    *[f"wvr_{size}_vs_{size}" for size in (8, 16, 32, 64, 128)],
+    *[f"bvr_{size}_vs_{size}" for size in (8, 16, 32, 64, 128)],
+    *[f"bvr_ctf_{size}_vs_{size}" for size in (8, 16, 32, 64, 128)],
+    *[f"waypoint_{size}_agent" for size in (8, 16, 32, 64, 128)],
 ]
 
 
@@ -48,10 +32,10 @@ def test_builtin_scenario_registry_is_explicit_and_unique():
 def test_representative_builtin_scenarios_construct_expected_env_classes():
     """Verify representative built-in scenarios construct the requested env class."""
     expected_types = {
-        "wvr_2_vs_2": AeroJAXWVR,
-        "bvr_2_vs_2": AeroJAXBVR,
-        "bvr_ctf_2_vs_2": AeroJAXBVRCaptureFlag,
-        "waypoint_formation": AeroJAXWaypoint,
+        "wvr_16_vs_16": AeroJAXWVR,
+        "bvr_16_vs_16": AeroJAXBVR,
+        "bvr_ctf_16_vs_16": AeroJAXBVRCaptureFlag,
+        "waypoint_16_agent": AeroJAXWaypoint,
     }
 
     for name, env_cls in expected_types.items():
@@ -60,12 +44,6 @@ def test_representative_builtin_scenarios_construct_expected_env_classes():
         assert env.n_agents == env._per_agent_team.shape[0]
         assert env.obs_var_count == env.observation_space.shape[0]
         assert env.n_agents_team0 + env.n_agents_team1 == env.n_agents
-
-
-def test_removed_legacy_variant_scenarios_are_not_registered():
-    """Verify old generated suffix scenarios are intentionally removed."""
-    with pytest.raises(ValueError):
-        make_scenario("identical_2_vs_2_pobs_vec_void_cont")
 
 
 def test_scenario_builder_remaps_arbitrary_type_ids_to_dense_one_hot_indices():
@@ -91,29 +69,27 @@ def test_scenario_builder_can_select_waypoint_environment():
     assert env.n_agents == 1
 
 
-def test_large_builtin_scenarios_expose_every_aircraft_row():
-    """Large-N built-ins widen fixed observations instead of silently dropping agents."""
-    for name, expected_agents in [
-        ("wvr_8_vs_8", 16),
-        ("wvr_12_vs_12", 24),
-        ("bvr_8_vs_8", 16),
-        ("bvr_12_vs_12", 24),
-        ("bvr_ctf_8_vs_8", 16),
-        ("bvr_ctf_12_vs_12", 24),
-        ("waypoint_multi_agent", 8),
-        ("waypoint_large_team", 12),
-    ]:
+def test_large_builtin_scenarios_use_one_bounded_local_aircraft_schema():
+    """Large built-ins keep ego plus at most eight other aircraft rows."""
+    cases = [
+        *[(f"wvr_{size}_vs_{size}", 2 * size) for size in (8, 16, 32, 64, 128)],
+        *[(f"bvr_{size}_vs_{size}", 2 * size) for size in (8, 16, 32, 64, 128)],
+        *[(f"bvr_ctf_{size}_vs_{size}", 2 * size) for size in (8, 16, 32, 64, 128)],
+        *[(f"waypoint_{size}_agent", size) for size in (8, 16, 32, 64, 128)],
+    ]
+    for name, expected_agents in cases:
         env = make_scenario(name)
         assert env.n_agents == expected_agents
-        assert env.max_agent_in_vec_obs >= expected_agents
+        assert env.local_aircraft_capacity == 8
+        assert env.max_agent_in_vec_obs == min(expected_agents, 9)
 
 
 def test_builtin_reward_defaults_are_sparse_and_event_driven():
     """Canonical tasks avoid dense per-step shaping by default."""
-    wvr = make_scenario("wvr_4_vs_4")
-    bvr = make_scenario("bvr_4_vs_4")
-    ctf = make_scenario("bvr_ctf_4_vs_4")
-    waypoint = make_scenario("waypoint_formation")
+    wvr = make_scenario("wvr_8_vs_8")
+    bvr = make_scenario("bvr_8_vs_8")
+    ctf = make_scenario("bvr_ctf_8_vs_8")
+    waypoint = make_scenario("waypoint_8_agent")
 
     for env in (wvr, bvr, ctf):
         assert env.reward_detection == 0
