@@ -389,6 +389,44 @@ def test_inbound_missile_file_matches_nearest_hostile_reference() -> None:
     assert 0 not in selected
 
 
+def test_inbound_missile_file_preserves_stable_equal_range_ordering() -> None:
+    """Equal-range inbound missiles retain ascending missile-ID tie semantics."""
+    env = make_bvr_env(
+        n_agents=4,
+        per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32),
+        missiles_per_agent=3,
+        max_inbound_missiles_in_obs=4,
+    )
+    agent_state, _, bvr_state = make_bvr_state(
+        env,
+        x=[10.0, 20.0, 30.0, 40.0],
+        y=[10.0] * 4,
+        z=[5.0] * 4,
+    )
+
+    # Team-1 missile slots 6..11 are hostile to aircraft 0. Give five of them
+    # identical ranges so the retained four must use the historical stable ID order.
+    hostile_ids = jnp.array([6, 7, 8, 9, 10], dtype=jnp.int32)
+    missile_alive = bvr_state["missile_alive"].at[hostile_ids].set(True)
+    missile_target = bvr_state["missile_target"].at[hostile_ids].set(0)
+    missile_x = bvr_state["missile_x"].at[hostile_ids].set(agent_state["x"][0] + 2.0)
+    missile_y = bvr_state["missile_y"].at[hostile_ids].set(agent_state["y"][0])
+    missile_z = bvr_state["missile_z"].at[hostile_ids].set(agent_state["z"][0])
+    bvr_state = {
+        **bvr_state,
+        "missile_alive": missile_alive,
+        "missile_target": missile_target,
+        "missile_x": missile_x,
+        "missile_y": missile_y,
+        "missile_z": missile_z,
+    }
+
+    ids, range_sq, valid = env._inbound_missile_file(agent_state, bvr_state)
+    np.testing.assert_array_equal(np.asarray(ids[0]), np.array([6, 7, 8, 9]))
+    np.testing.assert_allclose(np.asarray(range_sq[0]), np.full(4, 4.0))
+    np.testing.assert_array_equal(np.asarray(valid[0]), np.ones(4, dtype=bool))
+
+
 def test_wvr_scans_all_hostiles_while_persisting_only_eight_files() -> None:
     """Physical sensing counts all targets even when contact/lock files are full."""
     n = 12

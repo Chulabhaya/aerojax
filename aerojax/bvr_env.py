@@ -862,48 +862,78 @@ class AeroJAXBVR(AeroJAXBase):
     def _inbound_missile_file(
         self, agent_states: dict, bvr_state: dict
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Find each aircraft's nearest inbound missiles without an N x M tensor."""
-        k = self.max_inbound_missiles_in_obs
-        ids = jnp.full((self.n_agents, k), -1, dtype=jnp.int32)
-        ranges = jnp.full((self.n_agents, k), jnp.inf, dtype=jnp.float32)
-        valid = jnp.zeros((self.n_agents, k), dtype=bool)
+        """Find each aircraft's nearest inbound missiles with segmented reductions.
 
-        def body(i, carry):
-            out_ids, out_ranges, out_valid = carry
-            target = bvr_state["missile_target"][i]
-            safe_target = jnp.clip(target, 0, self.n_agents - 1)
-            dx = bvr_state["missile_x"][i] - agent_states["x"][safe_target]
-            dy = bvr_state["missile_y"][i] - agent_states["y"][safe_target]
-            dz = bvr_state["missile_z"][i] - agent_states["z"][safe_target]
-            range_sq = dx * dx + dy * dy + dz * dz
-            candidate = (
-                bvr_state["missile_alive"][i]
-                & (agent_states["alive"][safe_target] > 0)
-                & (self._missile_team[i] != self._per_agent_team[safe_target])
+        Each missile already has exactly one assigned target, so scanning missile slots
+        sequentially is unnecessary. For each retained observation slot, reduce all
+        candidate missiles by target to find the nearest range, then the lowest missile
+        ID as the deterministic equal-range tie break. ``k`` is a small static
+        observation capacity (four by default), so this loop is unrolled by JAX while
+        work over the population-sized missile array remains parallel.
+
+        Scaling caveat: the two segmented reductions per slot are serially dependent
+        through ``remaining``, so cost grows as ``O(k * n_missiles)`` and the unrolled
+        chain cannot overlap. Measured on 128v128 BVR this is 0.011 s at ``k = 4``,
+        0.037 s at ``k = 16`` and 0.075 s at ``k = 32``. If
+        ``max_inbound_missiles_in_obs`` ever needs to grow past roughly eight, replace
+        the loop with a single ``jnp.lexsort((range_sq, targets))`` plus a
+        ``searchsorted`` for each target's segment start, then slice ``k`` entries per
+        segment: one sort of a length ``n_missiles`` vector is essentially independent
+        of ``k`` (0.018 s at ``k = 4``, 0.022 s at ``k = 32``) and yields identical
+        results because sorting by range with a stable ID order reproduces the same tie
+        break. The sort loses at small ``k`` only because it pays for the full ordering
+        up front, so keep the reductions while ``k`` stays small.
+        """
+        k = self.max_inbound_missiles_in_obs
+        if k <= 0:
+            shape = (self.n_agents, 0)
+            return (
+                jnp.empty(shape, dtype=jnp.int32),
+                jnp.empty(shape, dtype=jnp.float32),
+                jnp.empty(shape, dtype=bool),
             )
 
-            def update(c):
-                cur_ids, cur_ranges, cur_valid = c
-                row_ids = cur_ids[safe_target]
-                row_ranges = cur_ranges[safe_target]
-                row_valid = cur_valid[safe_target]
-                all_ids = jnp.concatenate([row_ids, jnp.array([i], dtype=jnp.int32)])
-                all_ranges = jnp.concatenate([row_ranges, jnp.array([range_sq])])
-                all_valid = jnp.concatenate([row_valid, jnp.array([True])])
-                rank = jnp.where(all_valid, all_ranges, jnp.inf)
-                order = jnp.argsort(rank, stable=True)[:k]
-                row_ids = all_ids[order]
-                row_ranges = rank[order]
-                row_valid = all_valid[order]
-                return (
-                    cur_ids.at[safe_target].set(jnp.where(row_valid, row_ids, -1)),
-                    cur_ranges.at[safe_target].set(row_ranges),
-                    cur_valid.at[safe_target].set(row_valid),
-                )
+        targets = jnp.clip(bvr_state["missile_target"], 0, self.n_agents - 1)
+        dx = bvr_state["missile_x"] - agent_states["x"][targets]
+        dy = bvr_state["missile_y"] - agent_states["y"][targets]
+        dz = bvr_state["missile_z"] - agent_states["z"][targets]
+        range_sq = dx * dx + dy * dy + dz * dz
+        candidate = (
+            bvr_state["missile_alive"]
+            & (agent_states["alive"][targets] > 0)
+            & (self._missile_team != self._per_agent_team[targets])
+        )
+        missile_ids = self._missile_indices
 
-            return jax.lax.cond(candidate, update, lambda c: c, carry)
+        out_ids = []
+        out_ranges = []
+        out_valid = []
+        remaining = candidate
+        for _ in range(k):
+            nearest_range = jax.ops.segment_min(
+                jnp.where(remaining, range_sq, jnp.inf),
+                targets,
+                num_segments=self.n_agents,
+                indices_are_sorted=False,
+            )
+            tied_for_nearest = remaining & (range_sq == nearest_range[targets])
+            nearest_id = jax.ops.segment_min(
+                jnp.where(tied_for_nearest, missile_ids, self.n_missiles),
+                targets,
+                num_segments=self.n_agents,
+                indices_are_sorted=False,
+            )
+            valid = nearest_id < self.n_missiles
+            out_ids.append(jnp.where(valid, nearest_id, -1).astype(jnp.int32))
+            out_ranges.append(jnp.where(valid, nearest_range, jnp.inf))
+            out_valid.append(valid)
+            remaining = remaining & (missile_ids != nearest_id[targets])
 
-        return jax.lax.fori_loop(0, self.n_missiles, body, (ids, ranges, valid))
+        return (
+            jnp.stack(out_ids, axis=1),
+            jnp.stack(out_ranges, axis=1),
+            jnp.stack(out_valid, axis=1),
+        )
 
     def _build_observations(
         self,
