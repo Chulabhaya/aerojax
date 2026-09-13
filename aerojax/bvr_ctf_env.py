@@ -48,8 +48,10 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             flag_zone_half_height: Half-height of the rectangular flag zone in km.
             capture_quorum_fraction: Fraction of the initial attacker roster that must
                 simultaneously occupy the flag zone. Rounded up; multi-aircraft attacker
-                teams always require at least two aircraft, while 1v1 requires one.
+                teams always require at least two aircraft, while 1v1 requires one. The
+                resulting quorum is capped by ``capture_quorum_max``.
             capture_hold_time: Seconds the quorum must continuously hold the flag zone.
+            capture_quorum_max: Maximum simultaneous attackers required for capture.
             reward_ctf_win: Team-level terminal reward for satisfying a role objective.
             reward_ctf_loss: Team-level terminal penalty for failing a role objective.
             **kwargs: Forwarded to :class:`AeroJAXBVR` and then :class:`AeroJAXBase`.
@@ -369,8 +371,9 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         team0_losses = alive_team0_pre - alive_team0
         team1_losses = alive_team1_pre - alive_team1
         if self.reward_defeat_one_opponent > 0:
-            team0_attrition = (team1_losses - team0_losses) * self._team_event_scale(0)
-            team1_attrition = (team0_losses - team1_losses) * self._team_event_scale(1)
+            team0_attrition, team1_attrition = self._normalized_attrition_values(
+                team0_losses, team1_losses
+            )
             auxiliary_reward = (
                 auxiliary_reward
                 + self.reward_defeat_one_opponent

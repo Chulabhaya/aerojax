@@ -196,8 +196,9 @@ class AeroJAXWVR(AeroJAXBase):
         team0_losses = alive_team0_pre - alive_team0
         team1_losses = alive_team1_pre - alive_team1
         if self.reward_defeat_one_opponent > 0:
-            team0_attrition = (team1_losses - team0_losses) * self._team_event_scale(0)
-            team1_attrition = (team0_losses - team1_losses) * self._team_event_scale(1)
+            team0_attrition, team1_attrition = self._normalized_attrition_values(
+                team0_losses, team1_losses
+            )
             attrition_reward = self.reward_defeat_one_opponent * self._share_team_scalars(
                 team0_attrition, team1_attrition, alive_pre
             )

@@ -68,8 +68,8 @@ class AeroJAXBVR(AeroJAXBase):
 
         BVR uses a deliberately compact 4D action space. The fire scalar is a
         request, not a target command; target selection is computed from the
-        current radar-track matrix to keep policy outputs simple and stable while distributing
-        team fire. All
+        current fixed-capacity radar-track file to keep policy outputs simple and stable while
+        distributing team fire. All
         missile arrays are fixed-size so reset/step remain vmap- and jit-friendly.
         """
         kwargs.setdefault("limit_x", 100.0)
@@ -738,8 +738,9 @@ class AeroJAXBVR(AeroJAXBase):
         team1_losses = alive_team1_pre - alive_team1
 
         if self.reward_defeat_one_opponent > 0:
-            team0_attrition = (team1_losses - team0_losses) * self._team_event_scale(0)
-            team1_attrition = (team0_losses - team1_losses) * self._team_event_scale(1)
+            team0_attrition, team1_attrition = self._normalized_attrition_values(
+                team0_losses, team1_losses
+            )
             auxiliary_reward = (
                 auxiliary_reward
                 + self.reward_defeat_one_opponent

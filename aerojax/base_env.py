@@ -2,7 +2,7 @@
 
 The base class is intentionally not a trainable environment. It owns only code that
 all task variants reuse: aircraft dynamics, heuristic autopilot dynamics, map/reset
-sampling, pairwise geometry, render metadata, and vectorized API setup. WVR, BVR,
+sampling, local/tiled interaction geometry, render metadata, and vectorized API setup. WVR, BVR,
 and Waypoint each define their own state schema, sensors/objectives, rewards, and
 complete ``reset``/``step``/``get_observation`` hot paths in separate modules.
 
@@ -188,9 +188,9 @@ class AeroJAXBase(ABC):
             num_agent_types: Number of unique agent types for observation encoding.
                 Auto-detected if None.
             reward_game_won: Sparse terminal team reward for winning. Defaults to 5.0.
-            reward_defeat_one_opponent: Sparse team attrition reward. The net number of
-                enemy losses minus friendly losses is normalized by the initial team
-                size when ``divide_reward_by_team_size`` is enabled. Defaults to 2.0.
+            reward_defeat_one_opponent: Sparse team attrition reward. Enemy and friendly
+                losses are each normalized by that side's initial roster size when
+                ``divide_reward_by_team_size`` is enabled. Defaults to 2.0.
             reward_detection: Dense reward for detecting enemies. Defaults to 0.0.
             reward_damage: Dense reward for dealing damage. Defaults to 0.0.
             reward_idle: Dense penalty per timestep for idle behavior. Defaults to 0.0.
@@ -520,6 +520,20 @@ class AeroJAXBase(ABC):
             return 1.0
         team_size = self.n_agents_team0 if team == 0 else self.n_agents_team1
         return 1.0 / max(team_size, 1)
+
+    def _normalized_attrition_values(
+        self, team0_losses: jax.Array | float, team1_losses: jax.Array | float
+    ) -> tuple[jax.Array, jax.Array]:
+        """Return zero-sum attrition values normalized by each side's initial roster.
+
+        A loss is converted to a fraction of the roster that actually suffered it.
+        This preserves the historical symmetric-team behavior while keeping custom
+        asymmetric scenarios zero-sum and scale-independent.
+        """
+        team0_loss_fraction = team0_losses * self._team_event_scale(0)
+        team1_loss_fraction = team1_losses * self._team_event_scale(1)
+        team0_value = team1_loss_fraction - team0_loss_fraction
+        return team0_value, -team0_value
 
     def _share_team_scalars(
         self, team0_value: jax.Array | float, team1_value: jax.Array | float, eligible: jax.Array
