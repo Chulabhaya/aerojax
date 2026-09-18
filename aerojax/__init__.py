@@ -26,3 +26,31 @@ __all__ = [
     "make_scenario",
     "list_scenarios",
 ]
+
+from aerojax.match import (
+    OpponentEnv,
+    PolicyMatch,
+    make_heuristic_match,
+    with_heuristic_opponent,
+)
+from aerojax.policies import (
+    AircraftControlMode,
+    BVRHeuristicPolicy,
+    CTFHeuristicPolicy,
+    TeamPolicy,
+    WVRHeuristicPolicy,
+    make_heuristic_policy,
+)
+
+__all__ += [
+    "AircraftControlMode",
+    "BVRHeuristicPolicy",
+    "CTFHeuristicPolicy",
+    "OpponentEnv",
+    "PolicyMatch",
+    "TeamPolicy",
+    "WVRHeuristicPolicy",
+    "make_heuristic_match",
+    "make_heuristic_policy",
+    "with_heuristic_opponent",
+]
