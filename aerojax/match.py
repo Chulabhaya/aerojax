@@ -189,17 +189,13 @@ class PolicyMatch:
             step_key = jax.random.fold_in(scan_key, step_index)
 
             def active(_: None):
-                next_state, transition = self.step(
-                    state, step_key, team0_params, team1_params
-                )
+                next_state, transition = self.step(state, step_key, team0_params, team1_params)
                 return (next_state, transition.episode_done), transition
 
             def absorbing(_: None):
                 transition = MatchTransition(
                     observation=state.observation,
-                    action=jnp.zeros(
-                        (self.env.n_agents, self.env.action_dim), dtype=jnp.float32
-                    ),
+                    action=jnp.zeros((self.env.n_agents, self.env.action_dim), dtype=jnp.float32),
                     reward=jnp.zeros((self.env.n_agents,), dtype=jnp.float32),
                     dones=jnp.ones((self.env.n_agents,), dtype=jnp.bool_),
                     episode_done=jnp.asarray(True),
