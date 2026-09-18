@@ -284,7 +284,7 @@ For framework-independent learner-vs-reference-heuristic training, expose only o
 from aerojax import make_scenario, with_heuristic_opponent
 
 env = with_heuristic_opponent(make_scenario("bvr_8_vs_8"), learner_team=0)
-obs, state = env.reset(key)              # obs contains only team 0
+obs, state = env.reset(key)  # obs contains only team 0
 mask = env.action_availability(state)
 obs, state, reward, dones, done = env.step(state, learner_actions, key)
 ```
