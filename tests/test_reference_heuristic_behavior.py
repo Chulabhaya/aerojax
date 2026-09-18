@@ -39,23 +39,18 @@ def _neutral_observation(env, *, target_range: float) -> jax.Array:
     # Neutral flight-path angle, pitch, and roll in the trailing ego-attitude block.
     ego = env.max_agent_in_vec_obs * row_width
     obs = obs.at[0, ego + 1].set(
-        (0.0 - env.flight_path_angle_min)
-        / (env.flight_path_angle_max - env.flight_path_angle_min)
+        (0.0 - env.flight_path_angle_min) / (env.flight_path_angle_max - env.flight_path_angle_min)
     )
     obs = obs.at[0, ego + 2].set(
         (0.0 - env.pitch_angle_min) / (env.pitch_angle_max - env.pitch_angle_min)
     )
-    obs = obs.at[0, ego + 3].set(
-        (0.0 - env.roll_min) / (env.roll_max - env.roll_min)
-    )
+    obs = obs.at[0, ego + 3].set((0.0 - env.roll_min) / (env.roll_max - env.roll_min))
     return obs
 
 
 def _decode_flight(env, action: jax.Array):
     heading = np.asarray(action[:, 0] * jnp.pi)
-    speed = np.asarray(
-        env.v_min + 0.5 * (action[:, 1] + 1.0) * (env.v_max - env.v_min)
-    )
+    speed = np.asarray(env.v_min + 0.5 * (action[:, 1] + 1.0) * (env.v_max - env.v_min))
     return heading, speed
 
 
