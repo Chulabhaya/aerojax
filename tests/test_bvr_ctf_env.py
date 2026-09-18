@@ -144,7 +144,6 @@ def test_timeout_without_capture_terminates_with_defender_win_reward(key):
     assert reward[1] > 0.0
 
 
-
 def test_ctf_terminates_when_attacker_quorum_becomes_impossible(key):
     """Defenders win once too few attackers remain to satisfy capture quorum."""
     env = make_ctf_env(
@@ -166,9 +165,7 @@ def test_ctf_terminates_when_attacker_quorum_becomes_impossible(key):
         health=jnp.array([1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
     )
 
-    _, _, reward, _, episode_done = env.step(
-        state, jnp.zeros((8, 4), dtype=jnp.float32), key
-    )
+    _, _, reward, _, episode_done = env.step(state, jnp.zeros((8, 4), dtype=jnp.float32), key)
     assert bool(episode_done)
     assert reward[0] < 0.0
     assert reward[4] > 0.0
@@ -201,7 +198,6 @@ def test_ctf_launch_cooldown_reopens_fire_mask(key):
     _, state2, _, _, _ = env.step(state1, hold, jax.random.PRNGKey(52))
     assert int(state2[2]["missile_launch_cooldown_steps"][0]) == 0
     assert bool(env.action_availability(state2)[0, fire_slot])
-
 
 
 def test_team1_elimination_does_not_end_pure_capture_the_flag_game(key):
