@@ -42,8 +42,8 @@ The task families intentionally remain separate classes because their observatio
 
 `WVRHeuristicPolicy` is bundled directly with AeroJAX. The heuristic team is deliberately more structured than a straight-line chaser:
 
-- **Pursuers** aggressively turn toward the nearest known enemy at higher speed.
-- **Flankers** maneuver on a wider oscillating arc around the enemy centroid.
+- Visible hostiles are distributed across shooters instead of every aircraft collapsing on one target.
+- Aircraft use alternating bracket angles at range and collapse toward direct pursuit inside the weapon envelope.
 - Teammates use vertical deconfliction and boundary avoidance so the formation does not trivially self-destruct.
 
 This produces a maneuvering opponent that forces the learned team to solve both individual flight control and team-level positioning.
@@ -110,10 +110,10 @@ The default reward is a sparse common-payoff objective: combat attrition is a re
 
 `CTFHeuristicPolicy` is bundled directly with AeroJAX and is role-aware: team 0 follows an objective-focused attacker policy while team 1 uses a dedicated defensive screen:
 
-- defenders stay leashed to the flag instead of pursuing attackers indefinitely,
-- they prioritize attackers threatening the defended zone,
-- they intercept and fire when an attacker is actionable,
-- otherwise they orbit/reposition around the flag to maintain a defensive screen.
+- defenders stay leashed to layered screen/reserve anchors around the flag,
+- they prioritize locally observed attackers by objective threat,
+- they intercept and fire when an attacker becomes actionable,
+- attackers navigate toward the objective while retaining the same local missile-defense and fire-control behavior.
 
 ### Representative rollout
 
