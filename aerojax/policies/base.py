@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Protocol
 
 import jax
 
 
-class AircraftControlMode(str, Enum):
+class AircraftControlMode(StrEnum):
     """Aircraft-control semantics expected by a team policy."""
 
     RAW = "raw"
