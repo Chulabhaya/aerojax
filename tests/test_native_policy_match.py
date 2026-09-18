@@ -108,9 +108,7 @@ def test_policy_match_accepts_explicit_parameter_pytrees():
 
         def act(self, params, policy_state, observation, action_mask, done, step, key):
             del action_mask, done, step, key
-            action = jnp.broadcast_to(
-                params[None, :], (observation.shape[0], params.shape[0])
-            )
+            action = jnp.broadcast_to(params[None, :], (observation.shape[0], params.shape[0]))
             return action, policy_state
 
     env = _wvr(max_episode_length=2)
@@ -119,9 +117,7 @@ def test_policy_match_accepts_explicit_parameter_pytrees():
     params1 = jnp.array([-0.1, 0.2, 0.0], dtype=jnp.float32)
 
     state = jax.jit(match.reset)(jax.random.PRNGKey(6), params0, params1)
-    _, transition = jax.jit(match.step)(
-        state, jax.random.PRNGKey(7), params0, params1
-    )
+    _, transition = jax.jit(match.step)(state, jax.random.PRNGKey(7), params0, params1)
     expected0 = jnp.broadcast_to(params0[None, :], (2, 3))
     expected1 = jnp.broadcast_to(params1[None, :], (2, 3))
     np.testing.assert_allclose(np.asarray(transition.action[:2]), np.asarray(expected0))
@@ -143,7 +139,5 @@ def test_ctf_heuristic_match_supports_both_native_roles():
     _, transition = jax.jit(match.step)(state, jax.random.PRNGKey(9))
 
     assert transition.action.shape == (4, 4)
-    assert set(np.unique(np.asarray(transition.action[:, 3])).tolist()).issubset(
-        {0.0, 1.0}
-    )
+    assert set(np.unique(np.asarray(transition.action[:, 3])).tolist()).issubset({0.0, 1.0})
     assert np.isfinite(np.asarray(transition.action)).all()
