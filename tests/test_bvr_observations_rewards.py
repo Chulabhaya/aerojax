@@ -225,7 +225,6 @@ def test_bvr_game_win_reward_is_paid_to_surviving_team_after_final_missile_kill(
     assert bool(episode_done)
 
 
-
 def test_bvr_timeout_with_survivor_advantage_is_a_draw():
     """A timeout attrition lead is partial success, not the terminal game-win reward."""
     env = make_bvr_env(
@@ -288,7 +287,6 @@ def test_bvr_missile_exhaustion_with_survivor_advantage_is_a_draw():
 
     assert bool(episode_done)
     assert jnp.all(reward == 0.0)
-
 
 
 def test_bvr_reset_clears_radar_tracks_missile_slots_and_ammo(key):
