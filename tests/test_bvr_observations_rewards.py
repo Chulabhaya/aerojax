@@ -225,6 +225,72 @@ def test_bvr_game_win_reward_is_paid_to_surviving_team_after_final_missile_kill(
     assert bool(episode_done)
 
 
+
+def test_bvr_timeout_with_survivor_advantage_is_a_draw():
+    """A timeout attrition lead is partial success, not the terminal game-win reward."""
+    env = make_bvr_env(
+        n_agents=4,
+        per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32),
+        missiles_per_agent=1,
+        reward_game_won=10.0,
+        reward_defeat_one_opponent=0.0,
+        max_episode_length=1,
+        end_on_missiles_exhausted=False,
+    )
+    state = make_bvr_state(
+        env,
+        x=[10.0, 20.0, 70.0, 80.0],
+        y=[10.0, 20.0, 70.0, 80.0],
+        z=[5.0, 6.0, 7.0, 8.0],
+        alive=[1.0, 1.0, 1.0, 0.0],
+        health=[1.0, 1.0, 1.0, 0.0],
+    )
+
+    _, _, reward, _, episode_done = env.step(
+        state,
+        jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32),
+        jax.random.PRNGKey(8),
+    )
+
+    assert bool(episode_done)
+    assert jnp.all(reward == 0.0)
+
+
+def test_bvr_missile_exhaustion_with_survivor_advantage_is_a_draw():
+    """Missile exhaustion may end an episode early but does not redefine victory."""
+    env = make_bvr_env(
+        n_agents=4,
+        per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32),
+        missiles_per_agent=1,
+        reward_game_won=10.0,
+        reward_defeat_one_opponent=0.0,
+        max_episode_length=50,
+        end_on_missiles_exhausted=True,
+    )
+    state = make_bvr_state(
+        env,
+        x=[10.0, 20.0, 70.0, 80.0],
+        y=[10.0, 20.0, 70.0, 80.0],
+        z=[5.0, 6.0, 7.0, 8.0],
+        alive=[1.0, 1.0, 1.0, 0.0],
+        health=[1.0, 1.0, 1.0, 0.0],
+        bvr_overrides={
+            "missile_spent": jnp.ones((env.n_missiles,), dtype=jnp.bool_),
+            "missile_alive": jnp.zeros((env.n_missiles,), dtype=jnp.bool_),
+        },
+    )
+
+    _, _, reward, _, episode_done = env.step(
+        state,
+        jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32),
+        jax.random.PRNGKey(9),
+    )
+
+    assert bool(episode_done)
+    assert jnp.all(reward == 0.0)
+
+
+
 def test_bvr_reset_clears_radar_tracks_missile_slots_and_ammo(key):
     """Verify reset starts BVR episodes with empty radar tracks and full ammo."""
     env = make_bvr_env(missiles_per_agent=3)
