@@ -99,6 +99,7 @@ jobs:
           - tests/test_bvr_missile_physics.py
           - tests/test_bvr_ctf_env.py
           - tests/test_native_policy_match.py
+          - tests/test_reference_heuristic_behavior.py
           - tests/test_waypoint_env.py
           - tests/test_joint_observation_equivalence.py
           - tests/test_locality_scaling.py
