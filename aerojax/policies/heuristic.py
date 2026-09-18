@@ -64,10 +64,7 @@ class _ReferenceHeuristic:
             fpa_norm * (env.flight_path_angle_max - env.flight_path_angle_min)
             + env.flight_path_angle_min
         )
-        pitch = (
-            pitch_norm * (env.pitch_angle_max - env.pitch_angle_min)
-            + env.pitch_angle_min
-        )
+        pitch = pitch_norm * (env.pitch_angle_max - env.pitch_angle_min) + env.pitch_angle_min
         roll = roll_norm * (env.roll_max - env.roll_min) + env.roll_min
         return ego_x, ego_y, ego_z, heading, speed, fpa, pitch, roll, alive
 
@@ -81,9 +78,7 @@ class _ReferenceHeuristic:
         world_up = jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32)
         right0 = jnp.cross(world_up, forward)
         norm = jnp.linalg.norm(right0, axis=1, keepdims=True)
-        fallback = jnp.broadcast_to(
-            jnp.array([1.0, 0.0, 0.0], dtype=jnp.float32), forward.shape
-        )
+        fallback = jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0], dtype=jnp.float32), forward.shape)
         right0 = jnp.where(norm > 1e-6, right0 / jnp.maximum(norm, 1e-6), fallback)
         up0 = jnp.cross(forward, right0)
         right = cr[:, None] * right0 - sr[:, None] * up0
@@ -223,9 +218,7 @@ class _ReferenceHeuristic:
             dx = x[:, None] - x[target][None, :]
             dy = y[:, None] - y[target][None, :]
             dxy = jnp.sqrt(dx * dx + dy * dy)
-            proximity = jnp.clip(
-                1.0 - dxy / jnp.maximum(self.deconflict_radius_km, 1e-6), 0.0, 1.0
-            )
+            proximity = jnp.clip(1.0 - dxy / jnp.maximum(self.deconflict_radius_km, 1e-6), 0.0, 1.0)
             tie = jnp.where(observer < target[None, :], 1.0, -1.0)
             higher = jnp.where(
                 z[:, None] > z[target][None, :],
@@ -264,15 +257,12 @@ class _ReferenceHeuristic:
         altitude = (1.0 - altitude_blend) * altitude + altitude_blend * 0.5 * z_max
 
         heading_norm = heading / jnp.pi
-        speed_norm = 2.0 * jnp.clip(
-            (speed - env.v_min) / jnp.maximum(env.v_max - env.v_min, 1e-6), 0.0, 1.0
-        ) - 1.0
-        altitude_norm = 2.0 * jnp.clip(
-            altitude / jnp.maximum(z_max, 1e-6), 0.0, 1.0
-        ) - 1.0
-        action = jnp.stack([heading_norm, speed_norm, altitude_norm], axis=1).astype(
-            jnp.float32
+        speed_norm = (
+            2.0 * jnp.clip((speed - env.v_min) / jnp.maximum(env.v_max - env.v_min, 1e-6), 0.0, 1.0)
+            - 1.0
         )
+        altitude_norm = 2.0 * jnp.clip(altitude / jnp.maximum(z_max, 1e-6), 0.0, 1.0) - 1.0
+        action = jnp.stack([heading_norm, speed_norm, altitude_norm], axis=1).astype(jnp.float32)
         return jnp.where(alive[:, None], action, 0.0)
 
     def _augment_fire(
@@ -335,9 +325,7 @@ class WVRHeuristicPolicy(_ReferenceHeuristic):
             1.0,
         )
         n_scale = jnp.sqrt(4.0 / jnp.maximum(float(observation.shape[0]), 4.0))
-        heading = _wrap_pi(
-            los + side * jnp.deg2rad(25.0) * n_scale * bracket_weight
-        )
+        heading = _wrap_pi(los + side * jnp.deg2rad(25.0) * n_scale * bracket_weight)
         *_, alive = self._ego(observation)
         action = self._finalize_flight(
             heading,
@@ -375,9 +363,7 @@ class BVRHeuristicPolicy(_ReferenceHeuristic):
         crank = _wrap_pi(los + side * jnp.deg2rad(38.0))
         drag_heading = _wrap_pi(los + jnp.pi + side * jnp.deg2rad(12.0))
         heading = jnp.where(commit, los, jnp.where(drag, drag_heading, crank))
-        speed = jnp.where(commit, 335.0, jnp.where(drag, 440.0, 360.0)).astype(
-            jnp.float32
-        )
+        speed = jnp.where(commit, 335.0, jnp.where(drag, 440.0, 360.0)).astype(jnp.float32)
         altitude = jnp.where(
             drag,
             jnp.clip(ego_z - 2.0, 2.0, 0.70 * z_max),
@@ -387,9 +373,7 @@ class BVRHeuristicPolicy(_ReferenceHeuristic):
             observation, heading, speed, altitude, ego_z
         )
         *_, alive = self._ego(observation)
-        flight = self._finalize_flight(
-            heading, speed, altitude, ego_x, ego_y, ego_z, alive
-        )
+        flight = self._finalize_flight(heading, speed, altitude, ego_x, ego_y, ego_z, alive)
         return (
             self._augment_fire(flight, observation, action_mask, step, assigned),
             policy_state,
@@ -424,9 +408,7 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
         flag_x, flag_y, flag_z = self._flag_center(observation)
         heading = _wrap_pi(jnp.arctan2(flag_y - ego_y, flag_x - ego_x))
         speed = jnp.full_like(heading, 360.0)
-        heading, speed, altitude = self._missile_defense(
-            observation, heading, speed, flag_z, ego_z
-        )
+        heading, speed, altitude = self._missile_defense(observation, heading, speed, flag_z, ego_z)
         *_, alive = self._ego(observation)
         flight = self._finalize_flight(
             heading, speed, altitude, ego_x, ego_y, ego_z, alive
@@ -448,9 +430,7 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
             selected_threat = jnp.full((n,), jnp.inf, dtype=jnp.float32)
             has_enemy = jnp.zeros((n,), dtype=jnp.bool_)
         else:
-            threat_distance = jnp.sqrt(
-                (ex - flag_x[:, None]) ** 2 + (ey - flag_y[:, None]) ** 2
-            )
+            threat_distance = jnp.sqrt((ex - flag_x[:, None]) ** 2 + (ey - flag_y[:, None]) ** 2)
             valid = mask > 0.5
             threat_score = jnp.where(valid, threat_distance, jnp.inf)
             order = jnp.argsort(threat_score, axis=1, stable=True)
@@ -486,9 +466,7 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
             observation, heading, speed, target_z, ego_z
         )
         *_, alive = self._ego(observation)
-        flight = self._finalize_flight(
-            heading, speed, target_z, ego_x, ego_y, ego_z, alive
-        )
+        flight = self._finalize_flight(heading, speed, target_z, ego_x, ego_y, ego_z, alive)
         assigned = self._assigned_enemy(*enemy_data)
         return (
             self._augment_fire(flight, observation, action_mask, step, assigned),
