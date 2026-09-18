@@ -13,14 +13,14 @@ The task families intentionally remain separate classes because their observatio
 
 ## Environment overview
 
-| Environment | Class | Core task | Action space | MAPX scripted opponent / baseline | Representative built-ins |
+| Environment | Class | Core task | Action space | AeroJAX reference policy | Representative built-ins |
 | --- | --- | --- | --- | --- | --- |
-| WVR | `AeroJAXWVR` | Close-range dogfight with cone-based sensing and direct lock-on damage | 3 continuous flight controls | `WVRHeuristicEnemyAeroJAXWrapper`: pursuit + flanking | `wvr_8_vs_8` … `wvr_128_vs_128` |
-| BVR | `AeroJAXBVR` | Radar-track combat with explicit missiles | `[aileron, elevator, throttle, fire]` | `BVRHeuristicEnemyAeroJAXWrapper`: pursuit + flanking + disciplined missile firing | `bvr_8_vs_8` … `bvr_128_vs_128` |
-| BVR CTF | `AeroJAXBVRCaptureFlag` | Cooperative attackers penetrate and hold the defended flag zone | `[aileron, elevator, throttle, fire]` | `CTFHeuristicEnemyAeroJAXWrapper`: flag-leashed defensive interceptors | `bvr_ctf_8_vs_8` … `bvr_ctf_128_vs_128` |
-| Waypoint | `AeroJAXWaypoint` | One team cooperatively completes checkpoints | 3 continuous flight controls | No adversarial opponent; MAPX uses `WaypointAeroJAXWrapper` | `waypoint_8_agent` … `waypoint_128_agent` |
+| WVR | `AeroJAXWVR` | Close-range dogfight with cone-based sensing and direct lock-on damage | 3 continuous flight controls | `WVRHeuristicPolicy`: bracket + pursuit | `wvr_8_vs_8` … `wvr_128_vs_128` |
+| BVR | `AeroJAXBVR` | Radar-track combat with explicit missiles | `[aileron, elevator, throttle, fire]` | `BVRHeuristicPolicy`: commit/crank/drag + missile defense + disciplined fire | `bvr_8_vs_8` … `bvr_128_vs_128` |
+| BVR CTF | `AeroJAXBVRCaptureFlag` | Cooperative attackers penetrate and hold the defended flag zone | `[aileron, elevator, throttle, fire]` | `CTFHeuristicPolicy`: objective attacker / screened defender | `bvr_ctf_8_vs_8` … `bvr_ctf_128_vs_128` |
+| Waypoint | `AeroJAXWaypoint` | One team cooperatively completes checkpoints | 3 continuous flight controls | No adversarial reference policy | `waypoint_8_agent` … `waypoint_128_agent` |
 
-> **Heuristic-controller location.** AeroJAX owns the environment dynamics and includes a separate high-level heuristic aircraft model for scripted controllers. The benchmark opponent tactics used in training/evaluation currently live in the MAPX integration at `mapx/wrappers/aerojax.py`.
+> **Standalone benchmark ownership.** AeroJAX owns the complete benchmark definition: environment dynamics, observations, rewards, terminal semantics, high-level scripted aircraft controller, and canonical observation-limited reference policies. MAPX is an optional training integration, not a runtime or reproducibility dependency.
 
 > **GIFs are illustrative rollouts, not benchmark scores.** They are included to make the task geometry and scripted behavior easy to understand at a glance.
 
@@ -38,11 +38,9 @@ The task families intentionally remain separate classes because their observatio
 - Close-range contact, collisions, boundaries, and optional obstacle maps are handled directly in the environment.
 - The canonical benchmark reward is a **sparse common-payoff team signal**: discrete attrition events and the terminal outcome dominate, while dense detection/damage/progress shaping is disabled by default.
 
-### Scripted opponent
+### Reference heuristic
 
-**MAPX wrapper:** `WVRHeuristicEnemyAeroJAXWrapper`
-
-The heuristic team is deliberately more structured than a straight-line chaser:
+`WVRHeuristicPolicy` is bundled directly with AeroJAX. The heuristic team is deliberately more structured than a straight-line chaser:
 
 - **Pursuers** aggressively turn toward the nearest known enemy at higher speed.
 - **Flankers** maneuver on a wider oscillating arc around the enemy centroid.
@@ -66,14 +64,13 @@ This produces a maneuvering opponent that forces the learned team to solve both 
 - Radar tracks have memory and quality, so launch opportunities depend on the information state available to the shooter.
 - Missiles are explicit fixed-slot simulation objects with guidance, seeker, fuse, lifetime/energy, and hit/miss logic.
 - The fire action is a **request**; the environment gates invalid launches using track quality, range, target availability, and remaining ammunition.
-- When neither surviving side has usable missiles left, or at the episode horizon, BVR adjudicates the engagement from surviving force strength so a clearly losing side cannot force an artificial draw by disengaging forever.
+- Missile launches have a physical per-aircraft cooldown (2.5 seconds by default), exposed through the fire action mask, so neither learned nor scripted policies can dump a magazine unrealistically.
+- BVR uses the same victory definition as WVR: eliminating the opposing team while retaining at least one survivor. Timeout or complete missile exhaustion may terminate an episode for efficiency, but if both teams still have survivors the result is a draw; partial success is represented by the attrition reward.
 - The default benchmark reward is sparse and shared within each team: attrition events plus the terminal outcome, with missile-fire/miss and other dense shaping terms disabled unless explicitly enabled.
 
-### Scripted opponent
+### Reference heuristic
 
-**MAPX wrapper:** `BVRHeuristicEnemyAeroJAXWrapper`
-
-The BVR heuristic reuses the WVR pursue/flank maneuver split and adds a disciplined missile policy:
+`BVRHeuristicPolicy` is bundled directly with AeroJAX. It uses commit/crank/drag engagement phases, local inbound-missile defense, and disciplined missile firing:
 
 - launches inside a practical fraction of the environment's hard launch envelope,
 - prefers good nose-on/aspect opportunities,
@@ -103,17 +100,15 @@ Capture is intentionally a **team objective**, not a one-aircraft flag rush.
 - The quorum must hold the zone continuously for `capture_hold_time`.
 - Leaving the zone or dropping below quorum resets capture progress.
 - The flag is anchored to the defenders' side of each mirrored map variant.
-- Defenders win by preventing capture until all attackers are eliminated or the time limit is reached.
+- Defenders win when capture becomes impossible because fewer live attackers remain than the required quorum, or when the time limit expires without capture.
 
 The observation includes role information, flag-relative geometry, and normalized capture progress so both attacker and defender policies can use one shared observation schema.
 
 The default reward is a sparse common-payoff objective: combat attrition is a relatively small team event, while capture/prevention supplies the dominant terminal signal.
 
-### Scripted defender
+### Reference heuristic
 
-**MAPX wrapper:** `CTFHeuristicEnemyAeroJAXWrapper`
-
-The heuristic opponent is designed specifically as a **defender**, rather than reusing a generic BVR chase policy:
+`CTFHeuristicPolicy` is bundled directly with AeroJAX and is role-aware: team 0 follows an objective-focused attacker policy while team 1 uses a dedicated defensive screen:
 
 - defenders stay leashed to the flag instead of pursuing attackers indefinitely,
 - they prioritize attackers threatening the defended zone,
@@ -142,11 +137,9 @@ Each sampled waypoint is a team checkpoint:
 
 This makes Waypoint useful for cooperative navigation, scalable team coordination, curriculum experiments, and control research without an adversarial team.
 
-### MAPX baseline
+### Standalone use
 
-**Wrapper:** `WaypointAeroJAXWrapper`
-
-There is no heuristic enemy because the task contains no opponent team. The wrapper is a thin Jumanji-compatible adapter. The GIF below uses a small scripted waypoint-following controller purely to visualize the environment.
+There is no heuristic enemy because the task contains no opponent team. The GIF below uses a small scripted waypoint-following controller purely to visualize the environment.
 
 ### Representative rollout
 
@@ -270,19 +263,58 @@ python generate_readme_gifs.py
 
 ## Quick start
 
+The low-level environment remains policy-neutral and accepts actions for every aircraft:
+
 ```python
 import jax
 import jax.numpy as jnp
 from aerojax import make_scenario
 
 env = make_scenario("wvr_8_vs_8")
-
 key = jax.random.PRNGKey(0)
 obs, state = env.reset(key)
 
 actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
 obs, state, reward, dones, episode_done = env.step(state, actions, key)
 ```
+
+For framework-independent learner-vs-reference-heuristic training, expose only one team:
+
+```python
+from aerojax import make_scenario, with_heuristic_opponent
+
+env = with_heuristic_opponent(make_scenario("bvr_8_vs_8"), learner_team=0)
+obs, state = env.reset(key)              # obs contains only team 0
+mask = env.action_availability(state)
+obs, state, reward, dones, done = env.step(state, learner_actions, key)
+```
+
+The wrapper itself is pure JAX and keeps the complete all-agent observation in
+`state.observation` for external CTDE adapters while the decentralized actor receives
+only its learner-team observation.
+
+A complete heuristic-vs-heuristic match requires no training framework:
+
+```python
+from aerojax import make_heuristic_match, make_scenario
+
+match = make_heuristic_match(make_scenario("bvr_8_vs_8"))
+final_state, trajectory = jax.jit(match.rollout)(key)
+
+# Batch independent matches with ordinary JAX transforms.
+keys = jax.random.split(key, 64)
+final_states, trajectories = jax.jit(jax.vmap(match.rollout))(keys)
+```
+
+### Policy interface and future self-play
+
+`PolicyMatch` accepts any JAX-native team policy implementing the `TeamPolicy`
+protocol. Trainable parameters and recurrent state are explicit PyTrees rather than
+hidden mutable object state. Policy parameters are runtime arguments to
+`PolicyMatch.reset`, `step`, and `rollout`, so a future league manager can select
+historical/self-play parameter sets without changing AeroJAX. League orchestration,
+checkpoint pools, opponent sampling, and ratings intentionally remain training-framework
+concerns.
 
 ## Custom scenarios
 
@@ -307,10 +339,15 @@ env = builder.make(limit_z=25.0, max_episode_length=800)
 - `aerojax.ScenarioBuilder`
 - `aerojax.make_scenario(name, **kwargs)`
 - `aerojax.list_scenarios()`
+- `aerojax.PolicyMatch`
+- `aerojax.OpponentEnv`
+- `aerojax.make_heuristic_policy(env, team_id)`
+- `aerojax.make_heuristic_match(env)`
+- `aerojax.with_heuristic_opponent(env, learner_team=0)`
 
 ## Testing
 
-The test suite covers reset/step behavior, aircraft physics, WVR combat geometry and rewards, BVR radar/tracking/missile logic, CTF objective behavior, Waypoint cooperation, scenario construction, JIT/vectorization invariants, behavioral oracles, reward scaling, and small-N dense test oracles against the tiled production paths.
+The test suite covers reset/step behavior, aircraft physics, WVR combat geometry and rewards, BVR radar/tracking/missile logic, CTF objective behavior, Waypoint cooperation, scenario construction, JIT/vectorization invariants, native policy composition, heuristic-vs-heuristic rollout, reward scaling, and small-N dense test oracles against the tiled production paths.
 
 ```bash
 pytest
