@@ -327,6 +327,12 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         bvr_state, hit_by_missile, miss_by_owner = self._step_missiles(
             bvr_state, pre_missile_agent_states, agent_states_before_motion
         )
+        bvr_state = {
+            **bvr_state,
+            "missile_launch_cooldown_steps": jnp.maximum(
+                bvr_state["missile_launch_cooldown_steps"] - 1, 0
+            ),
+        }
         alive = alive * (1 - hit_by_missile.astype(jnp.float32))
         health = jnp.where(hit_by_missile, 0.0, agent_states["health"]) * alive
         alive_team0 = jnp.sum(alive * (teams == 0))
@@ -361,9 +367,9 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             "episode_length": map_state["episode_length"] + 1,
         }
 
-        team0_eliminated = alive_team0 == 0
+        capture_impossible = alive_team0 < self.capture_quorum
         time_limit_reached = map_state["episode_length"] >= self.max_episode_length
-        defender_win = (~flag_captured) & (team0_eliminated | time_limit_reached)
+        defender_win = (~flag_captured) & (capture_impossible | time_limit_reached)
         episode_done = flag_captured | defender_win
 
         # Sparse common-payoff CTF reward. Combat attrition is a small team event;
@@ -479,6 +485,18 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         obs = self._build_observations(next_states, obs_key)
         dones = (1 - alive).astype(jnp.bool_)
         return obs, next_states, reward, dones, episode_done
+
+    def team_won(self, states: tuple[dict, ...], team_id: int) -> jax.Array:
+        """Return the asymmetric task outcome for attackers or defenders."""
+        if team_id not in (0, 1):
+            raise ValueError("team_id must be 0 or 1")
+        captured = self.flag_captured(states)
+        if team_id == 0:
+            return captured
+        alive_team0 = jnp.sum(states[0]["alive"] * (self._per_agent_team == 0))
+        capture_impossible = alive_team0 < self.capture_quorum
+        timed_out = states[1]["episode_length"] >= self.max_episode_length
+        return (~captured) & (capture_impossible | timed_out)
 
     def _build_observations(
         self,
