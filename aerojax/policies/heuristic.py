@@ -443,19 +443,24 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
         n = observation.shape[0]
         rows = jnp.arange(n)
 
-        threat_distance = jnp.sqrt(
-            (ex - flag_x[:, None]) ** 2 + (ey - flag_y[:, None]) ** 2
-        )
-        valid = mask > 0.5
-        threat_score = jnp.where(valid, threat_distance, jnp.inf)
-        order = jnp.argsort(threat_score, axis=1, stable=True)
-        count = jnp.sum(valid, axis=1).astype(jnp.int32)
-        width = min(4, ex.shape[1])
-        task_width = jnp.minimum(jnp.maximum(count, 1), max(width, 1))
-        idx = order[rows, jnp.mod(rows, task_width)]
-        tx, ty, tz = ex[rows, idx], ey[rows, idx], ez[rows, idx]
-        selected_threat = threat_score[rows, idx]
-        has_enemy = count > 0
+        if ex.shape[1] == 0:
+            tx, ty, tz = ego_x, ego_y, ego_z
+            selected_threat = jnp.full((n,), jnp.inf, dtype=jnp.float32)
+            has_enemy = jnp.zeros((n,), dtype=jnp.bool_)
+        else:
+            threat_distance = jnp.sqrt(
+                (ex - flag_x[:, None]) ** 2 + (ey - flag_y[:, None]) ** 2
+            )
+            valid = mask > 0.5
+            threat_score = jnp.where(valid, threat_distance, jnp.inf)
+            order = jnp.argsort(threat_score, axis=1, stable=True)
+            count = jnp.sum(valid, axis=1).astype(jnp.int32)
+            width = min(4, ex.shape[1])
+            task_width = jnp.minimum(jnp.maximum(count, 1), width)
+            idx = order[rows, jnp.mod(rows, task_width)]
+            tx, ty, tz = ex[rows, idx], ey[rows, idx], ez[rows, idx]
+            selected_threat = threat_score[rows, idx]
+            has_enemy = count > 0
 
         lim_x, lim_y, z_max = self.env.limits
         slot = (rows.astype(jnp.float32) + 0.5) / jnp.maximum(float(n), 1.0) - 0.5
