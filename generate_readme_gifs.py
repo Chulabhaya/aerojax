@@ -1,7 +1,7 @@
 """Regenerate README demo GIFs with lightweight illustrative scripted controllers.
 
-These controllers exist only to produce documentation visuals; MAPX owns the benchmark
-heuristic opponents used for training and evaluation.
+These visualization-only controllers are intentionally separate from the canonical
+observation-limited reference policies shipped in :mod:`aerojax.policies`.
 """
 
 import io
