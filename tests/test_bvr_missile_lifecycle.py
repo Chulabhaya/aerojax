@@ -260,7 +260,6 @@ def test_action_availability_closes_the_fire_slot_exactly_when_a_launch_is_impos
     assert not bool(jnp.any(env.action_availability((agent_state, map_state, cold))[:, fire_slot]))
 
 
-
 def test_launch_cooldown_blocks_spam_and_reopens_fire_mask(key):
     """A launch closes fire for the configured physical interval, then reopens it."""
     env = make_bvr_env(missiles_per_agent=2, missile_launch_cooldown=0.2)
@@ -278,7 +277,6 @@ def test_launch_cooldown_blocks_spam_and_reopens_fire_mask(key):
     _, state2, _, _, _ = env.step(state1, hold, jax.random.PRNGKey(42))
     assert int(state2[2]["missile_launch_cooldown_steps"][0]) == 0
     assert bool(env.action_availability(state2)[0, fire_slot])
-
 
 
 def test_masked_fire_slot_marks_requests_the_environment_would_discard(key):
