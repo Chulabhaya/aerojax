@@ -169,6 +169,41 @@ class PolicyMatch:
             episode_done=episode_done,
         )
 
+    def run(
+        self,
+        key: jax.Array,
+        team0_params: Any = (),
+        team1_params: Any = (),
+    ) -> MatchState:
+        """Run one match without materializing a full trajectory.
+
+        Use this for batched evaluation and heuristic-vs-heuristic simulation where
+        only the terminal state/outcome is needed. A fixed-count ``lax.fori_loop``
+        preserves static compilation while an absorbing ``lax.cond`` stops environment
+        and policy work after termination.
+        """
+        reset_key, loop_key = jax.random.split(key)
+        initial_state = self.reset(reset_key, team0_params, team1_params)
+
+        def body(step_index: jax.Array, carry: tuple[MatchState, jax.Array]):
+            state, finished = carry
+            step_key = jax.random.fold_in(loop_key, step_index)
+
+            def active(_: None):
+                next_state, transition = self.step(
+                    state, step_key, team0_params, team1_params
+                )
+                return next_state, transition.episode_done
+
+            return jax.lax.cond(finished, lambda _: carry, active, operand=None)
+
+        final_state, _ = jax.lax.fori_loop(
+            0,
+            self.env.max_episode_length,
+            body,
+            (initial_state, jnp.asarray(False)),
+        )
+        return final_state
     def rollout(
         self,
         key: jax.Array,
