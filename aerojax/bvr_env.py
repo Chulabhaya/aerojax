@@ -315,9 +315,10 @@ class AeroJAXBVR(AeroJAXBase):
         """Allocate shooters across the four nearest launch-valid finite tracks."""
         valid, dist_sq, safe_ids = self._target_validity(agent_states, bvr_state)
         masked = jnp.where(valid, dist_sq, jnp.inf)
-        order = jnp.argsort(masked, axis=1, stable=True)
+        candidate_width = min(4, self.max_radar_tracks)
+        order = stable_smallest_k_indices(masked, candidate_width)
         valid_count = jnp.sum(valid, axis=1).astype(jnp.int32)
-        task_width = jnp.minimum(jnp.maximum(valid_count, 1), 4)
+        task_width = jnp.minimum(jnp.maximum(valid_count, 1), candidate_width)
         shooter_rank = jnp.mod(self._within_team_rank, task_width)
         slot = order[self._agent_indices, shooter_rank]
         target = safe_ids[self._agent_indices, slot]
