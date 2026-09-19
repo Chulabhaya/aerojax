@@ -8,6 +8,8 @@ remaining attacker roster can no longer satisfy the capture quorum.
 
 from __future__ import annotations
 
+import math
+
 import jax
 import jax.numpy as jnp
 
@@ -122,7 +124,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             self.capture_quorum_max,
             max(
                 minimum_quorum,
-                int(jnp.ceil(self.n_agents_team0 * self.capture_quorum_fraction)),
+                math.ceil(self.n_agents_team0 * self.capture_quorum_fraction),
             ),
         )
         self.capture_hold_time = float(capture_hold_time)
