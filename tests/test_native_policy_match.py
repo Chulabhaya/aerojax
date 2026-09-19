@@ -61,6 +61,17 @@ def test_heuristic_match_reset_step_and_rollout_are_jittable():
     assert trajectory.reward.shape == (env.max_episode_length, 4)
 
 
+def test_heuristic_match_run_is_jittable_without_trajectory_materialization():
+    env = _wvr(max_episode_length=3)
+    match = make_heuristic_match(env)
+
+    final_state = jax.jit(match.run)(jax.random.PRNGKey(10))
+    jax.block_until_ready(final_state.observation)
+
+    assert final_state.observation.shape == (4, env.observation_space.shape[0])
+    assert final_state.step <= env.max_episode_length
+
+
 def test_heuristic_match_can_be_vmapped_across_episodes():
     env = _wvr(max_episode_length=3)
     match = make_heuristic_match(env)
