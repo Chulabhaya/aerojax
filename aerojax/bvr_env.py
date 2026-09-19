@@ -606,8 +606,7 @@ class AeroJAXBVR(AeroJAXBase):
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
         bvr_state = self._empty_bvr_state()
         state = (agent_state, map_state, bvr_state)
-        obs_key = jax.random.split(key, self.n_agents)
-        obs = self._build_observations(state, obs_key)
+        obs = self._build_observations(state)
         return obs, state
 
     def step(self, states: tuple[dict, dict, dict], actions: jax.Array | int, key: jax.Array):
@@ -812,8 +811,7 @@ class AeroJAXBVR(AeroJAXBase):
             "n": agent_states["n"],
         }
         next_states = (agent_states, map_state, bvr_state)
-        obs_key = jax.random.split(key, num_agents)
-        obs = self._build_observations(next_states, obs_key)
+        obs = self._build_observations(next_states)
         dones = (1 - alive).astype(jnp.bool_)
         episode_done = (alive_team0 == 0) & (alive_team1 == 0)
         if self.episode_ends_one_team_dead:
@@ -969,10 +967,8 @@ class AeroJAXBVR(AeroJAXBase):
     def _build_observations(
         self,
         states: tuple[dict, dict, dict],
-        obs_keys: jax.Array,
     ) -> jax.Array:
         """Build bounded local BVR observations from finite radar/datalink files."""
-        del obs_keys
         agent_states, map_state, bvr_state = states
         k = max(self.local_aircraft_capacity, 1)
         track_ids = bvr_state["radar_track_ids"]
@@ -1076,9 +1072,8 @@ class AeroJAXBVR(AeroJAXBase):
         self, states: tuple[dict, dict, dict], has_detected, took_damage, rng, agent_id
     ):
         """Return one agent observation from the finite joint BVR builder."""
-        del has_detected, took_damage
-        keys = jax.random.split(rng, self.n_agents)
-        return AeroJAXBVR._build_observations(self, states, keys)[agent_id]
+        del has_detected, took_damage, rng
+        return AeroJAXBVR._build_observations(self, states)[agent_id]
 
     def get_render_data(self, states: tuple[dict, dict, dict]):
         """Return aircraft render metadata plus active missile positions."""
