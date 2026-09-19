@@ -336,11 +336,19 @@ class _ReferenceHeuristic:
         action_mask: jax.Array,
         step: jax.Array,
         assigned: tuple[jax.Array, ...],
+        context: _ObservationContext | None = None,
     ) -> jax.Array:
         if self.action_dim < 4:
             return flight
 
-        ego_x, ego_y, ego_z, heading, speed, fpa, *_ = self._ego(obs)
+        if context is None:
+            context = self._decode_observation(obs)
+        ego_x = context.ego_x
+        ego_y = context.ego_y
+        ego_z = context.ego_z
+        heading = context.heading
+        speed = context.speed
+        fpa = context.fpa
         target_x, target_y, target_z, target_range, has_target = assigned
         tx, ty, tz = target_x - ego_x, target_y - ego_y, target_z - ego_z
 
@@ -371,7 +379,8 @@ class WVRHeuristicPolicy(_ReferenceHeuristic):
 
     def act(self, params, policy_state, observation, action_mask, done, step, key):
         del params, action_mask, done, step, key
-        enemy_data = self._enemies_from_obs(observation)
+        context = self._decode_observation(observation)
+        enemy_data = self._enemy_data(context)
         ego_x, ego_y, ego_z, *_ = enemy_data
         tx, ty, tz, target_range, has_enemy = self._assigned_enemy(*enemy_data)
         lim_x, lim_y, z_max = self.env.limits
@@ -390,7 +399,6 @@ class WVRHeuristicPolicy(_ReferenceHeuristic):
         )
         n_scale = jnp.sqrt(4.0 / jnp.maximum(float(observation.shape[0]), 4.0))
         heading = _wrap_pi(los + side * jnp.deg2rad(25.0) * n_scale * bracket_weight)
-        *_, alive = self._ego(observation)
         action = self._finalize_flight(
             heading,
             jnp.full_like(heading, 290.0),
@@ -398,7 +406,8 @@ class WVRHeuristicPolicy(_ReferenceHeuristic):
             ego_x,
             ego_y,
             ego_z,
-            alive,
+            context.alive,
+            self._local_deconfliction_bias(context),
         )
         return action, policy_state
 
@@ -408,7 +417,8 @@ class BVRHeuristicPolicy(_ReferenceHeuristic):
 
     def act(self, params, policy_state, observation, action_mask, done, step, key):
         del params, done, key
-        enemy_data = self._enemies_from_obs(observation)
+        context = self._decode_observation(observation)
+        enemy_data = self._enemy_data(context)
         ego_x, ego_y, ego_z, *_ = enemy_data
         assigned = self._assigned_enemy(*enemy_data)
         tx, ty, tz, target_range, has_enemy = assigned
@@ -436,10 +446,20 @@ class BVRHeuristicPolicy(_ReferenceHeuristic):
         heading, speed, altitude = self._missile_defense(
             observation, heading, speed, altitude, ego_z
         )
-        *_, alive = self._ego(observation)
-        flight = self._finalize_flight(heading, speed, altitude, ego_x, ego_y, ego_z, alive)
+        flight = self._finalize_flight(
+            heading,
+            speed,
+            altitude,
+            ego_x,
+            ego_y,
+            ego_z,
+            context.alive,
+            self._local_deconfliction_bias(context),
+        )
         return (
-            self._augment_fire(flight, observation, action_mask, step, assigned),
+            self._augment_fire(
+                flight, observation, action_mask, step, assigned, context=context
+            ),
             policy_state,
         )
 
@@ -447,7 +467,9 @@ class BVRHeuristicPolicy(_ReferenceHeuristic):
 class CTFHeuristicPolicy(BVRHeuristicPolicy):
     """Role-aware CTF reference policy: team 0 attacks; team 1 defends."""
 
-    def _flag_center(self, obs: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    def _flag_center(
+        self, obs: jax.Array, context: _ObservationContext
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
         start = (
             self.env.obs_var_shared_count
             + self.env.obs_var_ego_count
@@ -455,35 +477,45 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
             + self.env.obs_var_inbound_missile_count
         )
         ctf = obs[:, start : start + self.env.obs_var_ctf_ego_count]
-        ego_x, ego_y, ego_z, *_ = self._ego(obs)
-        forward, right, up = self._basis(obs)
         bx = ctf[:, 2] * self.env.limits[0]
         by = ctf[:, 3] * self.env.limits[1]
         bz = ctf[:, 4] * self.env.limits[2]
-        dx = bx * forward[:, 0] + by * right[:, 0] + bz * up[:, 0]
-        dy = bx * forward[:, 1] + by * right[:, 1] + bz * up[:, 1]
-        dz = bx * forward[:, 2] + by * right[:, 2] + bz * up[:, 2]
-        return ego_x + dx, ego_y + dy, ego_z + dz
+        dx = bx * context.forward[:, 0] + by * context.right[:, 0] + bz * context.up[:, 0]
+        dy = bx * context.forward[:, 1] + by * context.right[:, 1] + bz * context.up[:, 1]
+        dz = bx * context.forward[:, 2] + by * context.right[:, 2] + bz * context.up[:, 2]
+        return context.ego_x + dx, context.ego_y + dy, context.ego_z + dz
 
     def _attacker(self, policy_state, observation, action_mask, step):
-        enemy_data = self._enemies_from_obs(observation)
+        context = self._decode_observation(observation)
+        enemy_data = self._enemy_data(context)
         ego_x, ego_y, ego_z, *_ = enemy_data
         assigned = self._assigned_enemy(*enemy_data)
-        flag_x, flag_y, flag_z = self._flag_center(observation)
+        flag_x, flag_y, flag_z = self._flag_center(observation, context)
         heading = _wrap_pi(jnp.arctan2(flag_y - ego_y, flag_x - ego_x))
         speed = jnp.full_like(heading, 360.0)
         heading, speed, altitude = self._missile_defense(observation, heading, speed, flag_z, ego_z)
-        *_, alive = self._ego(observation)
-        flight = self._finalize_flight(heading, speed, altitude, ego_x, ego_y, ego_z, alive)
+        flight = self._finalize_flight(
+            heading,
+            speed,
+            altitude,
+            ego_x,
+            ego_y,
+            ego_z,
+            context.alive,
+            self._local_deconfliction_bias(context),
+        )
         return (
-            self._augment_fire(flight, observation, action_mask, step, assigned),
+            self._augment_fire(
+                flight, observation, action_mask, step, assigned, context=context
+            ),
             policy_state,
         )
 
     def _defender(self, policy_state, observation, action_mask, step):
-        enemy_data = self._enemies_from_obs(observation)
+        context = self._decode_observation(observation)
+        enemy_data = self._enemy_data(context)
         ego_x, ego_y, ego_z, ex, ey, ez, mask = enemy_data
-        flag_x, flag_y, flag_z = self._flag_center(observation)
+        flag_x, flag_y, flag_z = self._flag_center(observation, context)
         n = observation.shape[0]
         rows = jnp.arange(n)
 
@@ -527,11 +559,21 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
         heading, speed, target_z = self._missile_defense(
             observation, heading, speed, target_z, ego_z
         )
-        *_, alive = self._ego(observation)
-        flight = self._finalize_flight(heading, speed, target_z, ego_x, ego_y, ego_z, alive)
+        flight = self._finalize_flight(
+            heading,
+            speed,
+            target_z,
+            ego_x,
+            ego_y,
+            ego_z,
+            context.alive,
+            self._local_deconfliction_bias(context),
+        )
         assigned = self._assigned_enemy(*enemy_data)
         return (
-            self._augment_fire(flight, observation, action_mask, step, assigned),
+            self._augment_fire(
+                flight, observation, action_mask, step, assigned, context=context
+            ),
             policy_state,
         )
 
