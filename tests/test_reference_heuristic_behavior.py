@@ -59,6 +59,8 @@ def test_wvr_reference_policy_brackets_visible_distant_target():
         n_agents=2,
         per_agent_team=_teams(),
         maps="empty",
+        limit_x=100.0,
+        limit_y=100.0,
         use_stochastic_obs=False,
         use_stochastic_comm=False,
     )
@@ -85,6 +87,8 @@ def test_bvr_reference_policy_commit_crank_and_fire_discipline():
         n_agents=2,
         per_agent_team=_teams(),
         maps="empty",
+        limit_x=100.0,
+        limit_y=100.0,
         use_stochastic_obs=False,
         use_stochastic_comm=False,
         missile_launch_max_range=70.0,
@@ -128,6 +132,8 @@ def test_bvr_reference_policy_never_fires_through_closed_action_mask():
         n_agents=2,
         per_agent_team=_teams(),
         maps="empty",
+        limit_x=100.0,
+        limit_y=100.0,
         use_stochastic_obs=False,
         use_stochastic_comm=False,
     )
