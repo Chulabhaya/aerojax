@@ -6,8 +6,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from aerojax import AeroJAXBVR, AeroJAXWVR, make_scenario
-from aerojax.policies import BVRHeuristicPolicy, WVRHeuristicPolicy
+from aerojax import AeroJAXBVR, AeroJAXBVRCaptureFlag, AeroJAXWVR, make_scenario
+from aerojax.policies import BVRHeuristicPolicy, CTFHeuristicPolicy, WVRHeuristicPolicy
 
 
 def _teams() -> jax.Array:
@@ -248,3 +248,81 @@ def test_bvr_128v128_reference_policy_jits_with_fixed_local_width():
     assert env.max_agent_in_vec_obs == 9
     assert action.shape == (128, 4)
     assert np.isfinite(np.asarray(action)).all()
+
+
+def test_bvr_reference_policy_uses_local_inbound_missile_cue():
+    """A close observed inbound missile overrides ordinary commit/crank steering."""
+    env = AeroJAXBVR(
+        n_agents=2,
+        per_agent_team=_teams(),
+        maps="empty",
+        limit_x=100.0,
+        limit_y=100.0,
+        use_stochastic_obs=False,
+        use_stochastic_comm=False,
+        missile_launch_max_range=70.0,
+    )
+    policy = BVRHeuristicPolicy(env, team_id=0)
+    obs = _neutral_observation(env, target_range=60.0)
+
+    inbound_start = (
+        env.max_agent_in_vec_obs * (8 + env._num_agent_types)
+        + env.obs_var_ego_count
+        + env.obs_var_bvr_ego_count
+    )
+    obs = obs.at[0, inbound_start].set(1.0)
+    obs = obs.at[0, inbound_start + 1].set(10.0 / env.limits[0])
+    mask = jnp.ones((1, env.action_dim), dtype=jnp.bool_)
+
+    action, _ = policy.act(
+        (),
+        (),
+        obs,
+        mask,
+        jnp.zeros((1,), dtype=jnp.bool_),
+        jnp.int32(0),
+        jax.random.PRNGKey(20),
+    )
+    heading, speed = _decode_flight(env, action)
+    np.testing.assert_allclose(heading[0], 0.5 * np.pi, atol=3e-3)
+    np.testing.assert_allclose(speed[0], min(env.v_max * 0.94, 450.0), atol=3e-3)
+
+
+def test_ctf_reference_policy_has_distinct_attacker_and_defender_roles():
+    """Native CTF reference policies expose objective-specific behavior for both teams."""
+    env = AeroJAXBVRCaptureFlag(
+        n_agents=4,
+        per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32),
+        maps="empty",
+        use_stochastic_obs=False,
+        use_stochastic_comm=False,
+        max_episode_length=20,
+    )
+    obs, state = env.reset(jax.random.PRNGKey(21))
+    mask = env.action_availability(state)
+
+    attacker = CTFHeuristicPolicy(env, team_id=0)
+    defender = CTFHeuristicPolicy(env, team_id=1)
+    action0, _ = attacker.act(
+        (),
+        (),
+        obs[:2],
+        mask[:2],
+        jnp.zeros((2,), dtype=jnp.bool_),
+        jnp.int32(0),
+        jax.random.PRNGKey(22),
+    )
+    action1, _ = defender.act(
+        (),
+        (),
+        obs[2:],
+        mask[2:],
+        jnp.zeros((2,), dtype=jnp.bool_),
+        jnp.int32(0),
+        jax.random.PRNGKey(23),
+    )
+
+    _, speed0 = _decode_flight(env, action0)
+    _, speed1 = _decode_flight(env, action1)
+    np.testing.assert_allclose(speed0, np.full((2,), 360.0), atol=3e-3)
+    np.testing.assert_allclose(speed1, np.full((2,), 255.0), atol=3e-3)
