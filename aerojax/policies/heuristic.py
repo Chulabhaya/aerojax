@@ -6,7 +6,7 @@ and public action-availability mask. They never read opponent ground-truth state
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -16,6 +16,28 @@ from aerojax.policies.base import AircraftControlMode
 
 def _wrap_pi(angle: jax.Array) -> jax.Array:
     return (angle + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
+
+
+class _ObservationContext(NamedTuple):
+    """Decoded ego frame and bounded local-contact data for one team batch."""
+
+    ego_x: jax.Array
+    ego_y: jax.Array
+    ego_z: jax.Array
+    heading: jax.Array
+    speed: jax.Array
+    fpa: jax.Array
+    pitch: jax.Array
+    roll: jax.Array
+    alive: jax.Array
+    forward: jax.Array
+    right: jax.Array
+    up: jax.Array
+    world_dx: jax.Array
+    world_dy: jax.Array
+    world_dz: jax.Array
+    seen: jax.Array
+    teammate: jax.Array
 
 
 class _ReferenceHeuristic:
@@ -68,8 +90,11 @@ class _ReferenceHeuristic:
         roll = roll_norm * (env.roll_max - env.roll_min) + env.roll_min
         return ego_x, ego_y, ego_z, heading, speed, fpa, pitch, roll, alive
 
-    def _basis(self, obs: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-        _, _, _, heading, _, _, pitch, roll, _ = self._ego(obs)
+    @staticmethod
+    def _basis_from_attitude(
+        heading: jax.Array, pitch: jax.Array, roll: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Return body-frame basis vectors in world coordinates."""
         cp, sp = jnp.cos(pitch), jnp.sin(pitch)
         ch, sh = jnp.cos(heading), jnp.sin(heading)
         cr, sr = jnp.cos(roll), jnp.sin(roll)
@@ -85,32 +110,98 @@ class _ReferenceHeuristic:
         up = sr[:, None] * right0 + cr[:, None] * up0
         return forward, right, up
 
-    def _enemies_from_obs(
-        self, obs: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        """Decode only locally exposed hostile contacts into world coordinates."""
+    def _decode_observation(self, obs: jax.Array) -> _ObservationContext:
+        """Decode ego state and bounded local contacts once for the policy hot path."""
         env = self.env
-        ego_x, ego_y, ego_z, *_ = self._ego(obs)
-        forward, right, up = self._basis(obs)
+        ego_x, ego_y, ego_z, heading, speed, fpa, pitch, roll, alive = self._ego(obs)
+        forward, right, up = self._basis_from_attitude(heading, pitch, roll)
 
         starts = jnp.arange(1, env.max_agent_in_vec_obs) * self._row_width
-        seen = obs[:, starts]
-        teammate = obs[:, starts + 1]
+        seen = obs[:, starts] > 0.5
+        teammate = obs[:, starts + 1] > 0.5
         rel_x = obs[:, starts + 2] * env.limits[0]
         rel_y = obs[:, starts + 3] * env.limits[1]
         rel_z = obs[:, starts + 4] * env.limits[2]
 
-        dx = rel_x * forward[:, :1] + rel_y * right[:, :1] + rel_z * up[:, :1]
-        dy = rel_x * forward[:, 1:2] + rel_y * right[:, 1:2] + rel_z * up[:, 1:2]
-        dz = rel_x * forward[:, 2:3] + rel_y * right[:, 2:3] + rel_z * up[:, 2:3]
-        return (
+        world_dx = rel_x * forward[:, :1] + rel_y * right[:, :1] + rel_z * up[:, :1]
+        world_dy = rel_x * forward[:, 1:2] + rel_y * right[:, 1:2] + rel_z * up[:, 1:2]
+        world_dz = rel_x * forward[:, 2:3] + rel_y * right[:, 2:3] + rel_z * up[:, 2:3]
+        return _ObservationContext(
             ego_x,
             ego_y,
             ego_z,
-            ego_x[:, None] + dx,
-            ego_y[:, None] + dy,
-            ego_z[:, None] + dz,
-            seen * (1.0 - teammate),
+            heading,
+            speed,
+            fpa,
+            pitch,
+            roll,
+            alive,
+            forward,
+            right,
+            up,
+            world_dx,
+            world_dy,
+            world_dz,
+            seen,
+            teammate,
+        )
+
+    @staticmethod
+    def _enemy_data(
+        context: _ObservationContext,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Return only hostile contacts from an already-decoded local observation."""
+        hostile = context.seen & (~context.teammate)
+        return (
+            context.ego_x,
+            context.ego_y,
+            context.ego_z,
+            context.ego_x[:, None] + context.world_dx,
+            context.ego_y[:, None] + context.world_dy,
+            context.ego_z[:, None] + context.world_dz,
+            hostile.astype(jnp.float32),
+        )
+
+    def _enemies_from_obs(
+        self, obs: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Decode only locally exposed hostile contacts into world coordinates."""
+        return self._enemy_data(self._decode_observation(obs))
+
+    def _local_deconfliction_bias(self, context: _ObservationContext) -> jax.Array:
+        """Compute bounded teammate separation using only locally observed contacts.
+
+        This is deliberately O(N*K), where K is the fixed contact capacity. It avoids
+        the old all-own-team scan and therefore neither leaks hidden teammate state nor
+        grows quadratically with team population.
+        """
+        dxy = jnp.sqrt(context.world_dx * context.world_dx + context.world_dy * context.world_dy)
+        proximity = jnp.clip(
+            1.0 - dxy / jnp.maximum(self.deconflict_radius_km, 1e-6), 0.0, 1.0
+        )
+
+        eps = 1e-6
+        horizontal_tie = jnp.where(
+            context.world_dx > eps,
+            -1.0,
+            jnp.where(
+                context.world_dx < -eps,
+                1.0,
+                jnp.where(
+                    context.world_dy > eps,
+                    -1.0,
+                    jnp.where(context.world_dy < -eps, 1.0, 0.0),
+                ),
+            ),
+        )
+        separation_sign = jnp.where(
+            context.world_dz < -eps,
+            1.0,
+            jnp.where(context.world_dz > eps, -1.0, horizontal_tie),
+        )
+        nearby_teammate = context.seen & context.teammate & (proximity > 0.0)
+        return jnp.sum(
+            jnp.where(nearby_teammate, separation_sign * proximity, 0.0), axis=1
         )
 
     @staticmethod
@@ -202,41 +293,14 @@ class _ReferenceHeuristic:
         y: jax.Array,
         z: jax.Array,
         alive: jax.Array,
+        deconfliction_bias: jax.Array,
     ) -> jax.Array:
-        """Apply tiled teammate deconfliction and boundary avoidance."""
+        """Apply local teammate deconfliction and boundary avoidance."""
         env = self.env
         lim_x, lim_y, z_max = env.limits
-        n = z.shape[0]
-        block = max(int(env.interaction_tile_size), 1)
-        n_blocks = (n + block - 1) // block
-        observer = jnp.arange(n, dtype=jnp.int32)[:, None]
-
-        def deconflict(i: jax.Array, bias: jax.Array) -> jax.Array:
-            raw = i * block + jnp.arange(block, dtype=jnp.int32)
-            valid_target = raw < n
-            target = jnp.minimum(raw, max(n - 1, 0))
-            dx = x[:, None] - x[target][None, :]
-            dy = y[:, None] - y[target][None, :]
-            dxy = jnp.sqrt(dx * dx + dy * dy)
-            proximity = jnp.clip(1.0 - dxy / jnp.maximum(self.deconflict_radius_km, 1e-6), 0.0, 1.0)
-            tie = jnp.where(observer < target[None, :], 1.0, -1.0)
-            higher = jnp.where(
-                z[:, None] > z[target][None, :],
-                1.0,
-                jnp.where(z[:, None] < z[target][None, :], -1.0, tie),
-            )
-            mask = (
-                valid_target[None, :]
-                & (observer != target[None, :])
-                & alive[:, None]
-                & alive[target][None, :]
-            )
-            return bias + jnp.sum(jnp.where(mask, higher * proximity, 0.0), axis=1)
-
-        vertical_bias = jax.lax.fori_loop(
-            0, n_blocks, deconflict, jnp.zeros((n,), dtype=jnp.float32)
+        altitude = altitude + self.deconflict_push_km * jnp.clip(
+            deconfliction_bias, -1.5, 1.5
         )
-        altitude = altitude + self.deconflict_push_km * jnp.clip(vertical_bias, -1.5, 1.5)
 
         threshold = 0.15
 
