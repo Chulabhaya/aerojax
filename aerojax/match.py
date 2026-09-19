@@ -178,30 +178,30 @@ class PolicyMatch:
         """Run one match without materializing a full trajectory.
 
         Use this for batched evaluation and heuristic-vs-heuristic simulation where
-        only the terminal state/outcome is needed. A fixed-count ``lax.fori_loop``
-        preserves static compilation while an absorbing ``lax.cond`` stops environment
-        and policy work after termination.
+        only the terminal state/outcome is needed. A ``lax.while_loop`` exits as soon
+        as the episode terminates and avoids allocating time-major trajectory buffers.
         """
         reset_key, loop_key = jax.random.split(key)
         initial_state = self.reset(reset_key, team0_params, team1_params)
 
-        def body(step_index: jax.Array, carry: tuple[MatchState, jax.Array]):
-            state, finished = carry
+        def condition(carry: tuple[MatchState, jax.Array, jax.Array]) -> jax.Array:
+            _, step_index, finished = carry
+            return (step_index < self.env.max_episode_length) & (~finished)
+
+        def body(
+            carry: tuple[MatchState, jax.Array, jax.Array],
+        ) -> tuple[MatchState, jax.Array, jax.Array]:
+            state, step_index, _ = carry
             step_key = jax.random.fold_in(loop_key, step_index)
+            next_state, transition = self.step(
+                state, step_key, team0_params, team1_params
+            )
+            return next_state, step_index + jnp.int32(1), transition.episode_done
 
-            def active(_: None):
-                next_state, transition = self.step(
-                    state, step_key, team0_params, team1_params
-                )
-                return next_state, transition.episode_done
-
-            return jax.lax.cond(finished, lambda _: carry, active, operand=None)
-
-        final_state, _ = jax.lax.fori_loop(
-            0,
-            self.env.max_episode_length,
+        final_state, _, _ = jax.lax.while_loop(
+            condition,
             body,
-            (initial_state, jnp.asarray(False)),
+            (initial_state, jnp.int32(0), jnp.asarray(False)),
         )
         return final_state
     def rollout(
