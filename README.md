@@ -299,11 +299,15 @@ A complete heuristic-vs-heuristic match requires no training framework:
 from aerojax import make_heuristic_match, make_scenario
 
 match = make_heuristic_match(make_scenario("bvr_8_vs_8"))
-final_state, trajectory = jax.jit(match.rollout)(key)
+
+# Evaluation path: does not materialize a full time-by-agent trajectory.
+final_state = jax.jit(match.run)(key)
 
 # Batch independent matches with ordinary JAX transforms.
 keys = jax.random.split(key, 64)
-final_states, trajectories = jax.jit(jax.vmap(match.rollout))(keys)
+final_states = jax.jit(jax.vmap(match.run))(keys)
+
+# Use match.rollout(key) only when the full observation/action/reward trajectory is needed.
 ```
 
 ### Policy interface and future self-play
@@ -311,7 +315,7 @@ final_states, trajectories = jax.jit(jax.vmap(match.rollout))(keys)
 `PolicyMatch` accepts any JAX-native team policy implementing the `TeamPolicy`
 protocol. Trainable parameters and recurrent state are explicit PyTrees rather than
 hidden mutable object state. Policy parameters are runtime arguments to
-`PolicyMatch.reset`, `step`, and `rollout`, so a future league manager can select
+`PolicyMatch.reset`, `step`, `run`, and `rollout`, so a future league manager can select
 historical/self-play parameter sets without changing AeroJAX. League orchestration,
 checkpoint pools, opponent sampling, and ratings intentionally remain training-framework
 concerns.
