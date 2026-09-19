@@ -52,7 +52,6 @@ class _ReferenceHeuristic:
         self.env = env
         self.team_id = int(team_id)
         self.action_dim = int(env.action_dim)
-        self.num_agents = env.n_agents_team0 if team_id == 0 else env.n_agents_team1
         self._row_width = 8 + int(env._num_agent_types)
         self._ego_start = int(env.max_agent_in_vec_obs) * self._row_width
 
