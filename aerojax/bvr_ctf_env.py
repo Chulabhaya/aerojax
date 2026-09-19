@@ -2,8 +2,8 @@
 
 This environment reuses the BVR radar and missile subsystem, then replaces the
 standard elimination objective with an asymmetric capture-the-flag objective:
-team 0 attacks a fixed flag zone and team 1 defends it until timeout or until all
-team-0 aircraft are eliminated.
+team 0 attacks a fixed flag zone and team 1 defends it until timeout or until the
+remaining attacker roster can no longer satisfy the capture quorum.
 """
 
 from __future__ import annotations
@@ -259,8 +259,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         bvr_state = self._empty_bvr_state()
         ctf_state = self._empty_ctf_state(map_state["map_idx"])
         state = (agent_state, map_state, bvr_state, ctf_state)
-        obs_key = jax.random.split(key, self.n_agents)
-        obs = self._build_observations(state, obs_key)
+        obs = self._build_observations(state)
         return obs, state
 
     def step(self, states: tuple[dict, dict, dict, dict], actions: jax.Array | int, key: jax.Array):
@@ -481,8 +480,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             "n": agent_states["n"],
         }
         next_states = (agent_states, map_state, bvr_state, ctf_state)
-        obs_key = jax.random.split(key, num_agents)
-        obs = self._build_observations(next_states, obs_key)
+        obs = self._build_observations(next_states)
         dones = (1 - alive).astype(jnp.bool_)
         return obs, next_states, reward, dones, episode_done
 
@@ -501,13 +499,10 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
     def _build_observations(
         self,
         states: tuple[dict, dict, dict, dict],
-        obs_keys: jax.Array,
     ) -> jax.Array:
         """Build finite BVR observations, then append the CTF role/objective tail."""
         agent_states, map_state, bvr_state, ctf_state = states
-        bvr_obs = AeroJAXBVR._build_observations(
-            self, (agent_states, map_state, bvr_state), obs_keys
-        )
+        bvr_obs = AeroJAXBVR._build_observations(self, (agent_states, map_state, bvr_state))
         ctf_obs = jax.vmap(
             lambda agent_id: self._build_ctf_observation(
                 agent_states, map_state, ctf_state, agent_id
