@@ -289,7 +289,7 @@ mask = env.action_availability(state)
 obs, state, reward, dones, done = env.step(state, learner_actions, key)
 ```
 
-The wrapper itself is pure JAX and keeps the complete all-agent observation in
+`OpponentEnv` itself is pure JAX and keeps the complete all-agent observation in
 `state.observation` for external CTDE adapters while the decentralized actor receives
 only its learner-team observation.
 
