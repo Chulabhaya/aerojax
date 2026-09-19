@@ -410,9 +410,7 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
         speed = jnp.full_like(heading, 360.0)
         heading, speed, altitude = self._missile_defense(observation, heading, speed, flag_z, ego_z)
         *_, alive = self._ego(observation)
-        flight = self._finalize_flight(
-            heading, speed, altitude, ego_x, ego_y, ego_z, alive
-        )
+        flight = self._finalize_flight(heading, speed, altitude, ego_x, ego_y, ego_z, alive)
         return (
             self._augment_fire(flight, observation, action_mask, step, assigned),
             policy_state,
