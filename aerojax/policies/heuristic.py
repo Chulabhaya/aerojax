@@ -1,7 +1,8 @@
 """Observation-limited reference heuristics shipped with AeroJAX.
 
-The canonical scripted opponents use only each controlled team's AeroJAX observation
-and public action-availability mask. They never read opponent ground-truth state.
+The canonical scripted opponents use each controlled team's AeroJAX observation,
+public action-availability mask, and static team-local row/role metadata. They never
+read hidden opponent state or other dynamic information unavailable to the team.
 """
 
 from __future__ import annotations
