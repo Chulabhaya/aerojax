@@ -171,9 +171,7 @@ class _ReferenceHeuristic:
         grows quadratically with team population.
         """
         dxy = jnp.sqrt(context.world_dx * context.world_dx + context.world_dy * context.world_dy)
-        proximity = jnp.clip(
-            1.0 - dxy / jnp.maximum(self.deconflict_radius_km, 1e-6), 0.0, 1.0
-        )
+        proximity = jnp.clip(1.0 - dxy / jnp.maximum(self.deconflict_radius_km, 1e-6), 0.0, 1.0)
 
         eps = 1e-6
         horizontal_tie = jnp.where(
@@ -195,9 +193,7 @@ class _ReferenceHeuristic:
             jnp.where(context.world_dz > eps, -1.0, horizontal_tie),
         )
         nearby_teammate = context.seen & context.teammate & (proximity > 0.0)
-        return jnp.sum(
-            jnp.where(nearby_teammate, separation_sign * proximity, 0.0), axis=1
-        )
+        return jnp.sum(jnp.where(nearby_teammate, separation_sign * proximity, 0.0), axis=1)
 
     @staticmethod
     def _assigned_enemy(
@@ -293,9 +289,7 @@ class _ReferenceHeuristic:
         """Apply local teammate deconfliction and boundary avoidance."""
         env = self.env
         lim_x, lim_y, z_max = env.limits
-        altitude = altitude + self.deconflict_push_km * jnp.clip(
-            deconfliction_bias, -1.5, 1.5
-        )
+        altitude = altitude + self.deconflict_push_km * jnp.clip(deconfliction_bias, -1.5, 1.5)
 
         threshold = 0.15
 
@@ -452,9 +446,7 @@ class BVRHeuristicPolicy(_ReferenceHeuristic):
             self._local_deconfliction_bias(context),
         )
         return (
-            self._augment_fire(
-                flight, observation, action_mask, step, assigned, context=context
-            ),
+            self._augment_fire(flight, observation, action_mask, step, assigned, context=context),
             policy_state,
         )
 
@@ -500,9 +492,7 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
             self._local_deconfliction_bias(context),
         )
         return (
-            self._augment_fire(
-                flight, observation, action_mask, step, assigned, context=context
-            ),
+            self._augment_fire(flight, observation, action_mask, step, assigned, context=context),
             policy_state,
         )
 
@@ -566,9 +556,7 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
         )
         assigned = self._assigned_enemy(*enemy_data)
         return (
-            self._augment_fire(
-                flight, observation, action_mask, step, assigned, context=context
-            ),
+            self._augment_fire(flight, observation, action_mask, step, assigned, context=context),
             policy_state,
         )
 

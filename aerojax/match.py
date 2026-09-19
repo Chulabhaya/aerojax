@@ -193,9 +193,7 @@ class PolicyMatch:
         ) -> tuple[MatchState, jax.Array, jax.Array]:
             state, step_index, _ = carry
             step_key = jax.random.fold_in(loop_key, step_index)
-            next_state, transition = self.step(
-                state, step_key, team0_params, team1_params
-            )
+            next_state, transition = self.step(state, step_key, team0_params, team1_params)
             return next_state, step_index + jnp.int32(1), transition.episode_done
 
         final_state, _, _ = jax.lax.while_loop(
@@ -204,6 +202,7 @@ class PolicyMatch:
             (initial_state, jnp.int32(0), jnp.asarray(False)),
         )
         return final_state
+
     def rollout(
         self,
         key: jax.Array,

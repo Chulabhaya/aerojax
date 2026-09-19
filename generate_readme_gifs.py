@@ -70,9 +70,7 @@ def _waypoint_action(env, state: tuple[dict, ...]) -> jax.Array:
     altitude = jnp.full_like(heading, 0.5 * env.limits[2])
 
     heading_norm = heading / jnp.pi
-    speed_norm = (
-        2.0 * (speed - env.v_min) / jnp.maximum(env.v_max - env.v_min, 1e-6) - 1.0
-    )
+    speed_norm = 2.0 * (speed - env.v_min) / jnp.maximum(env.v_max - env.v_min, 1e-6) - 1.0
     altitude_norm = 2.0 * altitude / jnp.maximum(env.limits[2], 1e-6) - 1.0
     action = jnp.stack([heading_norm, speed_norm, altitude_norm], axis=1).astype(jnp.float32)
     return jnp.where(aircraft["alive"][:, None] > 0, action, 0.0)
@@ -307,9 +305,7 @@ def render_gif(frames, env, path, title, sample_every=4, tail=6, duration=100):
             Line2D([0, 1], [0, 0], color="tab:blue", linewidth=1.6, label="Team 0"),
         ]
         if np.any(team_all[i] == 1):
-            handles.append(
-                Line2D([0, 1], [0, 0], color="tab:red", linewidth=1.6, label="Team 1")
-            )
+            handles.append(Line2D([0, 1], [0, 0], color="tab:red", linewidth=1.6, label="Team 1"))
         if "flag_zone" in frames:
             handles.append(
                 Line2D([0], [0], color="tab:green", linestyle=":", linewidth=2, label="Flag zone")

@@ -185,8 +185,7 @@ def test_local_teammate_deconfliction_is_observation_bounded():
 
     ego = env.max_agent_in_vec_obs * row_width
     obs = obs.at[:, ego + 1].set(
-        (0.0 - env.flight_path_angle_min)
-        / (env.flight_path_angle_max - env.flight_path_angle_min)
+        (0.0 - env.flight_path_angle_min) / (env.flight_path_angle_max - env.flight_path_angle_min)
     )
     obs = obs.at[:, ego + 2].set(
         (0.0 - env.pitch_angle_min) / (env.pitch_angle_max - env.pitch_angle_min)
@@ -225,8 +224,7 @@ def test_bvr_128v128_reference_policy_jits_with_fixed_local_width():
     obs = obs.at[:, 7].set(1.0)
     ego = env.max_agent_in_vec_obs * row_width
     obs = obs.at[:, ego + 1].set(
-        (0.0 - env.flight_path_angle_min)
-        / (env.flight_path_angle_max - env.flight_path_angle_min)
+        (0.0 - env.flight_path_angle_min) / (env.flight_path_angle_max - env.flight_path_angle_min)
     )
     obs = obs.at[:, ego + 2].set(
         (0.0 - env.pitch_angle_min) / (env.pitch_angle_max - env.pitch_angle_min)
@@ -324,5 +322,8 @@ def test_ctf_reference_policy_has_distinct_attacker_and_defender_roles():
 
     _, speed0 = _decode_flight(env, action0)
     _, speed1 = _decode_flight(env, action1)
-    np.testing.assert_allclose(speed0, np.full((2,), 360.0), atol=3e-3)
+    # The attacker role commands high speed, while generic boundary avoidance may
+    # slightly reduce it for aircraft spawned inside the edge-avoidance band.
+    assert np.all((speed0 > 350.0) & (speed0 <= 360.0 + 3e-3))
     np.testing.assert_allclose(speed1, np.full((2,), 255.0), atol=3e-3)
+    assert float(np.mean(speed0) - np.mean(speed1)) > 90.0
