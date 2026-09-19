@@ -63,7 +63,6 @@ class ScenarioBuilder:
         unique = sorted(set(self._per_agent_type))
         mapping = {old: i for i, old in enumerate(unique)}
         remapped = [mapping[t] for t in self._per_agent_type]
-        self._type_id_map = mapping
         return remapped, len(unique)
 
     def add(
