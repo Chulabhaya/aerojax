@@ -11,6 +11,7 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 
+from aerojax.locality import stable_smallest_k_indices
 from aerojax.policies.base import AircraftControlMode
 
 
@@ -231,7 +232,7 @@ class _ReferenceHeuristic:
         valid = enemy_mask > 0.5
         masked = jnp.where(valid, dist_sq, jnp.inf)
         width = min(4, enemy_x.shape[1])
-        order = jnp.argsort(masked, axis=1, stable=True)[:, :width]
+        order = stable_smallest_k_indices(masked, width)
         count = jnp.sum(valid, axis=1).astype(jnp.int32)
         rows = jnp.arange(n)
         task_width = jnp.minimum(jnp.maximum(count, 1), width)
@@ -527,7 +528,7 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
             threat_distance = jnp.sqrt((ex - flag_x[:, None]) ** 2 + (ey - flag_y[:, None]) ** 2)
             valid = mask > 0.5
             threat_score = jnp.where(valid, threat_distance, jnp.inf)
-            order = jnp.argsort(threat_score, axis=1, stable=True)
+            order = stable_smallest_k_indices(threat_score, min(4, ex.shape[1]))
             count = jnp.sum(valid, axis=1).astype(jnp.int32)
             width = min(4, ex.shape[1])
             task_width = jnp.minimum(jnp.maximum(count, 1), width)
