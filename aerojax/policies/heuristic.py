@@ -163,12 +163,6 @@ class _ReferenceHeuristic:
             hostile.astype(jnp.float32),
         )
 
-    def _enemies_from_obs(
-        self, obs: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        """Decode only locally exposed hostile contacts into world coordinates."""
-        return self._enemy_data(self._decode_observation(obs))
-
     def _local_deconfliction_bias(self, context: _ObservationContext) -> jax.Array:
         """Compute bounded teammate separation using only locally observed contacts.
 
