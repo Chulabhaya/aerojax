@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from aerojax import AeroJAXBVR, AeroJAXWVR
+from aerojax import AeroJAXBVR, AeroJAXWVR, make_scenario
 from aerojax.policies import BVRHeuristicPolicy, WVRHeuristicPolicy
 
 
@@ -152,3 +152,99 @@ def test_bvr_reference_policy_never_fires_through_closed_action_mask():
         jax.random.PRNGKey(3),
     )
     assert action[0, 3] == 0.0
+
+
+def test_local_teammate_deconfliction_is_observation_bounded():
+    """Deconfliction uses only bounded teammate slots and gives opposite separation cues."""
+    env = AeroJAXWVR(
+        n_agents=4,
+        per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32),
+        maps="empty",
+        limit_x=100.0,
+        limit_y=100.0,
+        use_stochastic_obs=False,
+        use_stochastic_comm=False,
+    )
+    policy = WVRHeuristicPolicy(env, team_id=0)
+    obs = jnp.zeros((2, env.observation_space.shape[0]), dtype=jnp.float32)
+    row_width = 8 + env._num_agent_types
+
+    # Two live team-0 egos, each seeing only the other teammate at equal altitude.
+    obs = obs.at[:, 0].set(1.0)
+    obs = obs.at[:, 1].set(1.0)
+    obs = obs.at[:, 2].set(jnp.asarray([0.50, 0.505]))
+    obs = obs.at[:, 3].set(0.50)
+    obs = obs.at[:, 4].set(0.50)
+    obs = obs.at[:, 6].set((300.0 - env.v_min) / (env.v_max - env.v_min))
+    obs = obs.at[:, 7].set(1.0)
+
+    contact = row_width
+    obs = obs.at[:, contact].set(1.0)
+    obs = obs.at[:, contact + 1].set(1.0)
+    obs = obs.at[:, contact + 2].set(jnp.asarray([0.005, -0.005]))
+
+    ego = env.max_agent_in_vec_obs * row_width
+    obs = obs.at[:, ego + 1].set(
+        (0.0 - env.flight_path_angle_min)
+        / (env.flight_path_angle_max - env.flight_path_angle_min)
+    )
+    obs = obs.at[:, ego + 2].set(
+        (0.0 - env.pitch_angle_min) / (env.pitch_angle_max - env.pitch_angle_min)
+    )
+    obs = obs.at[:, ego + 3].set((0.0 - env.roll_min) / (env.roll_max - env.roll_min))
+
+    context = policy._decode_observation(obs)
+    bias = policy._local_deconfliction_bias(context)
+    np.testing.assert_allclose(np.asarray(bias[0]), -np.asarray(bias[1]), atol=1e-6)
+    assert abs(float(bias[0])) > 0.0
+
+    # Hiding the teammate removes the separation command entirely.
+    hidden = obs.at[:, contact].set(0.0)
+    hidden_bias = policy._local_deconfliction_bias(policy._decode_observation(hidden))
+    np.testing.assert_array_equal(np.asarray(hidden_bias), np.zeros((2,), dtype=np.float32))
+
+
+def test_bvr_128v128_reference_policy_jits_with_fixed_local_width():
+    """Large-team heuristic action compilation stays bounded by local observation width."""
+    env = make_scenario(
+        "bvr_128_vs_128",
+        use_stochastic_obs=False,
+        use_stochastic_comm=False,
+        max_episode_length=8,
+    )
+    policy = BVRHeuristicPolicy(env, team_id=1)
+    n = env.n_agents_team1
+    obs = jnp.zeros((n, env.observation_space.shape[0]), dtype=jnp.float32)
+    row_width = 8 + env._num_agent_types
+    obs = obs.at[:, 0].set(1.0)
+    obs = obs.at[:, 1].set(1.0)
+    obs = obs.at[:, 2].set(0.75)
+    obs = obs.at[:, 3].set(0.50)
+    obs = obs.at[:, 4].set(0.50)
+    obs = obs.at[:, 6].set((300.0 - env.v_min) / (env.v_max - env.v_min))
+    obs = obs.at[:, 7].set(1.0)
+    ego = env.max_agent_in_vec_obs * row_width
+    obs = obs.at[:, ego + 1].set(
+        (0.0 - env.flight_path_angle_min)
+        / (env.flight_path_angle_max - env.flight_path_angle_min)
+    )
+    obs = obs.at[:, ego + 2].set(
+        (0.0 - env.pitch_angle_min) / (env.pitch_angle_max - env.pitch_angle_min)
+    )
+    obs = obs.at[:, ego + 3].set((0.0 - env.roll_min) / (env.roll_max - env.roll_min))
+    mask = jnp.ones((n, env.action_dim), dtype=jnp.bool_)
+
+    action, _ = jax.jit(policy.act)(
+        (),
+        (),
+        obs,
+        mask,
+        jnp.zeros((n,), dtype=jnp.bool_),
+        jnp.int32(0),
+        jax.random.PRNGKey(17),
+    )
+    jax.block_until_ready(action)
+
+    assert env.max_agent_in_vec_obs == 9
+    assert action.shape == (128, 4)
+    assert np.isfinite(np.asarray(action)).all()
