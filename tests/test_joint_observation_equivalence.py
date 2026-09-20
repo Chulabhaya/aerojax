@@ -76,7 +76,7 @@ def test_bvr_scalar_accessor_matches_finite_builder_during_rollout(env_cls, n: i
         fire = jnp.where((jnp.arange(n) + step_index) % 3 == 0, 1.0, -1.0)[:, None]
         actions = jnp.concatenate([flight, fire], axis=1)
         obs, state, _, _, _ = env.step(state, actions, key)
-        expected = env._build_observations(state, jax.random.split(key, n))
+        expected = env._build_observations(state)
         _assert_numerically_equivalent(obs, expected)
 
         scalar = jnp.stack(

@@ -21,7 +21,7 @@ env:
 
 jobs:
   ruff:
-    name: Ruff
+    name: ruff
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -73,7 +73,7 @@ jobs:
         run: python -m pytest --collect-only -q
 
   # Split test files across jobs so expensive JAX suites remain bounded and debuggable.
-  tests:
+  test-shards:
     name: Tests (${{ matrix.test_file }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -98,6 +98,8 @@ jobs:
           - tests/test_bvr_missile_lifecycle.py
           - tests/test_bvr_missile_physics.py
           - tests/test_bvr_ctf_env.py
+          - tests/test_native_policy_match.py
+          - tests/test_reference_heuristic_behavior.py
           - tests/test_waypoint_env.py
           - tests/test_joint_observation_equivalence.py
           - tests/test_locality_scaling.py
@@ -120,3 +122,21 @@ jobs:
 
       - name: Run pytest file
         run: python -m pytest -q --tb=short --maxfail=1 ${{ matrix.test_file }}
+
+  # Stable aggregate required check. The repository ruleset requires a single
+  # `tests` context, while the actual suite remains sharded for bounded JAX CI jobs.
+  tests:
+    name: tests
+    runs-on: ubuntu-latest
+    if: ${{ always() }}
+    needs: test-shards
+    timeout-minutes: 5
+
+    steps:
+      - name: Verify all test shards passed
+        shell: bash
+        run: |
+          if [[ "${{ needs.test-shards.result }}" != "success" ]]; then
+            echo "One or more test shards failed, were cancelled, or were skipped."
+            exit 1
+          fi

@@ -455,6 +455,26 @@ class AeroJAXBase(ABC):
         """
         return self._per_agent_team
 
+    def team_won(self, states, team_id: int) -> jax.Array:
+        """Return whether ``team_id`` satisfied this task's terminal win condition.
+
+        Standard two-team combat tasks use strict elimination: the opponent team must
+        have no surviving aircraft while the queried team retains at least one. Tasks
+        with different objectives (for example BVR CTF) override this method. Keeping
+        outcome semantics in AeroJAX lets any external MARL framework report the same
+        benchmark result without reproducing task-specific logic.
+        """
+        if team_id not in (0, 1):
+            raise ValueError("team_id must be 0 or 1")
+        if self.n_agents_team0 == 0 or self.n_agents_team1 == 0:
+            return jnp.asarray(False)
+        alive = states[0]["alive"]
+        team0_alive = jnp.any(alive[self._team0_indices] > 0)
+        team1_alive = jnp.any(alive[self._team1_indices] > 0)
+        if team_id == 0:
+            return team0_alive & (~team1_alive)
+        return team1_alive & (~team0_alive)
+
     def _team_event_scale(self, team: int) -> float:
         """Return the fixed initial-roster scale for sparse team event counts."""
         if not self.divide_reward_by_team_size:
@@ -1271,8 +1291,8 @@ class AeroJAXBase(ABC):
 
         ``selected_indices`` is observer-major and must put ego in column zero.  Every
         later column is a bounded local contact.  The row encoding is intentionally the
-        same as the established observation row schema so MAPX sees only the deliberate
-        change in which contacts are exposed.
+        same as the established observation row schema so downstream learners see only
+        the deliberate change in which contacts are exposed.
         """
         safe = jnp.clip(selected_indices, 0, max(self.n_agents - 1, 0))
         geometry = observer_target_geometry(agent_states, safe, selected_valid)

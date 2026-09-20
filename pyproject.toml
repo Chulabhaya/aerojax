@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aerojax"
-version = "0.0.1"
+version = "4.0.0"
 description = "AeroJAX: JAX-based multi-agent aerial reinforcement-learning environments"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -28,7 +28,7 @@ dependencies = ["jax>=0.11.1"]
 [project.optional-dependencies]
 dev = [
     "pytest",
-    "ruff",
+    "ruff==0.16.8",
 ]
 docs = [
     "matplotlib",

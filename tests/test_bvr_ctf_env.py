@@ -144,6 +144,62 @@ def test_timeout_without_capture_terminates_with_defender_win_reward(key):
     assert reward[1] > 0.0
 
 
+def test_ctf_terminates_when_attacker_quorum_becomes_impossible(key):
+    """Defenders win once too few attackers remain to satisfy capture quorum."""
+    env = make_ctf_env(
+        n_agents=8,
+        per_agent_team=jnp.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=jnp.int32),
+        capture_quorum_fraction=0.5,
+        capture_hold_time=1.0,
+        reward_ctf_win=3.0,
+        reward_ctf_loss=3.0,
+        max_episode_length=50,
+    )
+    assert env.capture_quorum == 2
+    state = make_ctf_state(
+        env,
+        x=jnp.array([20.0, 22.0, 24.0, 26.0, 70.0, 72.0, 74.0, 76.0]),
+        y=jnp.array([20.0, 22.0, 24.0, 26.0, 20.0, 22.0, 24.0, 26.0]),
+        z=jnp.array([4.0, 6.0, 8.0, 10.0, 5.0, 7.0, 9.0, 11.0]),
+        alive=jnp.array([1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+        health=jnp.array([1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+    )
+
+    _, _, reward, _, episode_done = env.step(state, jnp.zeros((8, 4), dtype=jnp.float32), key)
+    assert bool(episode_done)
+    assert reward[0] < 0.0
+    assert reward[4] > 0.0
+
+
+def test_ctf_launch_cooldown_reopens_fire_mask(key):
+    """CTF advances the inherited BVR cooldown on its custom step path."""
+    env = make_ctf_env(
+        missiles_per_agent=2,
+        missile_launch_cooldown=0.2,
+        max_episode_length=50,
+    )
+    state = make_ctf_state(
+        env,
+        x=jnp.array([10.0, 30.0]),
+        y=jnp.array([10.0, 10.0]),
+        z=jnp.array([5.0, 5.0]),
+        heading=jnp.array([0.0, jnp.pi]),
+        radar_track=jnp.array([[0.0, 1.0], [1.0, 0.0]], dtype=jnp.float32),
+    )
+    fire_slot = env.action_spec.slot("fire")
+    fire = jnp.zeros((2, env.action_dim), dtype=jnp.float32)
+    fire = fire.at[0, fire_slot].set(1.0)
+    hold = jnp.zeros_like(fire)
+
+    _, state1, _, _, _ = env.step(state, fire, jax.random.PRNGKey(51))
+    assert int(state1[2]["missile_launch_cooldown_steps"][0]) == 1
+    assert not bool(env.action_availability(state1)[0, fire_slot])
+
+    _, state2, _, _, _ = env.step(state1, hold, jax.random.PRNGKey(52))
+    assert int(state2[2]["missile_launch_cooldown_steps"][0]) == 0
+    assert bool(env.action_availability(state2)[0, fire_slot])
+
+
 def test_team1_elimination_does_not_end_pure_capture_the_flag_game(key):
     """Verify team-1 elimination alone is not terminal in pure CTF."""
     env = make_ctf_env(max_episode_length=20)

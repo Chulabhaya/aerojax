@@ -2,11 +2,13 @@
 
 This environment reuses the BVR radar and missile subsystem, then replaces the
 standard elimination objective with an asymmetric capture-the-flag objective:
-team 0 attacks a fixed flag zone and team 1 defends it until timeout or until all
-team-0 aircraft are eliminated.
+team 0 attacks a fixed flag zone and team 1 defends it until timeout or until the
+remaining attacker roster can no longer satisfy the capture quorum.
 """
 
 from __future__ import annotations
+
+import math
 
 import jax
 import jax.numpy as jnp
@@ -122,7 +124,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             self.capture_quorum_max,
             max(
                 minimum_quorum,
-                int(jnp.ceil(self.n_agents_team0 * self.capture_quorum_fraction)),
+                math.ceil(self.n_agents_team0 * self.capture_quorum_fraction),
             ),
         )
         self.capture_hold_time = float(capture_hold_time)
@@ -259,8 +261,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         bvr_state = self._empty_bvr_state()
         ctf_state = self._empty_ctf_state(map_state["map_idx"])
         state = (agent_state, map_state, bvr_state, ctf_state)
-        obs_key = jax.random.split(key, self.n_agents)
-        obs = self._build_observations(state, obs_key)
+        obs = self._build_observations(state)
         return obs, state
 
     def step(self, states: tuple[dict, dict, dict, dict], actions: jax.Array | int, key: jax.Array):
@@ -271,7 +272,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         alive_pre = agent_states["alive"]
 
         # Fire requests use pre-movement tracks, matching the observation that produced
-        # the action. Capture is checked after aircraft movement but before missile kills.
+        # the action. Capture is checked after movement and same-step missile resolution.
         target_for_agent, has_target, _ = self._select_auto_targets(agent_states, bvr_state)
         bvr_state, launch_count_by_agent = self._launch_missiles(
             agent_states, bvr_state, actions, target_for_agent, has_target
@@ -327,6 +328,12 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         bvr_state, hit_by_missile, miss_by_owner = self._step_missiles(
             bvr_state, pre_missile_agent_states, agent_states_before_motion
         )
+        bvr_state = {
+            **bvr_state,
+            "missile_launch_cooldown_steps": jnp.maximum(
+                bvr_state["missile_launch_cooldown_steps"] - 1, 0
+            ),
+        }
         alive = alive * (1 - hit_by_missile.astype(jnp.float32))
         health = jnp.where(hit_by_missile, 0.0, agent_states["health"]) * alive
         alive_team0 = jnp.sum(alive * (teams == 0))
@@ -361,9 +368,9 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             "episode_length": map_state["episode_length"] + 1,
         }
 
-        team0_eliminated = alive_team0 == 0
+        capture_impossible = alive_team0 < self.capture_quorum
         time_limit_reached = map_state["episode_length"] >= self.max_episode_length
-        defender_win = (~flag_captured) & (team0_eliminated | time_limit_reached)
+        defender_win = (~flag_captured) & (capture_impossible | time_limit_reached)
         episode_done = flag_captured | defender_win
 
         # Sparse common-payoff CTF reward. Combat attrition is a small team event;
@@ -475,21 +482,29 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             "n": agent_states["n"],
         }
         next_states = (agent_states, map_state, bvr_state, ctf_state)
-        obs_key = jax.random.split(key, num_agents)
-        obs = self._build_observations(next_states, obs_key)
+        obs = self._build_observations(next_states)
         dones = (1 - alive).astype(jnp.bool_)
         return obs, next_states, reward, dones, episode_done
+
+    def team_won(self, states: tuple[dict, ...], team_id: int) -> jax.Array:
+        """Return the asymmetric task outcome for attackers or defenders."""
+        if team_id not in (0, 1):
+            raise ValueError("team_id must be 0 or 1")
+        captured = self.flag_captured(states)
+        if team_id == 0:
+            return captured
+        alive_team0 = jnp.sum(states[0]["alive"] * (self._per_agent_team == 0))
+        capture_impossible = alive_team0 < self.capture_quorum
+        timed_out = states[1]["episode_length"] >= self.max_episode_length
+        return (~captured) & (capture_impossible | timed_out)
 
     def _build_observations(
         self,
         states: tuple[dict, dict, dict, dict],
-        obs_keys: jax.Array,
     ) -> jax.Array:
         """Build finite BVR observations, then append the CTF role/objective tail."""
         agent_states, map_state, bvr_state, ctf_state = states
-        bvr_obs = AeroJAXBVR._build_observations(
-            self, (agent_states, map_state, bvr_state), obs_keys
-        )
+        bvr_obs = AeroJAXBVR._build_observations(self, (agent_states, map_state, bvr_state))
         ctf_obs = jax.vmap(
             lambda agent_id: self._build_ctf_observation(
                 agent_states, map_state, ctf_state, agent_id
