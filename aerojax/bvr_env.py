@@ -97,11 +97,8 @@ class AeroJAXBVR(AeroJAXBase):
 
         self.missiles_per_agent = int(missiles_per_agent)
         self.n_missiles = self.n_agents * self.missiles_per_agent
-        # Once every surviving aircraft has fired all its missiles and none remain
-        # in flight, a BVR engagement can no longer be resolved by combat: the
-        # scripted/learned agents keep maneuvering to intercept with nothing to
-        # shoot, which produces meaningless mid-air collisions. Ending the episode
-        # as a draw at that point keeps outcomes attributable to missiles.
+        # End as a draw once every surviving aircraft has exhausted its missiles and
+        # no missile remains in flight.
         self.end_on_missiles_exhausted = bool(end_on_missiles_exhausted)
         self.missile_fire_threshold = missile_fire_threshold
         self.missile_launch_cooldown = max(float(missile_launch_cooldown), 0.0)
@@ -453,8 +450,7 @@ class AeroJAXBVR(AeroJAXBase):
         active = bvr_state["missile_alive"]
         target = bvr_state["missile_target"]
 
-        # Guidance aims at the target position at this step; the simple pursuit law is
-        # intentionally cheap and stable for large vmapped training batches.
+        # Guidance uses the target state from this step.
         tx = agent_states["x"][target]
         ty = agent_states["y"][target]
         tz = agent_states["z"][target]
