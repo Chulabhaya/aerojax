@@ -18,11 +18,8 @@ class AircraftControlMode(StrEnum):
 class TeamPolicy(Protocol):
     """Minimal functional policy interface consumed by :mod:`aerojax.match`.
 
-    Policy objects contain only static Python configuration. Trainable parameters and
-    all episode-varying data are explicit JAX PyTrees passed into ``initial_state`` and
-    ``act``. That separation keeps the interface natural to ``jax.jit``, ``jax.vmap``
-    and ``jax.lax.scan`` and allows a future league manager to swap parameter PyTrees
-    without changing AeroJAX itself.
+    Policy objects contain static configuration; parameters and episode state are
+    explicit JAX PyTrees passed to ``initial_state`` and ``act``.
     """
 
     team_id: int
