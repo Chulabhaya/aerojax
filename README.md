@@ -9,7 +9,7 @@ The repository exposes four concrete task families:
 - **BVR Capture-the-Flag** (`AeroJAXBVRCaptureFlag`) — asymmetric objective play with cooperative attackers.
 - **Waypoint** (`AeroJAXWaypoint`) — single-team cooperative checkpoint navigation.
 
-The task families intentionally remain separate classes because their observations, state schemas, rewards, terminal conditions, and tactical objectives differ.
+Each task family has its own observations, state schema, rewards, and terminal conditions.
 
 ## Environment overview
 
@@ -20,7 +20,7 @@ The task families intentionally remain separate classes because their observatio
 | BVR CTF | `AeroJAXBVRCaptureFlag` | Cooperative attackers penetrate and hold the defended flag zone | `[aileron, elevator, throttle, fire]` | `CTFHeuristicPolicy`: objective attacker / screened defender | `bvr_ctf_8_vs_8` … `bvr_ctf_128_vs_128` |
 | Waypoint | `AeroJAXWaypoint` | One team cooperatively completes checkpoints | 3 continuous flight controls | No adversarial reference policy | `waypoint_8_agent` … `waypoint_128_agent` |
 
-> **Standalone benchmark ownership.** AeroJAX owns the complete benchmark definition: environment dynamics, observations, rewards, terminal semantics, high-level scripted aircraft controller, and canonical observation-limited reference policies. MAPX is an optional training integration, not a runtime or reproducibility dependency.
+> AeroJAX includes its environment definitions and reference policies directly; external training frameworks are optional integrations.
 
 > **GIFs are illustrative rollouts, not benchmark scores.** They are included to make the task geometry and scripted behavior easy to understand at a glance.
 
@@ -40,13 +40,12 @@ The task families intentionally remain separate classes because their observatio
 
 ### Reference heuristic
 
-`WVRHeuristicPolicy` is bundled directly with AeroJAX. The heuristic team is deliberately more structured than a straight-line chaser:
+`WVRHeuristicPolicy` provides a bracket-and-pursuit reference opponent:
 
 - Visible hostiles are distributed across shooters instead of every aircraft collapsing on one target.
 - Aircraft use alternating bracket angles at range and collapse toward direct pursuit inside the weapon envelope.
 - Teammates use vertical deconfliction and boundary avoidance so the formation does not trivially self-destruct.
 
-This produces a maneuvering opponent that forces the learned team to solve both individual flight control and team-level positioning.
 
 ### Representative rollout
 
@@ -70,7 +69,7 @@ This produces a maneuvering opponent that forces the learned team to solve both 
 
 ### Reference heuristic
 
-`BVRHeuristicPolicy` is bundled directly with AeroJAX. It uses commit/crank/drag engagement phases, local inbound-missile defense, and disciplined missile firing:
+`BVRHeuristicPolicy` uses commit/crank/drag engagement phases, local inbound-missile defense, and staggered missile firing:
 
 - launches inside a practical fraction of the environment's hard launch envelope,
 - prefers good nose-on/aspect opportunities,
@@ -135,7 +134,6 @@ Each sampled waypoint is a team checkpoint:
 - any aircraft loss is a shared failure event and terminates the default cooperative benchmark,
 - each agent observes whether it has already checked into the current waypoint.
 
-This makes Waypoint useful for cooperative navigation, scalable team coordination, curriculum experiments, and control research without an adversarial team.
 
 ### Standalone use
 
@@ -174,7 +172,7 @@ Canonical rewards are designed so numerical return scale does not grow with rost
 - WVR/BVR terminal outcome magnitude and CTF objective magnitude are independent of population size. Waypoint checkpoint and team-failure rewards are also shared fixed team scalars rather than sums over agents.
 - Optional collision, disabled-aircraft, missile-fire, missile-miss, detection, and damage terms use the same team-size normalization when enabled.
 
-This keeps value/advantage targets in a comparable numerical range as scenarios grow. It does **not** remove the large-team credit-assignment problem: in a common-payoff Dec-POMDP, many agents can receive the same team event even when only a local subset causally contributed. Large-scale learning may therefore benefit from curriculum/transfer, centralized training, or locality-aware/counterfactual credit assignment even though the environment reward itself is scale-stable.
+This keeps value/advantage targets in a comparable numerical range as scenarios grow.
 
 ---
 
@@ -190,15 +188,12 @@ Dense detection, damage, progress, heading, formation, missile-fire, missile-mis
 
 Aircraft that were already inactive when a joint action was selected are absorbing and receive zero reward thereafter. An aircraft can still receive the reward for the transition on which it becomes inactive, preserving the consequence of its final action.
 
-For the combat benchmarks, if team 1 is held fixed as a scripted opponent and team 0 is the learning side, the learner-facing problem is naturally interpreted as a cooperative decentralized partially observable control problem / Dec-POMDP over team 0.
 
 ## Built-in scenarios
 
-Use `aerojax.list_scenarios()` to inspect the registry. The canonical research ladder is
-geometric rather than toy-heavy: combat tasks use 8v8, 16v16, 32v32, 64v64, and 128v128,
-while Waypoint uses the analogous 8/16/32/64/128-agent populations. Arena size and episode
-horizon grow with the scale so increasing population does not implicitly turn into a density
-stress test.
+Use `aerojax.list_scenarios()` to inspect the registry. Built-in combat tasks use 8v8,
+16v16, 32v32, 64v64, and 128v128 populations; Waypoint uses the analogous
+8/16/32/64/128-agent sizes. Arena size and episode horizon increase with population.
 
 ### WVR
 
@@ -310,15 +305,11 @@ final_states = jax.jit(jax.vmap(match.run))(keys)
 # Use match.rollout(key) only when the full observation/action/reward trajectory is needed.
 ```
 
-### Policy interface and future self-play
+### Policy interface
 
-`PolicyMatch` accepts any JAX-native team policy implementing the `TeamPolicy`
-protocol. Trainable parameters and recurrent state are explicit PyTrees rather than
-hidden mutable object state. Policy parameters are runtime arguments to
-`PolicyMatch.reset`, `step`, `run`, and `rollout`, so a future league manager can select
-historical/self-play parameter sets without changing AeroJAX. League orchestration,
-checkpoint pools, opponent sampling, and ratings intentionally remain training-framework
-concerns.
+`PolicyMatch` accepts any JAX-native team policy implementing the `TeamPolicy` protocol.
+Trainable parameters and recurrent state are explicit PyTrees passed at runtime, keeping
+policy composition compatible with `jit`, `vmap`, and `lax.scan`.
 
 ## Custom scenarios
 
@@ -351,7 +342,7 @@ env = builder.make(limit_z=25.0, max_episode_length=800)
 
 ## Testing
 
-The test suite covers reset/step behavior, aircraft physics, WVR combat geometry and rewards, BVR radar/tracking/missile logic, CTF objective behavior, Waypoint cooperation, scenario construction, JIT/vectorization invariants, native policy composition, heuristic-vs-heuristic rollout, reward scaling, and small-N dense test oracles against the tiled production paths.
+The test suite covers environment dynamics, combat and objective logic, observations and rewards, locality/scaling invariants, scenario construction, and JAX policy composition.
 
 ```bash
 pytest

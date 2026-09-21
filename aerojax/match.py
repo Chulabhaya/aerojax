@@ -73,11 +73,9 @@ def _set_team_control_mode(env: Any, team_id: int, mode: AircraftControlMode) ->
 
 
 class PolicyMatch:
-    """Compose two policies into a fully JAX-native AeroJAX match.
+    """Compose two policies into a JAX-native AeroJAX match.
 
-    Policy parameters are explicit runtime arguments. A future league manager can
-    therefore select or swap parameter PyTrees without changing AeroJAX or hiding
-    mutable state in policy objects.
+    Policy parameters and recurrent state are explicit runtime PyTrees.
     """
 
     def __init__(self, env: Any, team0_policy: TeamPolicy, team1_policy: TeamPolicy):

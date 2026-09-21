@@ -1,9 +1,4 @@
-"""Scenario builder and built-in task registry for AeroJAX.
-
-The registry intentionally exposes only task-explicit scenarios. WVR, BVR, and
-Waypoint environments are separate classes with different observations, rewards,
-and state schemas, so scenario names should make the task family unambiguous.
-"""
+"""Scenario builder and built-in task registry for AeroJAX."""
 
 from __future__ import annotations
 

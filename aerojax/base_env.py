@@ -558,8 +558,6 @@ class AeroJAXBase(ABC):
         v_max = self.v_max  # m/s - maximum airspeed
         z_max = self.z_max  # km - maximum altitude
 
-        # State unpacking.
-
         # Position in km.
         x, y, z = state["x"], state["y"], state["z"]
 
@@ -585,10 +583,6 @@ class AeroJAXBase(ABC):
         # Altitude setpoint maps [-1, 1] to [0, z_max] km.
         altitude_setpoint = 0.5 * (action_clipped[..., 2] + 1.0) * z_max
 
-        # Heading controller with rate limits.
-        # Proportional controller: commands turn rate proportional to heading error
-        # Rate-limited to prevent unrealistic instantaneous turns
-
         heading_gain = jnp.asarray(1.2)  # 1/s - proportional gain
         max_heading_rate = jnp.asarray(0.8)  # rad/s - maximum turn rate (~46°/s)
 
@@ -602,12 +596,6 @@ class AeroJAXBase(ABC):
 
         # Integrate heading rate.
         heading_next = _wrap_pi(heading + dt * heading_rate_cmd)
-
-        # Cascaded altitude-to-flight-path controller.
-        # Two-stage cascade:
-        # 1. Altitude error → Desired climb rate (proportional with limits)
-        # 2. Desired climb rate → Desired flight path angle (kinematic conversion)
-        # First-order lag filter applied for smooth flight path angle transitions
 
         altitude_gain = jnp.asarray(1.6)  # 1/s - proportional gain for altitude error
         max_climb_rate_kms = jnp.asarray(0.08)  # km/s ≈ 80 m/s - maximum vertical speed
@@ -649,9 +637,6 @@ class AeroJAXBase(ABC):
             dt, 1e-6
         )
 
-        # Speed controller with gravity compensation.
-        # Exponentially track target speed while accounting for gravity.
-
         speed_time_constant = jnp.asarray(1.0)  # s - speed response time constant
 
         # Exponential blend factor for smooth convergence.
@@ -669,10 +654,6 @@ class AeroJAXBase(ABC):
         v_next = jnp.clip(
             v + speed_blend * (speed_setpoint - v) + gravity_speed_change, v_min, v_max
         )
-
-        # Infer load factor and bank angle from commanded motion.
-        # Infer bank angle and load factor from commanded maneuver.
-        # Coordinated-turn equations keep derived G-loads and roll angles plausible.
 
         # For coordinated turn with changing flight path angle:
         # Vertical acceleration component: a_z = g·[cos(γ) + (V/g)·γ̇]
@@ -694,10 +675,6 @@ class AeroJAXBase(ABC):
         # Bank angle comes from lateral versus vertical acceleration.
         roll_angle = jnp.arctan2(accel_y_component, accel_z_component)
 
-        # Estimate angle of attack from load factor.
-        # Approximate angle of attack from load factor.
-        # Higher G-load requires higher AoA to generate lift.
-
         aoa_gain = jnp.asarray(0.08)  # rad per g - empirical gain
         angle_of_attack_next = jnp.clip(
             aoa_gain * (load_factor - 1.0),
@@ -711,9 +688,6 @@ class AeroJAXBase(ABC):
             self.pitch_angle_min,
             self.pitch_angle_max,
         )
-
-        # Integrate heuristic aircraft position.
-        # Compute velocity components and integrate position.
 
         # Horizontal velocity component in m/s.
         velocity_horizontal = v_next * jnp.cos(flight_path_angle_next)
@@ -732,10 +706,6 @@ class AeroJAXBase(ABC):
         x_next = x + dt * vx_kms
         y_next = y + dt * vy_kms
         z_next = z + dt * vz_kms
-
-        # Compute display-only control surface indicators.
-        # Compute virtual control-surface deflections for display/logging only.
-        # These values do not feed back into the heuristic physics.
 
         throttle_time_constant = 0.8  # s - throttle response time
         throttle_blend = 1.0 - jnp.exp(-dt / throttle_time_constant)
@@ -756,9 +726,6 @@ class AeroJAXBase(ABC):
         # Map load factor to elevator deflection [-1, 1].
         # Reference: n=6g → full pull (5g above 1g baseline)
         elevator_cmd = jnp.clip((load_factor - 1.0) / 5.0, -1.0, 1.0)
-
-        # Preserve dead aircraft state.
-        # Freeze dead aircraft at their previous state values.
 
         x_next = alive * x_next + (1.0 - alive) * state["x"]
         y_next = alive * y_next + (1.0 - alive) * state["y"]
@@ -822,10 +789,8 @@ class AeroJAXBase(ABC):
         coupling term. Speed evolves from thrust, parasitic drag, induced turn drag,
         and climb/dive gravity energy exchange.
 
-        The model is deliberately simplified, but it preserves the energy-management
-        cues needed by both WVR maneuvering and BVR missile lofting. All operations are
-        static-shape array updates with masking for dead aircraft, so the kernel remains
-        natural to ``jit`` and ``vmap``.
+        The model is simplified and uses static-shape array updates with masking for
+        inactive aircraft.
 
         Args:
             state: Single-agent aircraft state.
@@ -851,14 +816,10 @@ class AeroJAXBase(ABC):
         # Velocity vector (m/s)
         vx, vy, vz = state["vx"], state["vy"], state["vz"]
 
-        # Decode learned controls.
-
         action_clipped = jnp.clip(action, -1.0, 1.0)
         aileron_cmd = action_clipped[..., 0]  # Roll rate command
         elevator_cmd = action_clipped[..., 1]  # Angle of attack rate command
         throttle_cmd = action_clipped[..., 2]  # Thrust command
-
-        # Process raw control commands.
 
         # Aileron → Roll rate (rad/s)
         roll_rate_cmd = aileron_cmd * self.roll_rate_max
@@ -874,13 +835,8 @@ class AeroJAXBase(ABC):
         # Throttle → Thrust fraction [0, 1]
         thrust_fraction = 0.5 * (throttle_cmd + 1.0)
 
-        # Integrate bank angle.
-        # Integrate roll rate and clamp to maximum bank angle
         roll_next = _wrap_pi(roll + roll_rate_cmd * self.time_delta)
         roll_next = jnp.clip(roll_next, -self.roll_cmd_max, self.roll_cmd_max)
-
-        # Update speed with thrust, drag, and gravity.
-        # Speed changes based on thrust, drag, and gravity components
 
         # Thrust acceleration (m/s²)
         # Heterogeneous agents have different thrust capabilities via max_thrust multiplier
@@ -928,13 +884,6 @@ class AeroJAXBase(ABC):
         heading_rate = -self.turn_gain * self.g * jnp.tan(roll_next) / v_safe
         heading_rate = jnp.clip(heading_rate, -self.max_yaw_rate, self.max_yaw_rate)
         heading_next = _wrap_pi(heading + heading_rate * self.time_delta)
-
-        # Velocity Direction Evolution.
-        # The velocity direction evolves based on:
-        # 1. Previous velocity direction
-        # 2. Gravity pull (downward bias)
-        # 3. Alignment toward nose direction (aerodynamic forces)
-        # 4. Flight path angle limits (physical constraints)
 
         # Recover current velocity direction.
         velocity_magnitude = jnp.linalg.norm(velocity_vector, axis=-1)
@@ -1015,8 +964,6 @@ class AeroJAXBase(ABC):
         )
         pitch_next = jnp.clip(pitch_next, -jnp.deg2rad(89.5), jnp.deg2rad(89.5))
 
-        # Reconstruct the nose-forward vector.
-        # Compute 3D forward vector from heading and pitch angles
         cos_pitch_next = jnp.cos(pitch_next)
         sin_pitch_next = jnp.sin(pitch_next)
         cos_heading_next = jnp.cos(heading_next)
@@ -1060,9 +1007,6 @@ class AeroJAXBase(ABC):
 
         velocity_dir = jnp.where(needs_clamping[..., None], velocity_dir_clamped, velocity_dir)
 
-        # Reapply flight-path limits after alignment.
-        # After alignment/clamping, re-apply flight path limits to maintain consistency
-
         velocity_horizontal_norm2 = jnp.linalg.norm(velocity_dir[..., :2], axis=-1)
         velocity_track2 = jnp.where(
             velocity_horizontal_norm2 > 1e-6,
@@ -1105,9 +1049,6 @@ class AeroJAXBase(ABC):
             heading_next,
         )
 
-        # Final nose/velocity misalignment guard.
-        # Recompute forward vector with updated heading and re-apply misalignment clamp
-
         cos_pitch_final = jnp.cos(pitch_next)
         sin_pitch_final = jnp.sin(pitch_next)
         cos_heading_final = jnp.cos(heading_next)
@@ -1146,21 +1087,15 @@ class AeroJAXBase(ABC):
             needs_clamping_final[..., None], velocity_dir_clamped_final, velocity_dir
         )
 
-        # Reconstruct the velocity vector.
-        # Combine speed magnitude with finalized velocity direction
         velocity_vector_next = v_next[..., None] * velocity_dir
         vx_next = velocity_vector_next[..., 0]
         vy_next = velocity_vector_next[..., 1]
         vz_next = velocity_vector_next[..., 2]
 
-        # Integrate learned aircraft position.
-        # Integrate velocity to update position (convert m/s to km/s with 0.001 factor)
         x_next = x + vx_next * self.time_delta * 0.001  # km
         y_next = y + vy_next * self.time_delta * 0.001  # km
         z_next = z + vz_next * self.time_delta * 0.001  # km
 
-        # Derive logged flight-path and AoA values.
-        # Compute flight path angle and angle of attack from final velocity and pitch
         flight_path_angle_next = jnp.arcsin(
             jnp.clip(vz_next / jnp.maximum(v_next, 1e-6), -1.0, 1.0)
         )
@@ -1169,8 +1104,6 @@ class AeroJAXBase(ABC):
         # Load factor for observations and logging (from coordinated turn model)
         load_factor_next = load_factor
 
-        # Preserve dead aircraft state.
-        # Freeze dead aircraft at their previous state values.
         x_next = alive * x_next + (1.0 - alive) * x
         y_next = alive * y_next + (1.0 - alive) * y
         z_next = alive * z_next + (1.0 - alive) * z

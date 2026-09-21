@@ -21,10 +21,8 @@ from aerojax.locality import tiled_collision_mask
 class AeroJAXBVRCaptureFlag(AeroJAXBVR):
     """BVR missile-combat environment with a team-0 flag-capture objective.
 
-    The action interface is the same compact BVR interface for every aircraft:
-    ``[aileron, elevator, throttle, fire]``. Observations also share one schema for
-    attackers and defenders so the same policy architecture can be trained for
-    either role and later used in role-swapped self-play.
+    All aircraft use the same ``[aileron, elevator, throttle, fire]`` action layout
+    and a shared attacker/defender observation schema.
     """
 
     def __init__(
