@@ -343,6 +343,7 @@ def test_ctf_step_is_jittable_with_fixed_four_part_state(key):
 def test_bvr_ctf_scenarios_construct_capture_flag_environment():
     """Verify built-in CTF scenarios use the BVR CTF environment class."""
     for name, expected_agents in {
+        "bvr_ctf_4_vs_4": 8,
         "bvr_ctf_8_vs_8": 16,
         "bvr_ctf_16_vs_16": 32,
         "bvr_ctf_32_vs_32": 64,

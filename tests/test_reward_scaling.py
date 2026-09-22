@@ -5,7 +5,7 @@ from aerojax import make_scenario
 from aerojax.wvr_env import AeroJAXWVR
 
 
-@pytest.mark.parametrize("team_size", [8, 16, 32, 64, 128])
+@pytest.mark.parametrize("team_size", [4, 8, 16, 32, 64, 128])
 def test_symmetric_attrition_scale_is_population_invariant(team_size: int) -> None:
     teams = jnp.array([0] * team_size + [1] * team_size, dtype=jnp.int32)
     env = AeroJAXWVR(n_agents=2 * team_size, per_agent_team=teams)
@@ -42,9 +42,11 @@ def test_asymmetric_attrition_is_zero_sum_and_normalized_by_losing_roster() -> N
         "wvr_8_vs_8",
         "wvr_32_vs_32",
         "wvr_128_vs_128",
+        "bvr_4_vs_4",
         "bvr_8_vs_8",
         "bvr_32_vs_32",
         "bvr_128_vs_128",
+        "bvr_ctf_4_vs_4",
         "bvr_ctf_8_vs_8",
         "bvr_ctf_32_vs_32",
         "bvr_ctf_128_vs_128",

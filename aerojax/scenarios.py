@@ -144,9 +144,9 @@ def _team(count: int) -> dict[str, int]:
 
 
 # Canonical research scales use an approximately geometric ladder so experiments can
-# probe population growth without carrying toy 1v1/2v2/4v4 benchmarks in the public
-# registry. Arena area grows approximately with population to avoid increasing density
-# solely as a side effect of scaling the team size.
+# probe population growth without changing encounter density solely as a side effect
+# of team size. BVR/CTF also expose a 4v4 diagnostic scale; its ~70 km arena preserves
+# approximately the same aircraft density as the 8v8 100 km baseline.
 _WVR_SCALE_SPECS: dict[int, tuple[int, int]] = {
     8: (30, 10_000),
     16: (40, 12_000),
@@ -155,6 +155,7 @@ _WVR_SCALE_SPECS: dict[int, tuple[int, int]] = {
     128: (100, 20_000),
 }
 _BVR_SCALE_SPECS: dict[int, tuple[int, int]] = {
+    4: (70, 10_000),
     8: (100, 10_000),
     16: (120, 12_000),
     32: (165, 15_000),

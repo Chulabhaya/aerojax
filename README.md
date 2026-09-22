@@ -16,8 +16,8 @@ Each task family has its own observations, state schema, rewards, and terminal c
 | Environment | Class | Core task | Action space | AeroJAX reference policy | Representative built-ins |
 | --- | --- | --- | --- | --- | --- |
 | WVR | `AeroJAXWVR` | Close-range dogfight with cone-based sensing and direct lock-on damage | 3 continuous flight controls | `WVRHeuristicPolicy`: bracket + pursuit | `wvr_8_vs_8` … `wvr_128_vs_128` |
-| BVR | `AeroJAXBVR` | Radar-track combat with explicit missiles | `[aileron, elevator, throttle, fire]` | `BVRHeuristicPolicy`: commit/crank/drag + missile defense + disciplined fire | `bvr_8_vs_8` … `bvr_128_vs_128` |
-| BVR CTF | `AeroJAXBVRCaptureFlag` | Cooperative attackers penetrate and hold the defended flag zone | `[aileron, elevator, throttle, fire]` | `CTFHeuristicPolicy`: objective attacker / screened defender | `bvr_ctf_8_vs_8` … `bvr_ctf_128_vs_128` |
+| BVR | `AeroJAXBVR` | Radar-track combat with explicit missiles | `[aileron, elevator, throttle, fire]` | `BVRHeuristicPolicy`: commit/crank/drag + missile defense + disciplined fire | `bvr_4_vs_4` … `bvr_128_vs_128` |
+| BVR CTF | `AeroJAXBVRCaptureFlag` | Cooperative attackers penetrate and hold the defended flag zone | `[aileron, elevator, throttle, fire]` | `CTFHeuristicPolicy`: objective attacker / screened defender | `bvr_ctf_4_vs_4` … `bvr_ctf_128_vs_128` |
 | Waypoint | `AeroJAXWaypoint` | One team cooperatively completes checkpoints | 3 continuous flight controls | No adversarial reference policy | `waypoint_8_agent` … `waypoint_128_agent` |
 
 > AeroJAX includes its environment definitions and reference policies directly; external training frameworks are optional integrations.
@@ -191,9 +191,10 @@ Aircraft that were already inactive when a joint action was selected are absorbi
 
 ## Built-in scenarios
 
-Use `aerojax.list_scenarios()` to inspect the registry. Built-in combat tasks use 8v8,
-16v16, 32v32, 64v64, and 128v128 populations; Waypoint uses the analogous
-8/16/32/64/128-agent sizes. Arena size and episode horizon increase with population.
+Use `aerojax.list_scenarios()` to inspect the registry. WVR uses 8v8 through 128v128.
+BVR and BVR CTF additionally expose 4v4 diagnostic scenarios; the 4v4 arena is 70 km
+per side to approximately preserve the aircraft density of the 8v8 100 km baseline.
+Waypoint uses 8/16/32/64/128-agent sizes.
 
 ### WVR
 
@@ -208,6 +209,7 @@ wvr_128_vs_128
 ### BVR
 
 ```text
+bvr_4_vs_4
 bvr_8_vs_8
 bvr_16_vs_16
 bvr_32_vs_32
@@ -218,6 +220,7 @@ bvr_128_vs_128
 ### BVR Capture-the-Flag
 
 ```text
+bvr_ctf_4_vs_4
 bvr_ctf_8_vs_8
 bvr_ctf_16_vs_16
 bvr_ctf_32_vs_32

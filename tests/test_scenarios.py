@@ -16,8 +16,8 @@ from aerojax import (
 
 EXPECTED_SCENARIOS = [
     *[f"wvr_{size}_vs_{size}" for size in (8, 16, 32, 64, 128)],
-    *[f"bvr_{size}_vs_{size}" for size in (8, 16, 32, 64, 128)],
-    *[f"bvr_ctf_{size}_vs_{size}" for size in (8, 16, 32, 64, 128)],
+    *[f"bvr_{size}_vs_{size}" for size in (4, 8, 16, 32, 64, 128)],
+    *[f"bvr_ctf_{size}_vs_{size}" for size in (4, 8, 16, 32, 64, 128)],
     *[f"waypoint_{size}_agent" for size in (8, 16, 32, 64, 128)],
 ]
 
@@ -69,12 +69,25 @@ def test_scenario_builder_can_select_waypoint_environment():
     assert env.n_agents == 1
 
 
-def test_large_builtin_scenarios_use_one_bounded_local_aircraft_schema():
-    """Large built-ins keep ego plus at most eight other aircraft rows."""
+def test_bvr_four_vs_four_uses_density_matched_arena():
+    """The 4v4 BVR diagnostics preserve density and expose the full local roster."""
+    for name in ("bvr_4_vs_4", "bvr_ctf_4_vs_4"):
+        env = make_scenario(name)
+        assert env.n_agents == 8
+        assert env.n_agents_team0 == 4
+        assert env.n_agents_team1 == 4
+        assert env.limits[:2] == (70, 70)
+        assert env.max_episode_length == 10_000
+        assert env.local_aircraft_capacity == 8
+        assert env.max_agent_in_vec_obs == 8
+
+
+def test_builtin_scenarios_use_one_bounded_local_aircraft_schema():
+    """Built-ins keep ego plus at most eight other aircraft rows."""
     cases = [
         *[(f"wvr_{size}_vs_{size}", 2 * size) for size in (8, 16, 32, 64, 128)],
-        *[(f"bvr_{size}_vs_{size}", 2 * size) for size in (8, 16, 32, 64, 128)],
-        *[(f"bvr_ctf_{size}_vs_{size}", 2 * size) for size in (8, 16, 32, 64, 128)],
+        *[(f"bvr_{size}_vs_{size}", 2 * size) for size in (4, 8, 16, 32, 64, 128)],
+        *[(f"bvr_ctf_{size}_vs_{size}", 2 * size) for size in (4, 8, 16, 32, 64, 128)],
         *[(f"waypoint_{size}_agent", size) for size in (8, 16, 32, 64, 128)],
     ]
     for name, expected_agents in cases:
