@@ -125,8 +125,8 @@ def test_track_quality_builds_slowly_at_scan_edge_and_decays_when_lost():
     assert decayed_track[1, 0] < 0.5
 
 
-def test_radar_track_decays_and_masks_dead_targets():
-    """Verify radar tracks decay and are masked for dead targets."""
+def test_radar_track_decays_without_revealing_hidden_target_death():
+    """Hidden target death supplies no fresh evidence; dead observers lose their files."""
     env = make_bvr_env(radar_track_gain=0.0, radar_track_decay=5.0)
     prev_track = jnp.array([[0.0, 0.8], [0.7, 0.0]], dtype=jnp.float32)
     state = make_bvr_state(
@@ -142,7 +142,7 @@ def test_radar_track_decays_and_masks_dead_targets():
 
     track = dense_radar_track_from_file(env, env._update_radar_track_file(agent_state, state[2]))
 
-    assert track[1, 0] == 0.0  # Dead target is immediately invalid.
+    assert jnp.isclose(track[1, 0], 0.2)  # Decays normally without a hidden death cue.
     assert track[0, 1] == 0.0  # Dead observer cannot keep tracks either.
 
 

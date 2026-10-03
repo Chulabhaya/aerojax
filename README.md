@@ -34,7 +34,7 @@ Each task family has its own observations, state schema, rewards, and terminal c
 
 - Agents receive partial observations built from visible aircraft plus ego attitude.
 - Detection is controlled by visual range and horizontal/vertical view cones.
-- Weapon effectiveness uses a narrower damage cone and sustained tracking time.
+- Weapon effectiveness uses a narrower damage cone and sustained tracking time. Damage ramps from zero at `min_tracking_time` to the configured peak `damage_per_second` at `max_tracking_time`. The default peak is `0.7 health/s`, preserving the previous default realized damage curve.
 - Close-range contact, collisions, boundaries, and optional obstacle maps are handled directly in the environment.
 - The canonical benchmark reward is a **sparse common-payoff team signal**: discrete attrition events and the terminal outcome dominate, while dense detection/damage/progress shaping is disabled by default.
 
@@ -60,9 +60,9 @@ Each task family has its own observations, state schema, rewards, and terminal c
 ### Task mechanics
 
 - Each aircraft maintains radar-track information rather than receiving omniscient enemy state.
-- Radar tracks have memory and quality, so launch opportunities depend on the information state available to the shooter.
-- Missiles are explicit fixed-slot simulation objects with guidance, seeker, fuse, lifetime/energy, and hit/miss logic.
-- The fire action is a **request**; the environment gates invalid launches using track quality, range, target availability, and remaining ammunition.
+- Radar tracks store last-measured position, velocity, heading, speed and health, with quality and measurement age. Lost contacts predict constant-velocity motion and decay; retaining an ID does not reveal current hidden state or death. Datalink shares these records.
+- Missiles are explicit fixed-slot simulation objects with assigned-target guidance, proximity fuse, lifetime/energy, and hit/miss logic. Guidance uses the assigned target's physical state; seeker acquisition, notching and terrain occlusion are not modeled. Inbound warnings are perfect assigned-target warnings.
+- The automatically allocated firing target is marked in the aircraft rows, using the same own-file estimate as launch gating and the reference policy. The fire action is a **request**; the environment gates invalid launches using track quality, range, target availability, and remaining ammunition.
 - Missile launches have a physical per-aircraft cooldown (2.5 seconds by default), exposed through the fire action mask, so neither learned nor scripted policies can dump a magazine unrealistically.
 - BVR uses the same victory definition as WVR: eliminating the opposing team while retaining at least one survivor. Timeout or complete missile exhaustion may terminate an episode for efficiency, but if both teams still have survivors the result is a draw; partial success is represented by the attrition reward.
 - The default benchmark reward is sparse and shared within each team: attrition events plus the terminal outcome, with missile-fire/miss and other dense shaping terms disabled unless explicitly enabled.
@@ -156,7 +156,7 @@ The default scale controls are:
 - `interaction_tile_size=32`: scan physical targets in fixed-width blocks for exact interactions without materializing full `N x N` temporary geometry.
 - BVR uses fixed-capacity radar/fused-contact and inbound-missile files rather than population-sized track tensors.
 
-Tiling is an implementation-memory strategy, not a spatial approximation. Exact operations such as collision checks still scan every physical aircraft. Nearest-contact selection also scans the full world, but continuously retains only the best fixed number of contacts. Consequently, temporary interaction memory scales approximately as `O(N * tile_size)` rather than `O(N^2)`, while retained local information scales as `O(N * capacity)`.
+Tiling is an implementation-memory strategy, not a spatial approximation. Exact operations such as collision checks still scan every physical aircraft. Nearest-contact selection also scans the full world, but continuously retains only the best fixed number of contacts. Consequently, temporary interaction memory scales as `O(N * tile_size)` for geometry or `O(N * tile_size * capacity)` for datalink reports rather than retaining `O(N^2)` histories, while retained local information scales as `O(N * capacity)`.
 
 The local capacities determine information available to an agent; `interaction_tile_size` does **not** change environment semantics. Custom callers can use `max_agent_in_vec_obs` when they need an explicit total aircraft-row count (including ego); otherwise `local_aircraft_capacity` is the preferred scale control.
 
@@ -186,8 +186,12 @@ The canonical multi-agent tasks use sparse **common-payoff** rewards.
 
 Dense detection, damage, progress, heading, formation, missile-fire, missile-miss, and per-step shaping coefficients are zero by default.
 
-Aircraft that were already inactive when a joint action was selected are absorbing and receive zero reward thereafter. An aircraft can still receive the reward for the transition on which it becomes inactive, preserving the consequence of its final action.
+Every member of the **initial team roster** receives the same immediate team reward until the episode ends, including already-dead aircraft. Death makes physical actions inert; it does not truncate the cooperative return or remove credit for an earlier sacrifice. The native five-return API's `dones` describes aircraft inactivity; `episode_done` describes task completion. `env.return_continuation(episode_done)` provides the native 0/1 bootstrap mask. Wrappers pass both rewards and this mask through unchanged. Finite scenario horizons end the task; gamma is applied once by the learner.
 
+
+## Benchmark protocol and migration
+
+Version 5 changes the cooperative-return contract and BVR state/observation schemas. Do not resume version-4 checkpoints or mix their results with version-5 runs. [BENCHMARK.md](BENCHMARK.md) defines the standalone protocol, observation layout, physical abstractions, reference controllers, scaling limits and validation requirements. `aerojax.BENCHMARK_PROTOCOL` exposes the shared `gamma=0.9999`, reference GAE `lambda=0.95`, and `dt=0.1 s`. Lambda is experiment metadata for learners using GAE, not a simulator dependency.
 
 ## Built-in scenarios
 
@@ -284,7 +288,8 @@ from aerojax import make_scenario, with_heuristic_opponent
 env = with_heuristic_opponent(make_scenario("bvr_8_vs_8"), learner_team=0)
 obs, state = env.reset(key)  # obs contains only team 0
 mask = env.action_availability(state)
-obs, state, reward, dones, done = env.step(state, learner_actions, key)
+obs, state, reward, aircraft_dones, done = env.step(state, learner_actions, key)
+continuation = env.return_continuation(done)
 ```
 
 `OpponentEnv` itself is pure JAX and keeps the complete all-agent observation in

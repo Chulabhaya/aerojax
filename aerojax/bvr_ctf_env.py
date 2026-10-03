@@ -128,13 +128,14 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         self.capture_hold_time = float(capture_hold_time)
         self.reward_ctf_win = reward_ctf_win
         self.reward_ctf_loss = reward_ctf_loss
-        self.obs_var_ctf_ego_count = 10
+        self.obs_var_ctf_ego_count = 11
 
         observation_dim = (
             self.obs_var_shared_count
             + self.obs_var_ego_count
             + self.obs_var_bvr_ego_count
             + self.obs_var_inbound_missile_count
+            + self.obs_var_bvr_contact_count
             + self.obs_var_ctf_ego_count
             + self.obs_var_obstacle_count
         )
@@ -249,6 +250,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
                     0.0,
                     1.0,
                 ),
+                flag_size[1] / self.limits[1],
             ],
             dtype=jnp.float32,
         )
@@ -383,13 +385,11 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             auxiliary_reward = (
                 auxiliary_reward
                 + self.reward_defeat_one_opponent
-                * self._share_team_scalars(team0_attrition, team1_attrition, alive_pre)
+                * self._share_team_scalars(team0_attrition, team1_attrition)
             )
         if self.reward_idle > 0:
             idle_scalar = -self.reward_idle * 0.01 * self.time_delta
-            auxiliary_reward = auxiliary_reward + self._share_team_scalars(
-                idle_scalar, idle_scalar, alive_pre
-            )
+            auxiliary_reward = auxiliary_reward + self._share_team_scalars(idle_scalar, idle_scalar)
         if self.reward_collision_agent > 0:
             team0_collisions = self._team_sum(
                 collided.astype(jnp.float32), 0
@@ -400,7 +400,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             auxiliary_reward = (
                 auxiliary_reward
                 - self.reward_collision_agent
-                * self._share_team_scalars(team0_collisions, team1_collisions, alive_pre)
+                * self._share_team_scalars(team0_collisions, team1_collisions)
             )
         if self.reward_collision_obstacle > 0:
             obstacle_events = (out_of_bounds + hit_box) * alive_pre
@@ -410,7 +410,6 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
                 * self._share_team_scalars(
                     self._team_sum(obstacle_events, 0) * self._team_event_scale(0),
                     self._team_sum(obstacle_events, 1) * self._team_event_scale(1),
-                    alive_pre,
                 )
             )
         if self.reward_agent_disabled > 0:
@@ -420,7 +419,6 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
                 * self._share_team_scalars(
                     team0_losses * self._team_event_scale(0),
                     team1_losses * self._team_event_scale(1),
-                    alive_pre,
                 )
             )
         if self.reward_missile_fire > 0:
@@ -430,7 +428,6 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
                 * self._share_team_scalars(
                     self._team_sum(launch_count_by_agent, 0) * self._team_event_scale(0),
                     self._team_sum(launch_count_by_agent, 1) * self._team_event_scale(1),
-                    alive_pre,
                 )
             )
         if self.reward_missile_miss > 0:
@@ -440,7 +437,6 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
                 * self._share_team_scalars(
                     self._team_sum(miss_by_owner, 0) * self._team_event_scale(0),
                     self._team_sum(miss_by_owner, 1) * self._team_event_scale(1),
-                    alive_pre,
                 )
             )
 
@@ -450,7 +446,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         team1_terminal = self.reward_ctf_win * defender_win.astype(
             jnp.float32
         ) - self.reward_ctf_loss * flag_captured.astype(jnp.float32)
-        terminal_reward = self._share_team_scalars(team0_terminal, team1_terminal, alive_pre)
+        terminal_reward = self._share_team_scalars(team0_terminal, team1_terminal)
         reward = map_state["aux_rewards_factor"] * auxiliary_reward + terminal_reward
 
         agent_states = {

@@ -249,7 +249,7 @@ def test_damage_tracking_has_min_time_reset_and_max_saturation():
     )
     assert wvr_track_quality(broken_state[0], observer=0, target=1) == 0.0
 
-    # At/above max tracking time, damage multiplier saturates at max-min.
+    # At/above max tracking time, damage multiplier saturates at one.
     saturated_tracked = jnp.zeros((2, 2), dtype=jnp.float32).at[1, 0].set(env.max_tracking_time)
     saturated = make_state(
         env,
@@ -260,9 +260,7 @@ def test_damage_tracking_has_min_time_reset_and_max_saturation():
         tracked=saturated_tracked,
     )
     _, saturated_next, _, _, _ = env.step(saturated, actions, jax.random.PRNGKey(100))
-    expected_drop = (
-        (env.max_tracking_time - env.min_tracking_time) * env.damage_per_second * env.time_delta
-    )
+    expected_drop = env.damage_per_second * env.time_delta
     np.testing.assert_allclose(
         float(saturated_next[0]["health"][1]), 1.0 - expected_drop, atol=1e-6
     )

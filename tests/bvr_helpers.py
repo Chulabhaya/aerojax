@@ -94,7 +94,9 @@ def dense_radar_track_step_reference(
     radar_score = range_score * az_score * el_score * can_track
     no_evidence = (radar_score <= 0.0).astype(jnp.float32)
     delta = radar_score * env.radar_track_gain - no_evidence * env.radar_track_decay
-    return jnp.clip(previous_track + env.time_delta * delta, 0.0, 1.0) * can_track
+    return (
+        jnp.clip(previous_track + env.time_delta * delta, 0.0, 1.0) * enemy_pairs * alive[None, :]
+    )
 
 
 def make_bvr_state(
@@ -192,6 +194,15 @@ def make_bvr_state(
         "aux_rewards_factor": jnp.float32(1.0),
         "episode_length": jnp.int32(episode_length),
     }
+    # Explicit preexisting tracks in fixtures represent measured contacts. Production
+    # observation/fire paths must never fill a missing record from hidden truth.
+    if bvr_overrides is None or "radar_track_state" not in bvr_overrides:
+        valid = bvr_state["radar_track_ids"] >= 0
+        bvr_state["radar_track_state"] = jnp.where(
+            valid[..., None],
+            env._measure_track_states(agent_state, bvr_state["radar_track_ids"]),
+            0.0,
+        )
     return agent_state, map_state, bvr_state
 
 
@@ -227,6 +238,16 @@ def set_head_on_state(state):
     quality = quality.at[0, 0].set(1.0).at[1, 0].set(1.0)
     bvr_state = {**bvr_state, "radar_track_ids": ids, "radar_track": quality}
     agent_state = {**agent_state, "tracked_ids": ids, "tracked": quality}
+    valid = bvr_state["radar_track_ids"] >= 0
+    safe = jnp.clip(bvr_state["radar_track_ids"], 0, agent_state["x"].shape[0] - 1)
+    measured = jnp.stack(
+        [
+            agent_state[name][safe]
+            for name in ("x", "y", "z", "vx", "vy", "vz", "heading", "v", "health")
+        ],
+        axis=-1,
+    )
+    bvr_state = {**bvr_state, "radar_track_state": jnp.where(valid[..., None], measured, 0.0)}
     return agent_state, map_state, bvr_state
 
 

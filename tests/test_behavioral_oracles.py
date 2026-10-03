@@ -46,7 +46,8 @@ def _dense_wvr_oracle(
     track = jnp.where(locked, previous_track + env.time_delta, 0.0)
     damage_multiplier = jnp.where(
         locked,
-        jnp.clip(track, env.min_tracking_time, env.max_tracking_time) - env.min_tracking_time,
+        (jnp.clip(track, env.min_tracking_time, env.max_tracking_time) - env.min_tracking_time)
+        / (env.max_tracking_time - env.min_tracking_time),
         0.0,
     )
     detected_count = jnp.sum(detected, axis=0).astype(jnp.float32)

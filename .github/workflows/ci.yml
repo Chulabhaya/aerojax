@@ -88,6 +88,8 @@ jobs:
           - tests/test_physics_oracle.py
           - tests/test_heuristic_physics_behavior.py
           - tests/test_behavioral_oracles.py
+          - tests/test_environment_contract.py
+          - tests/test_information_contract.py
           - tests/test_wvr_core_env.py
           - tests/test_wvr_combat_geometry.py
           - tests/test_wvr_sensors_rewards.py

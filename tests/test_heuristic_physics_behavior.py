@@ -107,7 +107,7 @@ def test_heuristic_autopilot_reduces_heading_speed_and_altitude_errors() -> None
         )
         assert np.isfinite(values).all()
         assert env.v_min <= float(state["v"][0]) <= env.v_max
-        assert 0.1 <= float(state["n"][0]) <= 12.0
+        assert float(state["n"][0]) >= 0.0  # Inferred load, without a fictitious display cap.
 
     assert abs(float(_wrap_pi(heading_target - state["heading"][0]))) < initial_heading_error
     assert abs(speed_target - float(state["v"][0])) < initial_speed_error
@@ -197,7 +197,7 @@ def test_heuristic_long_rollout_preserves_velocity_and_attitude_invariants() -> 
         assert (
             env.angle_of_attack_min <= float(state["angle_of_attack"][0]) <= env.angle_of_attack_max
         )
-        assert 0.1 <= float(state["n"][0]) <= 12.0
+        assert float(state["n"][0]) >= 0.0  # Inferred load, without a fictitious display cap.
 
 
 def test_mixed_200_aircraft_physics_dispatch_jits_with_heuristic_opponent() -> None:

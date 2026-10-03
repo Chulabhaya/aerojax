@@ -45,6 +45,16 @@ def _neutral_observation(env, *, target_range: float) -> jax.Array:
         (0.0 - env.pitch_angle_min) / (env.pitch_angle_max - env.pitch_angle_min)
     )
     obs = obs.at[0, ego + 3].set((0.0 - env.roll_min) / (env.roll_max - env.roll_min))
+    if isinstance(env, AeroJAXBVR):
+        metadata = (
+            ego
+            + env.obs_var_ego_count
+            + env.obs_var_bvr_ego_count
+            + env.obs_var_inbound_missile_count
+        )
+        # This synthetic contact is fresh, in the own radar file, and the
+        # automatic launch target exposed by the native observation contract.
+        obs = obs.at[0, metadata : metadata + 4].set(jnp.array([1.0, 0.0, 1.0, 1.0]))
     return obs
 
 

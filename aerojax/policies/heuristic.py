@@ -324,7 +324,6 @@ class _ReferenceHeuristic:
         obs: jax.Array,
         action_mask: jax.Array,
         step: jax.Array,
-        assigned: tuple[jax.Array, ...],
         context: _ObservationContext | None = None,
     ) -> jax.Array:
         if self.action_dim < 4:
@@ -338,7 +337,11 @@ class _ReferenceHeuristic:
         heading = context.heading
         speed = context.speed
         fpa = context.fpa
-        target_x, target_y, target_z, target_range, has_target = assigned
+        # BVR firing follows the simulator's advertised own-file target. The
+        # steering objective may differ (for example the defended CTF flag).
+        target_x, target_y, target_z, target_range, has_target = self._fire_control_target(
+            obs, context
+        )
         tx, ty, tz = target_x - ego_x, target_y - ego_y, target_z - ego_z
 
         horizontal = speed * jnp.cos(fpa)
@@ -361,6 +364,41 @@ class _ReferenceHeuristic:
         want_fire = has_target & in_envelope & cadence & action_mask[:, fire_slot]
         fire = jnp.where(want_fire, 1.0, 0.0).astype(jnp.float32)
         return jnp.concatenate([flight, fire[:, None]], axis=1)
+
+    def _fire_control_target(
+        self, obs: jax.Array, context: _ObservationContext
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Decode the marked firing contact using only actor-visible observations."""
+        if self.env.max_agent_in_vec_obs <= 1:
+            return (
+                context.ego_x,
+                context.ego_y,
+                context.ego_z,
+                jnp.full_like(context.ego_x, jnp.inf),
+                jnp.zeros_like(context.alive),
+            )
+        start = (
+            self.env.obs_var_shared_count
+            + self.env.obs_var_ego_count
+            + self.env.obs_var_bvr_ego_count
+            + self.env.obs_var_inbound_missile_count
+        )
+        metadata = obs[:, start : start + self.env.obs_var_bvr_contact_count].reshape(
+            obs.shape[0], self.env.max_agent_in_vec_obs - 1, 4
+        )
+        marked = metadata[..., 3] > 0.5
+        slot = jnp.argmax(marked, axis=1)
+        rows = jnp.arange(obs.shape[0])
+        dx = context.world_dx[rows, slot]
+        dy = context.world_dy[rows, slot]
+        dz = context.world_dz[rows, slot]
+        return (
+            context.ego_x + dx,
+            context.ego_y + dy,
+            context.ego_z + dz,
+            jnp.sqrt(dx * dx + dy * dy + dz * dz),
+            jnp.any(marked, axis=1),
+        )
 
 
 class WVRHeuristicPolicy(_ReferenceHeuristic):
@@ -446,7 +484,7 @@ class BVRHeuristicPolicy(_ReferenceHeuristic):
             self._local_deconfliction_bias(context),
         )
         return (
-            self._augment_fire(flight, observation, action_mask, step, assigned, context=context),
+            self._augment_fire(flight, observation, action_mask, step, context=context),
             policy_state,
         )
 
@@ -462,6 +500,7 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
             + self.env.obs_var_ego_count
             + self.env.obs_var_bvr_ego_count
             + self.env.obs_var_inbound_missile_count
+            + self.env.obs_var_bvr_contact_count
         )
         ctf = obs[:, start : start + self.env.obs_var_ctf_ego_count]
         bx = ctf[:, 2] * self.env.limits[0]
@@ -476,7 +515,6 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
         context = self._decode_observation(observation)
         enemy_data = self._enemy_data(context)
         ego_x, ego_y, ego_z, *_ = enemy_data
-        assigned = self._assigned_enemy(*enemy_data)
         flag_x, flag_y, flag_z = self._flag_center(observation, context)
         heading = _wrap_pi(jnp.arctan2(flag_y - ego_y, flag_x - ego_x))
         speed = jnp.full_like(heading, 360.0)
@@ -492,7 +530,7 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
             self._local_deconfliction_bias(context),
         )
         return (
-            self._augment_fire(flight, observation, action_mask, step, assigned, context=context),
+            self._augment_fire(flight, observation, action_mask, step, context=context),
             policy_state,
         )
 
@@ -554,9 +592,8 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
             context.alive,
             self._local_deconfliction_bias(context),
         )
-        assigned = self._assigned_enemy(*enemy_data)
         return (
-            self._augment_fire(flight, observation, action_mask, step, assigned, context=context),
+            self._augment_fire(flight, observation, action_mask, step, context=context),
             policy_state,
         )
 

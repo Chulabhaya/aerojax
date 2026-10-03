@@ -195,7 +195,7 @@ def test_wvr_game_win_reward_and_episode_done_after_final_kill():
         heading=[0.0, 0.0],
     )
 
-    _, next_state, reward, dones, episode_done = env.step(
+    observation, next_state, reward, dones, episode_done = env.step(
         state,
         jnp.zeros((env.n_agents, 3), dtype=jnp.float32),
         jax.random.PRNGKey(11),
@@ -204,6 +204,10 @@ def test_wvr_game_win_reward_and_episode_done_after_final_kill():
     assert next_state[0]["alive"][1] == 0.0
     assert reward[0] == 10.0
     assert reward[1] == -10.0
+    assert not bool(jnp.any(next_state[0]["contact_valid"]))
+    assert bool(jnp.all(next_state[0]["tracked_ids"] == -1))
+    assert bool(jnp.all(next_state[0]["tracked"] == 0.0))
+    assert agent_feature_rows(env, observation[0])[1, 0] == 0.0
     assert bool(dones[1])
     assert bool(episode_done)
 
@@ -255,7 +259,7 @@ def test_wvr_max_episode_length_sets_episode_done_on_limit():
 
 
 def test_wvr_sparse_safety_event_is_common_payoff_and_dead_agents_are_inert():
-    """One teammate's discrete failure is shared only by agents active at decision time."""
+    """A discrete failure is shared by the initial team, including inactive aircraft."""
     env = make_env(
         n_agents=5,
         per_agent_team=jnp.array([0, 0, 0, 1, 1], dtype=jnp.int32),
@@ -279,9 +283,9 @@ def test_wvr_sparse_safety_event_is_common_payoff_and_dead_agents_are_inert():
         state, jnp.zeros((5, 3), dtype=jnp.float32), jax.random.PRNGKey(31)
     )
 
-    # One team-0 obstacle event / initial team size 3 -> -2 for active teammates.
+    # One team-0 obstacle event / initial team size 3 -> -2 for every teammate.
     assert reward[0] == -2.0
     assert reward[1] == -2.0
-    assert reward[2] == 0.0
+    assert reward[2] == -2.0
     assert reward[3] == 0.0
     assert reward[4] == 0.0

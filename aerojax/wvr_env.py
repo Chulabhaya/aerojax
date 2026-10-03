@@ -150,6 +150,21 @@ class AeroJAXWVR(AeroJAXBase):
         health = jnp.clip(health, 0, self._per_agent_max_health)
 
         alive = alive * (health > 0)
+        # Sensing preceded simultaneous damage resolution. A visual contact or lock
+        # must not survive a death in that same transition.
+        direct_valid = (
+            direct_valid
+            & (alive[:, None] > 0)
+            & (alive[jnp.clip(direct_ids, 0, num_agents - 1)] > 0)
+        )
+        direct_ids = jnp.where(direct_valid, direct_ids, -1)
+        lock_valid = (
+            (tracked_ids >= 0)
+            & (alive[:, None] > 0)
+            & (alive[jnp.clip(tracked_ids, 0, num_agents - 1)] > 0)
+        )
+        tracked_ids = jnp.where(lock_valid, tracked_ids, -1)
+        tracked = jnp.where(lock_valid, tracked, 0.0)
         alive_team0 = jnp.sum(alive * (teams == 0))
         alive_team1 = jnp.sum(alive * (teams == 1))
 
@@ -176,10 +191,8 @@ class AeroJAXWVR(AeroJAXBase):
             "reward_collision_obstacle": jnp.zeros((num_agents,)),
         }
 
-        # Cooperative Dec-POMDP reward: every aircraft that was active when the
-        # joint action was chosen receives the same scalar reward as its teammates.
-        # Already-dead aircraft are absorbing and receive zero forever. Defaults are
-        # sparse: only attrition and the terminal outcome are non-zero.
+        # Common team return continues for the initial roster after aircraft death.
+        # Defaults are sparse: only attrition and the terminal outcome are non-zero.
         auxiliary_reward = jnp.zeros(num_agents, dtype=jnp.float32)
 
         # Optional static idle biases are aggregated into one team scalar so even
@@ -191,7 +204,7 @@ class AeroJAXWVR(AeroJAXBase):
             self._per_agent_idle_reward * alive_pre, 1
         ) * self._team_event_scale(1)
         auxiliary_reward = auxiliary_reward + self._share_team_scalars(
-            team0_idle_bias, team1_idle_bias, alive_pre
+            team0_idle_bias, team1_idle_bias
         )
 
         team0_losses = alive_team0_pre - alive_team0
@@ -201,7 +214,7 @@ class AeroJAXWVR(AeroJAXBase):
                 team0_losses, team1_losses
             )
             attrition_reward = self.reward_defeat_one_opponent * self._share_team_scalars(
-                team0_attrition, team1_attrition, alive_pre
+                team0_attrition, team1_attrition
             )
             auxiliary_reward = auxiliary_reward + attrition_reward
             reward_info["reward_defeat_one_opponent"] = attrition_reward
@@ -214,7 +227,7 @@ class AeroJAXWVR(AeroJAXBase):
             team0_detection = self._team_sum(detection_raw, 0) * self._team_event_scale(0)
             team1_detection = self._team_sum(detection_raw, 1) * self._team_event_scale(1)
             detection_reward = self.reward_detection * self._share_team_scalars(
-                team0_detection, team1_detection, alive_pre
+                team0_detection, team1_detection
             )
             auxiliary_reward = auxiliary_reward + detection_reward
             reward_info["reward_detection"] = detection_reward
@@ -227,14 +240,14 @@ class AeroJAXWVR(AeroJAXBase):
             team0_damage = self._team_sum(damage_raw, 0) * self._team_event_scale(0)
             team1_damage = self._team_sum(damage_raw, 1) * self._team_event_scale(1)
             damage_reward = self.reward_damage * self._share_team_scalars(
-                team0_damage, team1_damage, alive_pre
+                team0_damage, team1_damage
             )
             auxiliary_reward = auxiliary_reward + damage_reward
             reward_info["reward_damage"] = damage_reward
 
         if self.reward_idle > 0:
             idle_scalar = -self.reward_idle * 0.01 * self.time_delta
-            idle_reward = self._share_team_scalars(idle_scalar, idle_scalar, alive_pre)
+            idle_reward = self._share_team_scalars(idle_scalar, idle_scalar)
             auxiliary_reward = auxiliary_reward + idle_reward
             reward_info["reward_idle"] = idle_reward
 
@@ -247,7 +260,7 @@ class AeroJAXWVR(AeroJAXBase):
                 collided.astype(jnp.float32), 1
             ) * self._team_event_scale(1)
             collision_reward = -self.reward_collision_agent * self._share_team_scalars(
-                team0_collisions, team1_collisions, alive_pre
+                team0_collisions, team1_collisions
             )
             auxiliary_reward = auxiliary_reward + collision_reward
             reward_info["reward_collision_agent"] = collision_reward
@@ -257,7 +270,7 @@ class AeroJAXWVR(AeroJAXBase):
             team0_obstacles = self._team_sum(obstacle_events, 0) * self._team_event_scale(0)
             team1_obstacles = self._team_sum(obstacle_events, 1) * self._team_event_scale(1)
             obstacle_reward = -self.reward_collision_obstacle * self._share_team_scalars(
-                team0_obstacles, team1_obstacles, alive_pre
+                team0_obstacles, team1_obstacles
             )
             auxiliary_reward = auxiliary_reward + obstacle_reward
             reward_info["reward_collision_obstacle"] = obstacle_reward
@@ -266,7 +279,7 @@ class AeroJAXWVR(AeroJAXBase):
             team0_disabled = team0_losses * self._team_event_scale(0)
             team1_disabled = team1_losses * self._team_event_scale(1)
             disabled_reward = -self.reward_agent_disabled * self._share_team_scalars(
-                team0_disabled, team1_disabled, alive_pre
+                team0_disabled, team1_disabled
             )
             auxiliary_reward = auxiliary_reward + disabled_reward
             reward_info["reward_agent_disabled"] = disabled_reward
@@ -278,7 +291,7 @@ class AeroJAXWVR(AeroJAXBase):
             team0_won.astype(jnp.float32) - team1_won.astype(jnp.float32)
         )
         team1_terminal = -team0_terminal
-        terminal_reward = self._share_team_scalars(team0_terminal, team1_terminal, alive_pre)
+        terminal_reward = self._share_team_scalars(team0_terminal, team1_terminal)
         reward_info["reward_game_won"] = terminal_reward
 
         reward = map_state["aux_rewards_factor"] * auxiliary_reward + terminal_reward
@@ -429,8 +442,11 @@ class AeroJAXWVR(AeroJAXBase):
         tracked_ids, _, tracked_valid, tracked = locks
         damage_multiplier = jnp.where(
             tracked_valid,
-            jnp.clip(tracked, self.min_tracking_time, self.max_tracking_time)
-            - self.min_tracking_time,
+            (
+                jnp.clip(tracked, self.min_tracking_time, self.max_tracking_time)
+                - self.min_tracking_time
+            )
+            / (self.max_tracking_time - self.min_tracking_time),
             0.0,
         )
         safe_targets = jnp.clip(tracked_ids, 0, n - 1)

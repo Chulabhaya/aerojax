@@ -9,6 +9,7 @@ Based on Gigastep: https://github.com/mlech26l/gigastep
 """
 
 from .action_spec import ActionBlock, ActionSpec
+from .benchmark import BENCHMARK_PROTOCOL, BenchmarkProtocol
 from .bvr_ctf_env import AeroJAXBVRCaptureFlag
 from .bvr_env import AeroJAXBVR
 from .match import OpponentEnv, PolicyMatch, make_heuristic_match, with_heuristic_opponent
@@ -27,6 +28,8 @@ from .wvr_env import AeroJAXWVR
 __all__ = [
     "ActionBlock",
     "ActionSpec",
+    "BENCHMARK_PROTOCOL",
+    "BenchmarkProtocol",
     "AeroJAXBVR",
     "AeroJAXBVRCaptureFlag",
     "AeroJAXWVR",

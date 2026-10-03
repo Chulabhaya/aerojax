@@ -39,6 +39,8 @@ def observer_target_geometry(
     agent_states: dict,
     target_ids: jax.Array,
     target_valid: jax.Array | None = None,
+    *,
+    target_positions: jax.Array | None = None,
 ) -> dict[str, jax.Array]:
     """Return observer-major geometry for a bounded target set.
 
@@ -50,7 +52,9 @@ def observer_target_geometry(
     n_agents = agent_states["x"].shape[0]
     ids = jnp.asarray(target_ids, dtype=jnp.int32)
     safe = jnp.clip(ids, 0, max(n_agents - 1, 0))
-    if ids.ndim == 1:
+    if target_positions is not None:
+        tx, ty, tz = (target_positions[..., i] for i in range(3))
+    elif ids.ndim == 1:
         tx = agent_states["x"][safe][None, :]
         ty = agent_states["y"][safe][None, :]
         tz = agent_states["z"][safe][None, :]

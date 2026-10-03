@@ -54,7 +54,7 @@ class AeroJAXBase(ABC):
         damage_cone_depth: float = 4.0,
         damage_cone_horizontal_angle: float = jnp.deg2rad(60.0),
         damage_cone_vertical_angle: float = jnp.deg2rad(30.0),
-        damage_per_second: float = 1.0,
+        damage_per_second: float = 0.7,
         min_tracking_time: float = 0.3,
         max_tracking_time: float = 1.0,
         communication_range: float = 8,
@@ -105,7 +105,7 @@ class AeroJAXBase(ABC):
             damage_cone_depth: Weapon range in km. Defaults to 4.0.
             damage_cone_horizontal_angle: Weapon cone horizontal angle in radians. Defaults to 60°.
             damage_cone_vertical_angle: Weapon cone vertical angle in radians. Defaults to 30°.
-            damage_per_second: Damage rate per second. Defaults to 1.0.
+            damage_per_second: Peak damage rate per second after lock-on. Defaults to 0.7.
             min_tracking_time: Minimum lock-on time before damage in seconds. Defaults to 0.3.
             max_tracking_time: Time for maximum damage in seconds. Defaults to 1.0.
             communication_range: Allied communication range in km. Defaults to 8.
@@ -219,6 +219,10 @@ class AeroJAXBase(ABC):
         self.damage_range_sq = (self.damage_cone_depth * (self._per_agent_damage_range**2))[None, :]
         self.damage_cone_horizontal_angle = jnp.clip(damage_cone_horizontal_angle, 0.0, jnp.pi)
         self.damage_cone_vertical_angle = jnp.clip(damage_cone_vertical_angle, 0.0, 0.5 * jnp.pi)
+        if not 0.0 <= min_tracking_time < max_tracking_time:
+            raise ValueError("Require 0 <= min_tracking_time < max_tracking_time.")
+        if damage_per_second < 0.0:
+            raise ValueError("damage_per_second must be nonnegative.")
         self.damage_per_second = damage_per_second
         self.min_tracking_time = min_tracking_time
         self.max_tracking_time = max_tracking_time
@@ -233,6 +237,7 @@ class AeroJAXBase(ABC):
         self.collision_altitude = collision_altitude
 
         # Physics model selection.
+        self._physics_modes_frozen = False
         self.heuristic_model_team0 = heuristic_model_team0
         self.heuristic_model_team1 = heuristic_model_team1
 
@@ -497,18 +502,46 @@ class AeroJAXBase(ABC):
         return team0_value, -team0_value
 
     def _share_team_scalars(
-        self, team0_value: jax.Array | float, team1_value: jax.Array | float, eligible: jax.Array
+        self, team0_value: jax.Array | float, team1_value: jax.Array | float
     ) -> jax.Array:
-        """Broadcast one scalar reward per team to agents active at decision time.
+        """Broadcast the common team reward to every member of the initial roster.
 
-        ``eligible`` is normally the pre-transition alive mask. An agent that was already
-        inactive when the action was chosen therefore receives exactly zero forever, while
-        an agent whose action leads into death still receives that transition's team reward.
-        This is the standard absorbing-agent treatment and preserves the terminal learning
-        signal without leaking rewards to agents that were already dead.
+        Aircraft death disables physical actions, but the cooperative return continues
+        until the team episode ends. This preserves credit for an earlier sacrifice.
         """
         team_value = jnp.where(self._per_agent_team == 0, team0_value, team1_value)
-        return team_value.astype(jnp.float32) * eligible.astype(jnp.float32)
+        return team_value.astype(jnp.float32)
+
+    def freeze_physics_modes(self) -> None:
+        """Fix static model choices before composition or the first step/JIT trace.
+
+        Changing a captured Python flag after tracing cannot invalidate JAX's compiled
+        cache. Construct a new environment to use different control models.
+        """
+        self._physics_modes_frozen = True
+
+    def _set_physics_mode(self, team: int, enabled: bool) -> None:
+        name = f"_heuristic_model_team{team}"
+        enabled = bool(enabled)
+        if self._physics_modes_frozen and enabled != getattr(self, name):
+            raise RuntimeError("Physics modes are frozen; construct a new AeroJAX environment.")
+        setattr(self, name, enabled)
+
+    @property
+    def heuristic_model_team0(self) -> bool:
+        return self._heuristic_model_team0
+
+    @heuristic_model_team0.setter
+    def heuristic_model_team0(self, enabled: bool) -> None:
+        self._set_physics_mode(0, enabled)
+
+    @property
+    def heuristic_model_team1(self) -> bool:
+        return self._heuristic_model_team1
+
+    @heuristic_model_team1.setter
+    def heuristic_model_team1(self, enabled: bool) -> None:
+        self._set_physics_mode(1, enabled)
 
     def _team_sum(self, values: jax.Array, team: int) -> jax.Array:
         """Sum a per-agent event quantity over one team."""
@@ -613,15 +646,15 @@ class AeroJAXBase(ABC):
         # Use a safety factor (0.90) to keep within comfortable flight path angle limits
         v_safe = jnp.maximum(v, 150.0)  # Minimum speed for flight path angle calculation
         flight_path_angle_limit = 0.90 * self.flight_path_angle_max  # rad - conservative limit
-        max_achievable_climb_kms = (v_safe * jnp.tan(flight_path_angle_limit)) / 1000.0
+        max_achievable_climb_kms = (v_safe * jnp.sin(flight_path_angle_limit)) / 1000.0
         climb_rate_desired_kms = jnp.clip(
             climb_rate_desired_kms, -max_achievable_climb_kms, +max_achievable_climb_kms
         )
 
         # Stage 2 maps climb rate to desired flight-path angle.
-        # γ = arctan(w / V_horizontal), approximated by arctan(w / V).
+        # V is total airspeed, so w = V sin(γ) and γ = asin(w / V).
         climb_rate_desired_ms = 1000.0 * climb_rate_desired_kms  # Convert km/s → m/s
-        flight_path_angle_desired = jnp.arctan2(climb_rate_desired_ms, v_safe)
+        flight_path_angle_desired = jnp.arcsin(jnp.clip(climb_rate_desired_ms / v_safe, -1.0, 1.0))
 
         # Apply a first-order lag filter for smooth transitions.
         # Using exponential blend: α = 1 - exp(-dt/τ) for proper time-constant behavior
@@ -670,7 +703,7 @@ class AeroJAXBase(ABC):
         accel_y_component = (V_safe * jnp.cos(flight_path_angle_next) / g) * heading_rate_cmd
 
         # Total load factor is the Pythagorean combination of vertical/lateral components.
-        load_factor = jnp.clip(jnp.sqrt(accel_z_component**2 + accel_y_component**2), 0.1, 12.0)
+        load_factor = jnp.sqrt(accel_z_component**2 + accel_y_component**2)
 
         # Bank angle comes from lateral versus vertical acceleration.
         roll_angle = jnp.arctan2(accel_y_component, accel_z_component)
@@ -1187,6 +1220,7 @@ class AeroJAXBase(ABC):
         branches. Dispatching by static team mode keeps homogeneous cases fast and only
         steps each mixed team with the model it actually uses.
         """
+        self.freeze_physics_modes()
         if self.heuristic_model_team0 == self.heuristic_model_team1:
             return self._step_physics_model(
                 agent_states, actions, use_heuristic=self.heuristic_model_team0
@@ -1219,6 +1253,8 @@ class AeroJAXBase(ABC):
         agent_states: dict,
         selected_indices: jax.Array,
         selected_valid: jax.Array,
+        *,
+        contact_states: dict | None = None,
     ) -> tuple[jax.Array, jax.Array]:
         """Build fixed local aircraft rows without materializing pairwise geometry.
 
@@ -1228,21 +1264,28 @@ class AeroJAXBase(ABC):
         the deliberate change in which contacts are exposed.
         """
         safe = jnp.clip(selected_indices, 0, max(self.n_agents - 1, 0))
-        geometry = observer_target_geometry(agent_states, safe, selected_valid)
+        if contact_states is None:
+            contact_states = {
+                name: agent_states[name][safe] for name in ("x", "y", "z", "heading", "v", "health")
+            }
+        positions = jnp.stack([contact_states[name] for name in ("x", "y", "z")], axis=-1)
+        geometry = observer_target_geometry(
+            agent_states, safe, selected_valid, target_positions=positions
+        )
         seen = selected_valid.astype(jnp.float32)
         same_team = (self._per_agent_team[:, None] == self._per_agent_team[safe]).astype(
             jnp.float32
         )
 
-        rel_heading = _wrap_pi(agent_states["heading"][safe] - agent_states["heading"][:, None])
-        rel_v = agent_states["v"][safe] - agent_states["v"][:, None]
+        rel_heading = _wrap_pi(contact_states["heading"] - agent_states["heading"][:, None])
+        rel_v = contact_states["v"] - agent_states["v"][:, None]
         body_x = geometry["body_x"].at[:, 0].set(agent_states["x"])
         body_y = geometry["body_y"].at[:, 0].set(agent_states["y"])
         body_z = geometry["body_z"].at[:, 0].set(agent_states["z"])
         rel_heading = rel_heading.at[:, 0].set(agent_states["heading"])
         rel_v = rel_v.at[:, 0].set(agent_states["v"])
 
-        health = agent_states["health"][safe]
+        health = contact_states["health"]
         max_health = self._per_agent_max_health[safe]
         types = self._agent_type_one_hot[safe]
         speed_denominator = jnp.maximum(self.v_max - self.v_min, 1e-6)
@@ -1310,6 +1353,16 @@ class AeroJAXBase(ABC):
         """
         del states
         return jnp.ones((self.n_agents, self.action_dim), dtype=jnp.bool_)
+
+    def return_continuation(self, episode_done: jax.Array) -> jax.Array:
+        """Return the undiscounted continuation mask for the common team return.
+
+        All initial aircraft participate until task termination, including physically
+        inactive aircraft. The five-return step API's ``dones`` marks aircraft death;
+        adapters must use this mask for return bootstrapping. Gamma is applied by the
+        learner once, separately from this 0/1 mask. Finite horizons are task endings.
+        """
+        return jnp.full((self.n_agents,), ~jnp.asarray(episode_done, dtype=bool), dtype=jnp.float32)
 
     def _build_map_state(self, map_idx: jax.Array, episode_length: int = 0) -> dict:
         """Create the shared fixed-shape map state."""

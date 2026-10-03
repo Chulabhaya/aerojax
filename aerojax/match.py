@@ -90,6 +90,7 @@ class PolicyMatch:
         self.team1_indices = _team_indices(env, 1)
         _set_team_control_mode(env, 0, team0_policy.control_mode)
         _set_team_control_mode(env, 1, team1_policy.control_mode)
+        env.freeze_physics_modes()
 
     def reset(
         self,
@@ -276,6 +277,7 @@ class OpponentEnv:
 
         _set_team_control_mode(env, learner_team, AircraftControlMode.RAW)
         _set_team_control_mode(env, opponent_team, opponent_policy.control_mode)
+        env.freeze_physics_modes()
 
         self.n_agents = _team_size(env, learner_team)
         self.n_agents_all_teams = env.n_agents
@@ -309,6 +311,10 @@ class OpponentEnv:
 
     def action_availability(self, state: OpponentState) -> jax.Array:
         return self.env.action_availability(state.env_state)[self.learner_indices]
+
+    def return_continuation(self, episode_done: jax.Array) -> jax.Array:
+        """Expose the native cooperative continuation mask for learner aircraft."""
+        return self.env.return_continuation(episode_done)[self.learner_indices]
 
     def step(
         self, state: OpponentState, learner_action: jax.Array, key: jax.Array

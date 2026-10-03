@@ -6,6 +6,8 @@ from WVR and BVR so those combat environments do not carry unrelated branches in
 their hot paths.
 """
 
+import math
+
 import jax
 import jax.numpy as jnp
 
@@ -39,6 +41,9 @@ class AeroJAXWaypoint(AeroJAXBase):
         kwargs.setdefault("episode_ends_one_team_dead", False)
         super().__init__(*args, **kwargs)
         self.waypoint_size = waypoint_size
+        if not math.isfinite(waypoint_size) or not 0 < waypoint_size <= min(self.limits[:2]):
+            raise ValueError("waypoint_size must be positive and fit inside the map.")
+        self._waypoint_fallbacks = self._prepare_waypoint_fallbacks()
         self.reward_hit_waypoint = reward_hit_waypoint
         self.reward_step = reward_step
         self.reward_team_failure = reward_team_failure
@@ -63,14 +68,65 @@ class AeroJAXWaypoint(AeroJAXBase):
             observation_vmap_in_axes=(None, None, None, 0, 0),
         )
 
-    def _sample_waypoint_state(self, key: jax.Array) -> dict:
-        """Sample an always-active square waypoint inside map bounds."""
-        lower_left = jax.random.uniform(
+    def _prepare_waypoint_fallbacks(self) -> jax.Array:
+        """Validate placement and find one free fallback per map at construction time.
+
+        Obstacle edges partition the space of waypoint origins into rectangles on
+        which overlap is constant. Testing edges and interval midpoints is finite
+        and finds a valid placement whenever one exists, including boundary fits.
+        """
+        size = self.waypoint_size
+        upper = [float(limit) - size for limit in self.limits[:2]]
+        fallbacks = []
+        for map_boxes in jax.device_get(self._maps["boxes"]).tolist():
+            boxes = [b for b in map_boxes if b[2] > b[0] and b[3] > b[1]]
+            axes = []
+            for axis in range(2):
+                edges = {0.0, upper[axis]}
+                for box in boxes:
+                    edges.update(
+                        max(0.0, min(upper[axis], v)) for v in (box[axis] - size, box[axis + 2])
+                    )
+                edges = sorted(edges)
+                axes.append(edges + [(a + b) / 2 for a, b in zip(edges, edges[1:], strict=False)])
+            free = [
+                (x, y)
+                for x in axes[0]
+                for y in axes[1]
+                if not any(
+                    x < b[2] and x + size > b[0] and y < b[3] and y + size > b[1] for b in boxes
+                )
+            ]
+            if not free:
+                raise ValueError("No obstacle-free waypoint of this size fits on every map.")
+            fallbacks.append(free[0])
+        return jnp.asarray(fallbacks, dtype=jnp.float32)
+
+    def _sample_waypoint_state(self, key: jax.Array, map_idx: jax.Array | int = 0) -> dict:
+        """Try 16 bounded placements, then use a prevalidated free fallback.
+
+        The square cannot overlap an obstacle column. Sampling has fixed cost and
+        a fixed shape under JIT/vmap; the rare fallback can bias placement slightly.
+        """
+        candidates = jax.random.uniform(
             key,
-            shape=(2,),
+            shape=(16, 2),
             minval=jnp.zeros(2, dtype=jnp.float32),
             maxval=self._limits_xy - self.waypoint_size,
             dtype=jnp.float32,
+        )
+        boxes = self._maps["boxes"][map_idx]
+        overlap = (
+            (candidates[:, None, 0] < boxes[None, :, 2])
+            & (candidates[:, None, 0] + self.waypoint_size > boxes[None, :, 0])
+            & (candidates[:, None, 1] < boxes[None, :, 3])
+            & (candidates[:, None, 1] + self.waypoint_size > boxes[None, :, 1])
+            & (boxes[None, :, 2] > boxes[None, :, 0])
+            & (boxes[None, :, 3] > boxes[None, :, 1])
+        )
+        valid = ~jnp.any(overlap, axis=1)
+        lower_left = jnp.where(
+            jnp.any(valid), candidates[jnp.argmax(valid)], self._waypoint_fallbacks[map_idx]
         )
         return {
             "location": jnp.array(
@@ -90,7 +146,7 @@ class AeroJAXWaypoint(AeroJAXBase):
         """Reset aircraft, map and waypoint state, then build bounded local observations."""
         key, waypoint_key = jax.random.split(key)
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
-        waypoint_state = self._sample_waypoint_state(waypoint_key)
+        waypoint_state = self._sample_waypoint_state(waypoint_key, map_state["map_idx"])
         state = (agent_state, map_state, waypoint_state)
         obs_keys = jax.random.split(key, self.n_agents)
         obs = self._build_observations(state, obs_keys)
@@ -166,7 +222,11 @@ class AeroJAXWaypoint(AeroJAXBase):
         checkpoint_complete = jnp.all(reached_next) & (~any_new_death)
 
         key, waypoint_key = jax.random.split(key)
-        sampled_waypoint = self._sample_waypoint_state(waypoint_key)
+        sampled_waypoint = jax.lax.cond(
+            checkpoint_complete,
+            lambda: self._sample_waypoint_state(waypoint_key, map_state["map_idx"]),
+            lambda: waypoint_state,
+        )
         waypoint_state = {
             "location": jnp.where(checkpoint_complete, sampled_waypoint["location"], wp),
             "enabled": jnp.float32(1.0),
@@ -179,25 +239,25 @@ class AeroJAXWaypoint(AeroJAXBase):
 
         # Sparse common reward for the cooperative benchmark. A checkpoint only
         # pays after every initial team member has safely checked in. Real safety
-        # failures are shared discrete events; already-dead agents remain inert.
+        # failures are shared discrete events for the whole initial roster.
         team_scalar = self.reward_hit_waypoint * checkpoint_complete.astype(jnp.float32)
         if self.reward_step != 0.0:
             team_scalar = team_scalar + self.reward_step
         team_scalar = team_scalar - self.reward_team_failure * any_new_death.astype(jnp.float32)
-        reward = self._share_team_scalars(team_scalar, 0.0, alive_pre)
+        reward = self._share_team_scalars(team_scalar, 0.0)
 
         if self.reward_collision_agent > 0:
             collision_count = self._team_sum(
                 collided.astype(jnp.float32), 0
             ) * self._team_event_scale(0)
             reward = reward - self.reward_collision_agent * self._share_team_scalars(
-                collision_count, 0.0, alive_pre
+                collision_count, 0.0
             )
         if self.reward_collision_obstacle > 0:
             obstacle_events = (out_of_bounds + hit_box) * alive_pre
             obstacle_count = self._team_sum(obstacle_events, 0) * self._team_event_scale(0)
             reward = reward - self.reward_collision_obstacle * self._share_team_scalars(
-                obstacle_count, 0.0, alive_pre
+                obstacle_count, 0.0
             )
 
         map_state = {
