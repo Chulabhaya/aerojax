@@ -1,47 +1,18 @@
-"""Built-in map definitions and utilities for AeroJAX environment.
-
-This module defines the obstacle layouts, spawn positions, and initial headings
-for various tactical scenarios in the AeroJAX environment.
-"""
+"""Obstacle columns and mirrored team spawn regions, authored in map coordinates."""
 
 import jax.numpy as jnp
 from jax import Array
 
-# The altitude bands below (start_height_team_*) are authored in km against this
-# reference ceiling. get_builtin_maps rescales them to the actual limit_z so the
-# spawn altitude stays at a consistent fraction of the vertical box on every map.
 _REFERENCE_CEILING_KM = 15.0
-
-# Helper functions.
 
 
 def flip_start_pos(map: dict[str, Array]) -> dict[str, Array]:
-    """Swap the starting positions and headings of both teams.
-
-    Args:
-        map: Dictionary containing map configuration including start positions
-            and headings for both teams.
-
-    Returns:
-        New map dictionary with team positions and headings swapped.
-    """
+    """Swap both teams' spawn boxes, altitude bands and headings."""
     map = map.copy()
-    map["start_pos_team_a"], map["start_pos_team_b"] = (
-        map["start_pos_team_b"],
-        map["start_pos_team_a"],
-    )
-    map["start_heading_team_a"], map["start_heading_team_b"] = (
-        map["start_heading_team_b"],
-        map["start_heading_team_a"],
-    )
-    map["start_height_team_a"], map["start_height_team_b"] = (
-        map["start_height_team_b"],
-        map["start_height_team_a"],
-    )
+    for field in ("start_pos", "start_heading", "start_height"):
+        a, b = f"{field}_team_a", f"{field}_team_b"
+        map[a], map[b] = map[b], map[a]
     return map
-
-
-# Built-in map definitions.
 
 
 _builtin_maps = {}
@@ -114,103 +85,41 @@ _builtin_maps["center_block"] = {
 _builtin_maps["center_block_flipped"] = flip_start_pos(_builtin_maps["center_block"])
 
 
-# Map processing functions.
+BUILTIN_MAP_NAMES = tuple(_builtin_maps)
 
 
 def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str, Array]:
-    """Get built-in map configurations scaled to specified limits.
+    """Stack padded map boxes and spawn bands, scaled to the given km limits.
 
-    All maps are defined in a normalized [0, 10] x [0, 10] coordinate system
-    and are scaled to match the specified environment limits.
-
-    Args:
-        maps: Name of map or map set to load. Options:
-            - "all": Load all available maps
-            - "empty": Load only empty maps (no obstacles)
-            - Specific map name (e.g., "two_rooms1", "four_rooms", "center_block")
-        limits: Tuple of (limit_x, limit_y, limit_z) in km defining the
-            environment boundaries.
-
-    Returns:
-        Dictionary containing:
-            - "boxes": Array of obstacle boxes with shape (n_maps, max_boxes, 4)
-              where each box is [x_min, y_min, x_max, y_max]
-            - "start_pos_team_a": Starting spawn regions for team A (n_maps, 4)
-            - "start_pos_team_b": Starting spawn regions for team B (n_maps, 4)
-            - "start_height_team_a": Altitude range for team A (n_maps, 2)
-            - "start_height_team_b": Altitude range for team B (n_maps, 2)
-            - "start_heading_a": Heading range for team A (n_maps, 2)
-            - "start_heading_b": Heading range for team B (n_maps, 2)
-
-    Raises:
-        ValueError: If unknown map name is specified.
+    XY definitions use [0, 10]; altitude bands use a 15 km reference ceiling.
+    ``empty`` samples both spawn orientations; ``all`` samples the full registry.
+    Boxes are [xmin, ymin, xmax, ymax]; headings are radians and heights are km.
     """
-    # Select maps.
     if maps == "all":
-        list_of_maps = _builtin_maps
+        selected = list(_builtin_maps.values())
     elif maps == "empty":
-        list_of_maps = {
-            "empty": _builtin_maps["empty"],
-            "empty_flipped": _builtin_maps["empty_flipped"],
-        }
+        selected = [_builtin_maps["empty"], _builtin_maps["empty_flipped"]]
     elif maps in _builtin_maps:
-        list_of_maps = {maps: _builtin_maps[maps]}
+        selected = [_builtin_maps[maps]]
     else:
         raise ValueError(f"Unknown map name {maps}")
 
-    # Pad maps to the same size.
-    # Padding keeps map tensors compatible with vmap.
-    max_map_size = max([m["boxes"].shape[0] for m in list_of_maps.values()])
-    maps_boxes = []
-    maps_start_pos_a = []
-    maps_start_pos_b = []
-    maps_start_height_a = []
-    maps_start_height_b = []
-    maps_heading_a = []
-    maps_heading_b = []
-
-    for _k, v in list_of_maps.items():
-        maps_boxes.append(jnp.pad(v["boxes"], ((0, max_map_size - v["boxes"].shape[0]), (0, 0))))
-        maps_start_pos_a.append(v["start_pos_team_a"])
-        maps_start_pos_b.append(v["start_pos_team_b"])
-        maps_heading_a.append(v["start_heading_team_a"])
-        maps_heading_b.append(v["start_heading_team_b"])
-        maps_start_height_a.append(v["start_height_team_a"])
-        maps_start_height_b.append(v["start_height_team_b"])
-
-    # Stack map arrays.
-    maps_boxes = jnp.stack(maps_boxes, axis=0)
-    maps_start_pos_a = jnp.stack(maps_start_pos_a, axis=0)
-    maps_start_pos_b = jnp.stack(maps_start_pos_b, axis=0)
-    maps_heading_a = jnp.stack(maps_heading_a, axis=0)
-    maps_heading_b = jnp.stack(maps_heading_b, axis=0)
-    maps_start_height_a = jnp.stack(maps_start_height_a, axis=0)
-    maps_start_height_b = jnp.stack(maps_start_height_b, axis=0)
-
-    # Scale maps from [0, 10] to [0, limits].
-    normalizer = jnp.array([[[10, 10, 10, 10]]])
-    de_normalizer = jnp.array([[limits[0], limits[1], limits[0], limits[1]]])
-    maps_boxes = maps_boxes / normalizer * de_normalizer
-
-    # Start-position boxes have one less spatial dimension than obstacle boxes.
-    maps_start_pos_a = maps_start_pos_a / normalizer[0] * de_normalizer[0]
-    maps_start_pos_b = maps_start_pos_b / normalizer[0] * de_normalizer[0]
-
-    # Spawn-altitude bands are authored in km against the base 15 km ceiling
-    # (roughly 47-53% of ceiling). Scale them by the actual ceiling so aircraft
-    # spawn at the same *fraction* of the vertical box on every map, keeping the
-    # altitude relative rather than a fixed absolute band (e.g. on a 25 km BVR
-    # ceiling the band becomes ~11.7-13.3 km instead of a low 7-8 km).
-    height_scale = limits[2] / _REFERENCE_CEILING_KM
-    maps_start_height_a = maps_start_height_a * height_scale
-    maps_start_height_b = maps_start_height_b * height_scale
-
-    return {
-        "boxes": maps_boxes,
-        "start_pos_team_a": maps_start_pos_a,
-        "start_pos_team_b": maps_start_pos_b,
-        "start_height_team_a": maps_start_height_a,
-        "start_height_team_b": maps_start_height_b,
-        "start_heading_a": maps_heading_a,
-        "start_heading_b": maps_heading_b,
+    max_boxes = max(map["boxes"].shape[0] for map in selected)
+    result = {
+        field: jnp.stack([map[field] for map in selected])
+        for field in selected[0]
+        if field != "boxes"
     }
+    result["boxes"] = jnp.stack(
+        [
+            jnp.pad(map["boxes"], ((0, max_boxes - map["boxes"].shape[0]), (0, 0)))
+            for map in selected
+        ]
+    )
+    xy_limits = jnp.array([limits[0], limits[1], limits[0], limits[1]])
+    for field in ("boxes", "start_pos_team_a", "start_pos_team_b"):
+        result[field] = result[field] / 10 * xy_limits
+    for team in ("a", "b"):
+        result[f"start_height_team_{team}"] *= limits[2] / _REFERENCE_CEILING_KM
+        result[f"start_heading_{team}"] = result.pop(f"start_heading_team_{team}")
+    return result

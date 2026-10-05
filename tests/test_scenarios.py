@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import jax.numpy as jnp
+import pytest
 
 from aerojax import (
     AeroJAXBVR,
@@ -13,6 +14,7 @@ from aerojax import (
     list_scenarios,
     make_scenario,
 )
+from aerojax.builtin_maps import BUILTIN_MAP_NAMES
 
 EXPECTED_SCENARIOS = [
     *[f"wvr_{size}_vs_{size}" for size in (8, 16, 32, 64, 128)],
@@ -85,42 +87,46 @@ def test_builtin_scenario_arena_and_horizon_ladders_are_canonical():
         128: (330, 20_000),
     }
 
-    for size, (arena, horizon) in wvr_waypoint.items():
-        for name in (f"wvr_{size}_vs_{size}", f"waypoint_{size}_agent"):
+    families = (
+        ("wvr", AeroJAXWVR, wvr_waypoint),
+        ("waypoint", AeroJAXWaypoint, wvr_waypoint),
+        ("bvr", AeroJAXBVR, bvr),
+        ("bvr_ctf", AeroJAXBVRCaptureFlag, bvr),
+    )
+    for family, env_cls, specs in families:
+        for size, (arena, horizon) in specs.items():
+            single_team = family == "waypoint"
+            name = f"waypoint_{size}_agent" if single_team else f"{family}_{size}_vs_{size}"
             env = make_scenario(name)
-            assert tuple(float(v) for v in env.limits[:2]) == (float(arena), float(arena))
+            assert isinstance(env, env_cls)
+            assert tuple(env.limits[:2]) == (arena, arena)
             assert env.max_episode_length == horizon
-            expected_cls = (
-                AeroJAXWVR
-                if name.startswith("wvr_")
-                else AeroJAXWaypoint
-                if name.startswith("waypoint_")
-                else AeroJAXBVRCaptureFlag
-                if name.startswith("bvr_ctf_")
-                else AeroJAXBVR
-            )
-            assert isinstance(env, expected_cls)
-            expected_agents = size if name.startswith("waypoint_") else 2 * size
-            assert env.n_agents == expected_agents
+            assert env.n_agents == (size if single_team else 2 * size)
+            assert env.divide_reward_by_team_size
             assert env.local_aircraft_capacity == 8
-            assert env.max_agent_in_vec_obs == min(expected_agents, 9)
+            assert env.max_agent_in_vec_obs == min(env.n_agents, 9)
+            if family == "bvr_ctf":
+                assert 1 <= env.capture_quorum <= env.capture_quorum_max == 8
+            if single_team:
+                assert (env.reward_hit_waypoint, env.reward_team_failure, env.reward_step) == (
+                    10,
+                    5,
+                    0,
+                )
 
-    for size, (arena, horizon) in bvr.items():
-        for name in (f"bvr_{size}_vs_{size}", f"bvr_ctf_{size}_vs_{size}"):
-            env = make_scenario(name)
-            assert tuple(float(v) for v in env.limits[:2]) == (float(arena), float(arena))
-            assert env.max_episode_length == horizon
-            expected_cls = (
-                AeroJAXWVR
-                if name.startswith("wvr_")
-                else AeroJAXWaypoint
-                if name.startswith("waypoint_")
-                else AeroJAXBVRCaptureFlag
-                if name.startswith("bvr_ctf_")
-                else AeroJAXBVR
-            )
-            assert isinstance(env, expected_cls)
-            expected_agents = size if name.startswith("waypoint_") else 2 * size
-            assert env.n_agents == expected_agents
-            assert env.local_aircraft_capacity == 8
-            assert env.max_agent_in_vec_obs == min(expected_agents, 9)
+
+def test_builder_accepts_all_registered_maps_and_rejects_invalid_rosters():
+    builder = ScenarioBuilder()
+    builder.add_type(0, "default")
+    builder.add_type(1, "default")
+    for name in BUILTIN_MAP_NAMES:
+        builder.set_map(name)
+        assert builder.make()._maps_names == name
+    with pytest.raises(ValueError, match="Unknown map"):
+        builder.set_map("missing")
+    for team, type_id in ((0.5, 1), (0, 1.5)):
+        with pytest.raises(ValueError):
+            builder.add(team=team, type=type_id)
+    for count in (-1, 1.5):
+        with pytest.raises(ValueError, match="team counts"):
+            ScenarioBuilder.from_config({"team_0": {"default": count}})

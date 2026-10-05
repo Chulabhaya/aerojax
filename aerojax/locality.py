@@ -1,11 +1,4 @@
-"""Fixed-capacity locality primitives for large-scale AeroJAX tasks.
-
-The helpers in this module deliberately separate *information capacity* from world
-simulation.  Aircraft may observe or remember only a bounded number of contacts, but
-collision/sensor discovery still scans every physical aircraft.  Target scans are
-performed in fixed-width blocks so temporary memory grows as O(N * block_size) rather
-than O(N**2).
-"""
+"""Exact target scans in fixed-width tiles; retained contacts have fixed capacity."""
 
 from __future__ import annotations
 
@@ -36,11 +29,7 @@ def aircraft_body_basis(
 
 
 def stable_smallest_k_indices(values: jax.Array, k: int) -> jax.Array:
-    """Return stable indices for the smallest ``k`` values on the last axis.
-
-    AeroJAX targets JAX 0.11.1+, where ``lax.top_k(..., is_stable=True)`` avoids
-    sorting every candidate while preserving deterministic equal-value ordering.
-    """
+    """Smallest ``k`` indices, breaking equal-value ties by index."""
     if k <= 0:
         return jnp.empty(values.shape[:-1] + (0,), dtype=jnp.int32)
     _, indices = jax.lax.top_k(-values, k, is_stable=True)
@@ -129,12 +118,7 @@ def merge_nearest(
     new_valid: jax.Array,
     capacity: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Merge candidate rows and retain the nearest ``capacity`` unique IDs.
-
-    Duplicate IDs are removed by a stable ID sort rather than an observer-by-width-by-
-    width equality tensor. This preserves the deterministic "first valid occurrence wins"
-    rule while keeping temporary duplicate-selection memory linear in candidate width.
-    """
+    """Keep nearest unique IDs; a stable ID sort retains the first valid duplicate."""
     if capacity <= 0:
         return ids[:, :0], dist_sq[:, :0], valid[:, :0]
 
@@ -175,11 +159,7 @@ def merge_nearest_disjoint(
     new_valid: jax.Array,
     capacity: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Merge disjoint physical target blocks and retain nearest contacts.
-
-    Successive target tiles from a physical world scan contain disjoint IDs by
-    construction, so the generic duplicate-removal pass is redundant on this hot path.
-    """
+    """Keep nearest contacts from disjoint target tiles; no deduplication is needed."""
     if capacity <= 0:
         return ids[:, :0], dist_sq[:, :0], valid[:, :0]
     all_ids = jnp.concatenate([ids, new_ids], axis=1)
@@ -333,12 +313,7 @@ def compose_local_slots(
     other_capacity: int,
     total_slots: int,
 ) -> tuple[jax.Array, jax.Array]:
-    """Compose ego + a soft balanced hostile/friendly local observation file.
-
-    For the canonical eight-other-agent capacity the preferred split is four hostile
-    and four friendly contacts.  Missing contacts backfill from the other category.
-    Smaller capacities use the same approximately-even rule.
-    """
+    """Ego, up to four preferred hostiles, then friends; missing contacts backfill."""
     n = ego_ids.shape[0]
     if other_capacity <= 0:
         return ego_ids[:, None], jnp.ones((n, 1), dtype=bool)

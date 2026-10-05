@@ -12,7 +12,6 @@ from aerojax.locality import (
     observer_target_geometry,
     select_nearest_from_ids,
     stable_smallest_k_indices,
-    tiled_collision_mask,
     tiled_nearest_agents,
 )
 
@@ -44,26 +43,7 @@ class AeroJAXWVR(AeroJAXBase):
         return obs, state
 
     def step(self, states: tuple[dict, dict], actions: jax.Array | int, key: jax.Array):
-        """Execute one timestep of the environment dynamics.
-
-        This method advances the environment by one timestep, updating agent physics,
-        checking for detections/damage/collisions, computing rewards, and generating
-        new observations.
-
-        Args:
-            states: Tuple of (agent_states, map_state) dictionaries containing full
-                environment state.
-            actions: Action array of shape (n_agents, 3) with values in [-1, 1].
-            key: JAX random key for stochastic elements.
-
-        Returns:
-            Tuple of (obs, next_states, reward, dones, episode_done):
-                - obs: Observation array of shape (n_agents, obs_dim)
-                - next_states: Updated (agent_states, map_state) tuple
-                - reward: Reward array of shape (n_agents,)
-                - dones: Boolean array of shape (n_agents,) indicating dead agents
-                - episode_done: Boolean scalar indicating episode termination
-        """
+        """Return ``(obs, state, reward, dead_agents, episode_done)`` after one 0.1 s step."""
         # Pre-process actions.
         actions = self.action_spec.sanitize(actions)
 
@@ -74,49 +54,9 @@ class AeroJAXWVR(AeroJAXBase):
         agent_states = self._step_agent_models(agent_states, actions)
 
         num_agents = agent_states["x"].shape[0]
-        x = agent_states["x"]
-        y = agent_states["y"]
-        z = agent_states["z"]
-        alive = agent_states["alive"]
         teams = self._per_agent_team
-        tracked = agent_states["tracked"]
 
-        # Cache pre-combat alive counts for kill/death reward deltas.
-        alive_team0_pre = jnp.sum(alive_pre * (teams == 0))
-        alive_team1_pre = jnp.sum(alive_pre * (teams == 1))
-
-        # Check if any agents are out of bounds.
-        out_of_bounds = (
-            (x < 0)
-            | (x > self.limits[0])
-            | (y < 0)
-            | (y > self.limits[1])
-            | (z < 0)
-            | (z > self.limits[2])
-        )
-        alive = alive * (1 - out_of_bounds)
-
-        # Collision checks remain exact across every aircraft pair, but target blocks
-        # are reduced immediately instead of materializing an N x N geometry cache.
-        collided = tiled_collision_mask(
-            agent_states,
-            alive,
-            collision_range_sq=self.collision_range,
-            collision_altitude=self.collision_altitude,
-            block_size=self.interaction_tile_size,
-        )
-        alive = alive * (1 - collided)
-
-        # Check obstacle collisions.
-        boxes = self._maps["boxes"][map_state["map_idx"]]
-        hit_box = (
-            (x[:, None] > boxes[None, :, 0])
-            & (x[:, None] < boxes[None, :, 2])
-            & (y[:, None] > boxes[None, :, 1])
-            & (y[:, None] < boxes[None, :, 3])
-        )
-        hit_box = jnp.any(hit_box, axis=1).astype(jnp.float32)
-        alive = alive * (1 - hit_box)
+        alive, safety = self._resolve_aircraft_safety(agent_states, map_state)
 
         # Discover every physical hostile in bounded target blocks.  The world scan is
         # exact; only retained visual contacts and simultaneous WVR lock memory are
@@ -179,113 +119,21 @@ class AeroJAXWVR(AeroJAXBase):
             episode_done = episode_done | (alive_team0 == 0) | (alive_team1 == 0)
         episode_done = episode_done | (map_state["episode_length"] >= self.max_episode_length)
 
-        # Reward terms stay local to WVR because BVR has separate missile-fire and
-        # missile-miss costs. The dictionary is only attached to state in debug mode.
-        reward_info = {
-            "reward_game_won": jnp.zeros((num_agents,)),
-            "reward_defeat_one_opponent": jnp.zeros((num_agents,)),
-            "reward_detection": jnp.zeros((num_agents,)),
-            "reward_damage": jnp.zeros((num_agents,)),
-            "reward_idle": jnp.zeros((num_agents,)),
-            "reward_agent_disabled": jnp.zeros((num_agents,)),
-            "reward_collision_agent": jnp.zeros((num_agents,)),
-            "reward_collision_obstacle": jnp.zeros((num_agents,)),
-        }
-
-        # Cooperative Dec-POMDP reward: every aircraft that was active when the
-        # joint action was chosen receives the same scalar reward as its teammates.
-        # Already-dead aircraft are absorbing and receive zero forever. Defaults are
-        # sparse: only attrition and the terminal outcome are non-zero.
-        auxiliary_reward = jnp.zeros(num_agents, dtype=jnp.float32)
-
-        # Optional static idle biases are aggregated into one team scalar so even
-        # custom scenarios retain common-payoff semantics. Built-ins leave them zero.
-        team0_idle_bias = self._team_sum(
-            self._per_agent_idle_reward * alive_pre, 0
-        ) * self._team_event_scale(0)
-        team1_idle_bias = self._team_sum(
-            self._per_agent_idle_reward * alive_pre, 1
-        ) * self._team_event_scale(1)
-        auxiliary_reward = auxiliary_reward + self._share_team_scalars(
-            team0_idle_bias, team1_idle_bias, alive_pre
-        )
-
-        team0_losses = alive_team0_pre - alive_team0
-        team1_losses = alive_team1_pre - alive_team1
-        if self.reward_defeat_one_opponent > 0:
-            team0_attrition, team1_attrition = self._normalized_attrition_values(
-                team0_losses, team1_losses
-            )
-            attrition_reward = self.reward_defeat_one_opponent * self._share_team_scalars(
-                team0_attrition, team1_attrition, alive_pre
-            )
-            auxiliary_reward = auxiliary_reward + attrition_reward
-            reward_info["reward_defeat_one_opponent"] = attrition_reward
-
+        terms = self._combat_reward_terms(alive_pre, alive, safety)
         if self.reward_detection > 0:
             detection_raw = (
-                0.5 * enemies_detected_count * self.time_delta
-                - 0.2 * detected_by_count * self.time_delta
+                0.5 * enemies_detected_count - 0.2 * detected_by_count
+            ) * self.time_delta
+            terms["reward_detection"] = self.reward_detection * self._team_event_reward(
+                detection_raw, alive_pre
             )
-            team0_detection = self._team_sum(detection_raw, 0) * self._team_event_scale(0)
-            team1_detection = self._team_sum(detection_raw, 1) * self._team_event_scale(1)
-            detection_reward = self.reward_detection * self._share_team_scalars(
-                team0_detection, team1_detection, alive_pre
-            )
-            auxiliary_reward = auxiliary_reward + detection_reward
-            reward_info["reward_detection"] = detection_reward
-
         if self.reward_damage > 0:
             damage_raw = (
-                damage_dealt_to_enemies * self.time_delta
-                - 0.5 * damage_received_per_agent * self.time_delta
+                damage_dealt_to_enemies - 0.5 * damage_received_per_agent
+            ) * self.time_delta
+            terms["reward_damage"] = self.reward_damage * self._team_event_reward(
+                damage_raw, alive_pre
             )
-            team0_damage = self._team_sum(damage_raw, 0) * self._team_event_scale(0)
-            team1_damage = self._team_sum(damage_raw, 1) * self._team_event_scale(1)
-            damage_reward = self.reward_damage * self._share_team_scalars(
-                team0_damage, team1_damage, alive_pre
-            )
-            auxiliary_reward = auxiliary_reward + damage_reward
-            reward_info["reward_damage"] = damage_reward
-
-        if self.reward_idle > 0:
-            idle_scalar = -self.reward_idle * 0.01 * self.time_delta
-            idle_reward = self._share_team_scalars(idle_scalar, idle_scalar, alive_pre)
-            auxiliary_reward = auxiliary_reward + idle_reward
-            reward_info["reward_idle"] = idle_reward
-
-        # Optional safety penalties remain sparse discrete events, but are team-shared.
-        if self.reward_collision_agent > 0:
-            team0_collisions = self._team_sum(
-                collided.astype(jnp.float32), 0
-            ) * self._team_event_scale(0)
-            team1_collisions = self._team_sum(
-                collided.astype(jnp.float32), 1
-            ) * self._team_event_scale(1)
-            collision_reward = -self.reward_collision_agent * self._share_team_scalars(
-                team0_collisions, team1_collisions, alive_pre
-            )
-            auxiliary_reward = auxiliary_reward + collision_reward
-            reward_info["reward_collision_agent"] = collision_reward
-
-        if self.reward_collision_obstacle > 0:
-            obstacle_events = (out_of_bounds + hit_box) * alive_pre
-            team0_obstacles = self._team_sum(obstacle_events, 0) * self._team_event_scale(0)
-            team1_obstacles = self._team_sum(obstacle_events, 1) * self._team_event_scale(1)
-            obstacle_reward = -self.reward_collision_obstacle * self._share_team_scalars(
-                team0_obstacles, team1_obstacles, alive_pre
-            )
-            auxiliary_reward = auxiliary_reward + obstacle_reward
-            reward_info["reward_collision_obstacle"] = obstacle_reward
-
-        if self.reward_agent_disabled > 0:
-            team0_disabled = team0_losses * self._team_event_scale(0)
-            team1_disabled = team1_losses * self._team_event_scale(1)
-            disabled_reward = -self.reward_agent_disabled * self._share_team_scalars(
-                team0_disabled, team1_disabled, alive_pre
-            )
-            auxiliary_reward = auxiliary_reward + disabled_reward
-            reward_info["reward_agent_disabled"] = disabled_reward
 
         # Zero-sum terminal outcome. A time-limit or simultaneous elimination is a draw.
         team0_won = (alive_team1 == 0) & (alive_team0 > 0)
@@ -293,40 +141,20 @@ class AeroJAXWVR(AeroJAXBase):
         team0_terminal = self.reward_game_won * (
             team0_won.astype(jnp.float32) - team1_won.astype(jnp.float32)
         )
-        team1_terminal = -team0_terminal
-        terminal_reward = self._share_team_scalars(team0_terminal, team1_terminal, alive_pre)
-        reward_info["reward_game_won"] = terminal_reward
-
-        reward = map_state["aux_rewards_factor"] * auxiliary_reward + terminal_reward
-
+        terms = {name: map_state["aux_rewards_factor"] * value for name, value in terms.items()}
+        terms["reward_game_won"] = self._share_team_scalars(
+            team0_terminal, -team0_terminal, alive_pre
+        )
         agent_states = {
-            "x": x,
-            "y": y,
-            "z": z,
-            "v": agent_states["v"],
-            "vx": agent_states["vx"],
-            "vy": agent_states["vy"],
-            "vz": agent_states["vz"],
-            "heading": agent_states["heading"],
-            "roll": agent_states["roll"],
-            "pitch": agent_states["pitch"],
-            "flight_path_angle": agent_states["flight_path_angle"],
-            "angle_of_attack": agent_states["angle_of_attack"],
+            **agent_states,
             "health": health,
             "alive": alive,
-            "type": agent_states["type"],
             "tracked_ids": tracked_ids,
             "tracked": tracked,
             "contact_ids": direct_ids,
             "contact_valid": direct_valid,
-            "ail_cmd": agent_states["ail_cmd"],
-            "ele_cmd": agent_states["ele_cmd"],
-            "thr_cmd": agent_states["thr_cmd"],
-            "n": agent_states["n"],
         }
-        if self.debug_reward:
-            for k, v in reward_info.items():
-                agent_states[k] = v
+        reward, agent_states = self._finish_rewards(agent_states, terms)
 
         next_states = (agent_states, map_state)
 

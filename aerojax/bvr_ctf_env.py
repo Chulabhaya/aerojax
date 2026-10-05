@@ -1,14 +1,11 @@
-"""BVR capture-the-flag AeroJAX environment.
-
-This environment reuses the BVR radar and missile subsystem, then replaces the
-standard elimination objective with an asymmetric capture-the-flag objective:
-team 0 attacks a fixed flag zone and team 1 defends it until timeout or until the
-remaining attacker roster can no longer satisfy the capture quorum.
+"""BVR capture-the-flag: team 0 attacks; team 1 defends until capture is impossible or time
+expires.
 """
 
 from __future__ import annotations
 
 import math
+from numbers import Integral
 
 import jax
 import jax.numpy as jnp
@@ -19,11 +16,7 @@ from aerojax.locality import aircraft_body_basis
 
 
 class AeroJAXBVRCaptureFlag(AeroJAXBVR):
-    """BVR missile-combat environment with a team-0 flag-capture objective.
-
-    All aircraft use the same ``[aileron, elevator, throttle, target, fire]`` action
-    layout and a shared attacker/defender observation schema.
-    """
+    """BVR combat with cooperative attacker capture and defender prevention objectives."""
 
     def __init__(
         self,
@@ -39,22 +32,8 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         reward_ctf_loss: float = 10.0,
         **kwargs,
     ):
-        """Initialize BVR CTF with fixed flag-zone and BVR missile state schemas.
-
-        Args:
-            flag_zone_center_x_frac: Flag-zone x center as a fraction of map width.
-            flag_zone_center_y_frac: Flag-zone y center as a fraction of map height.
-            flag_zone_half_width: Half-width of the rectangular flag zone in km.
-            flag_zone_half_height: Half-height of the rectangular flag zone in km.
-            capture_quorum_fraction: Fraction of the initial attacker roster that must
-                simultaneously occupy the flag zone. Rounded up; multi-aircraft attacker
-                teams always require at least two aircraft, while 1v1 requires one. The
-                resulting quorum is capped by ``capture_quorum_max``.
-            capture_hold_time: Seconds the quorum must continuously hold the flag zone.
-            capture_quorum_max: Maximum simultaneous attackers required for capture.
-            reward_ctf_win: Team-level terminal reward for satisfying a role objective.
-            reward_ctf_loss: Team-level terminal penalty for failing a role objective.
-            **kwargs: Forwarded to :class:`AeroJAXBVR` and then :class:`AeroJAXBase`.
+        """Set the rectangular flag zone and capture quorum. Half-widths are km; hold time is
+        seconds.
         """
         # CTF terminal rewards should dominate combat shaping, so keep default kill
         # rewards modest unless a scenario explicitly overrides them.
@@ -62,15 +41,20 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         kwargs.setdefault("episode_ends_one_team_dead", False)
         super().__init__(*args, **kwargs)
 
-        # CTF is asymmetric: the flag belongs on the defenders' side, but the
-        # mirrored spawn variants that WVR/BVR use for data augmentation swap
-        # which physical side each team spawns on. Rather than restrict CTF to a
-        # single map, anchor the flag to the defenders' spawn box per map variant
-        # so both left-spawn and right-spawn maps stay valid CTF layouts (flag
-        # always behind the defenders, attackers always crossing to reach it).
+        if self.n_agents_team0 == 0 or self.n_agents_team1 == 0:
+            raise ValueError("BVR CTF requires non-empty attacker and defender teams")
+        if not all(
+            0.0 <= value <= 1.0 for value in (flag_zone_center_x_frac, flag_zone_center_y_frac)
+        ):
+            raise ValueError("flag center fractions must be in [0, 1]")
+        if not all(
+            math.isfinite(value) and value > 0
+            for value in (flag_zone_half_width, flag_zone_half_height)
+        ):
+            raise ValueError("flag half-width and half-height must be finite and positive")
+
+        # Map A hosts team 1. Mirror the flag with the defenders' spawn side.
         center_y = flag_zone_center_y_frac * self.limits[1]
-        # Defenders (team 1) always spawn in the team-A box, so its x-center tells
-        # us which side is the defended side for each map variant.
         team_a_box = self._maps["start_pos_team_a"]  # (n_maps, 4) in km
         defender_center_x = 0.5 * (team_a_box[:, 0] + team_a_box[:, 2])
         center_x_low = flag_zone_center_x_frac * self.limits[0]
@@ -90,8 +74,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             ],
             axis=1,
         )
-        # Retain scalar attributes for the first map variant so tests and helpers
-        # that reference a canonical flag position keep working.
+        # Canonical geometry for the first spawn orientation.
         self.flag_zone = self._flag_zones[0]
         self.flag_zone_center = jnp.array(
             [
@@ -110,11 +93,11 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         )
         if not (0.0 < capture_quorum_fraction <= 1.0):
             raise ValueError("capture_quorum_fraction must be in (0, 1].")
-        if capture_hold_time < 0.0:
-            raise ValueError("capture_hold_time must be non-negative.")
+        if not math.isfinite(capture_hold_time) or capture_hold_time < 0.0:
+            raise ValueError("capture_hold_time must be finite and non-negative.")
         self.capture_quorum_fraction = float(capture_quorum_fraction)
-        if capture_quorum_max <= 0:
-            raise ValueError("capture_quorum_max must be positive.")
+        if not isinstance(capture_quorum_max, Integral) or capture_quorum_max <= 0:
+            raise ValueError("capture_quorum_max must be a positive integer.")
         self.capture_quorum_max = int(capture_quorum_max)
         minimum_quorum = 1 if self.n_agents_team0 <= 1 else 2
         self.capture_quorum = min(
@@ -149,12 +132,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         )
 
     def _empty_ctf_state(self, map_idx: jax.Array | int = 0) -> dict:
-        """Return the flag-zone state for the sampled map variant.
-
-        The flag is anchored to the defenders' side of the selected map, so
-        keeping it in state (rather than reading a Python-side attribute) makes
-        the observation and terminal logic correct under mirrored spawn maps.
-        """
+        """Store the flag zone for the sampled spawn orientation and zero capture progress."""
         return {
             "flag_zone": self._flag_zones[map_idx],
             "capture_occurred": jnp.bool_(False),
@@ -249,23 +227,15 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         agent_states, map_state, bvr_state, ctf_state = states
         alive_pre = agent_states["alive"]
         teams = self._per_agent_team
-        alive_team0_pre = jnp.sum(alive_pre * (teams == 0))
-        alive_team1_pre = jnp.sum(alive_pre * (teams == 1))
         agent_states, bvr_state, events = self._advance_combat(
             agent_states, map_state, bvr_state, actions
         )
-        alive, health = agent_states["alive"], agent_states["health"]
+        alive = agent_states["alive"]
         alive_team0 = jnp.sum(alive * (teams == 0))
-        alive_team1 = jnp.sum(alive * (teams == 1))
-        num_agents = self.n_agents
 
-        # Cooperative capture: a fraction of the initial attacker roster must survive
-        # inside the zone continuously for the configured hold time, up to the bounded
-        # quorum cap. This prevents a lone sacrificial flag rush without making the
-        # simultaneous-occupancy requirement grow without bound at large team sizes.
-        post_combat_states = {**agent_states, "alive": alive, "health": health}
+        # Capture needs a continuous surviving quorum; falling below it resets progress.
         inside_attackers = (
-            self._inside_flag_zone(post_combat_states, ctf_state) & (teams == 0) & (alive == 1)
+            self._inside_flag_zone(agent_states, ctf_state) & (teams == 0) & (alive == 1)
         )
         quorum_held = jnp.sum(inside_attackers.astype(jnp.int32)) >= self.capture_quorum
         capture_progress = jnp.where(
@@ -290,78 +260,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         defender_win = (~flag_captured) & (capture_impossible | time_limit_reached)
         episode_done = flag_captured | defender_win
 
-        # Sparse common-payoff CTF reward. Combat attrition is a small team event;
-        # objective completion/failure is the dominant terminal signal.
-        auxiliary_reward = jnp.zeros(num_agents, dtype=jnp.float32)
-        team0_losses = alive_team0_pre - alive_team0
-        team1_losses = alive_team1_pre - alive_team1
-        if self.reward_defeat_one_opponent > 0:
-            team0_attrition, team1_attrition = self._normalized_attrition_values(
-                team0_losses, team1_losses
-            )
-            auxiliary_reward = (
-                auxiliary_reward
-                + self.reward_defeat_one_opponent
-                * self._share_team_scalars(team0_attrition, team1_attrition, alive_pre)
-            )
-        if self.reward_idle > 0:
-            idle_scalar = -self.reward_idle * 0.01 * self.time_delta
-            auxiliary_reward = auxiliary_reward + self._share_team_scalars(
-                idle_scalar, idle_scalar, alive_pre
-            )
-        if self.reward_collision_agent > 0:
-            team0_collisions = self._team_sum(
-                events["collided"].astype(jnp.float32), 0
-            ) * self._team_event_scale(0)
-            team1_collisions = self._team_sum(
-                events["collided"].astype(jnp.float32), 1
-            ) * self._team_event_scale(1)
-            auxiliary_reward = (
-                auxiliary_reward
-                - self.reward_collision_agent
-                * self._share_team_scalars(team0_collisions, team1_collisions, alive_pre)
-            )
-        if self.reward_collision_obstacle > 0:
-            obstacle_events = (events["out_of_bounds"] + events["hit_box"]) * alive_pre
-            auxiliary_reward = (
-                auxiliary_reward
-                - self.reward_collision_obstacle
-                * self._share_team_scalars(
-                    self._team_sum(obstacle_events, 0) * self._team_event_scale(0),
-                    self._team_sum(obstacle_events, 1) * self._team_event_scale(1),
-                    alive_pre,
-                )
-            )
-        if self.reward_agent_disabled > 0:
-            auxiliary_reward = (
-                auxiliary_reward
-                - self.reward_agent_disabled
-                * self._share_team_scalars(
-                    team0_losses * self._team_event_scale(0),
-                    team1_losses * self._team_event_scale(1),
-                    alive_pre,
-                )
-            )
-        if self.reward_missile_fire > 0:
-            auxiliary_reward = (
-                auxiliary_reward
-                - self.reward_missile_fire
-                * self._share_team_scalars(
-                    self._team_sum(events["launches"], 0) * self._team_event_scale(0),
-                    self._team_sum(events["launches"], 1) * self._team_event_scale(1),
-                    alive_pre,
-                )
-            )
-        if self.reward_missile_miss > 0:
-            auxiliary_reward = (
-                auxiliary_reward
-                - self.reward_missile_miss
-                * self._share_team_scalars(
-                    self._team_sum(events["misses"], 0) * self._team_event_scale(0),
-                    self._team_sum(events["misses"], 1) * self._team_event_scale(1),
-                    alive_pre,
-                )
-            )
+        terms = self._combat_reward_terms(alive_pre, alive, events)
 
         team0_terminal = self.reward_ctf_win * flag_captured.astype(
             jnp.float32
@@ -370,7 +269,9 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             jnp.float32
         ) - self.reward_ctf_loss * flag_captured.astype(jnp.float32)
         terminal_reward = self._share_team_scalars(team0_terminal, team1_terminal, alive_pre)
-        reward = map_state["aux_rewards_factor"] * auxiliary_reward + terminal_reward
+        terms = {name: map_state["aux_rewards_factor"] * value for name, value in terms.items()}
+        terms["reward_game_won"] = terminal_reward
+        reward, agent_states = self._finish_rewards(agent_states, terms)
 
         next_states = (agent_states, map_state, bvr_state, ctf_state)
         obs = self._build_observations(next_states)

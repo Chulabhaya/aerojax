@@ -1,21 +1,23 @@
-"""Waypoint-navigation AeroJAX environment.
-
-Waypoint training is a navigation/control task rather than a combat task. This
-module keeps waypoint state, waypoint rewards, and waypoint observations separate
-from WVR and BVR so those combat environments do not carry unrelated branches in
-their hot paths.
-"""
+"""Cooperative checkpoints: every aircraft checks in once; any loss ends the episode."""
 
 import jax
 import jax.numpy as jnp
 
 from aerojax.action_spec import ActionBlock, ActionSpec
 from aerojax.base_env import AeroJAXBase
-from aerojax.locality import compose_local_slots, tiled_collision_mask, tiled_nearest_agents
+from aerojax.locality import compose_local_slots, tiled_nearest_agents
 
 
 class AeroJAXWaypoint(AeroJAXBase):
     """Navigation environment where aircraft fly through randomly sampled waypoints."""
+
+    _reward_names = (
+        "reward_hit_waypoint",
+        "reward_step",
+        "reward_team_failure",
+        "reward_collision_agent",
+        "reward_collision_obstacle",
+    )
 
     def __init__(
         self,
@@ -26,16 +28,7 @@ class AeroJAXWaypoint(AeroJAXBase):
         reward_team_failure: float = 5.0,
         **kwargs,
     ):
-        """Initialize the 3D aircraft-control waypoint environment.
-
-        Args:
-            *args: Positional arguments forwarded to :class:`AeroJAXBase`.
-            waypoint_size: Width/height of each square waypoint in km.
-            reward_hit_waypoint: Shared sparse reward when the team completes a checkpoint.
-            reward_step: Optional shared per-step shaping reward. Defaults to zero.
-            reward_team_failure: Sparse team penalty when any aircraft is lost.
-            **kwargs: Shared aircraft/map/reward arguments forwarded to the base class.
-        """
+        """Configure square checkpoints in km, completion rewards and aircraft-loss penalties."""
         kwargs.setdefault("episode_ends_one_team_dead", False)
         super().__init__(*args, **kwargs)
         self.waypoint_size = waypoint_size
@@ -67,13 +60,10 @@ class AeroJAXWaypoint(AeroJAXBase):
         )
 
     def _prepare_waypoint_regions(self) -> None:
-        """Partition legal lower-left positions once, outside the JAX step kernel.
+        """Partition legal lower-left checkpoint placements outside JIT.
 
-        Obstacle columns exclude rectangles in waypoint-placement space. Splitting
-        at their boundaries gives disjoint cells that are either wholly legal or
-        wholly excluded. Area-weighted sampling is uniform over legal placements,
-        requires no rejection loop, and fails at construction if a map cannot fit
-        a checkpoint. Padded tensors keep the runtime shape fixed across maps.
+        Obstacle boundaries split placement space into legal/blocked cells. Sampling
+        legal cells by area gives uniform placements without a rejection loop.
         """
         if self._maps["boxes"].shape[1] == 0:
             return
@@ -153,14 +143,7 @@ class AeroJAXWaypoint(AeroJAXBase):
         return obs, state
 
     def step(self, states: tuple[dict, dict, dict], actions: jax.Array, key: jax.Array):
-        """Advance one cooperative checkpoint-navigation transition.
-
-        By default a waypoint is a *team checkpoint*: every initial aircraft must
-        safely enter it once before the team receives reward and a new waypoint is
-        sampled. Check-ins may occur at different times, so the task scales to large
-        teams without requiring an unsafe simultaneous pile-up. Any aircraft loss
-        terminates the default cooperative benchmark.
-        """
+        """Check in each aircraft once; reward/resample on completion and end on any loss."""
         actions = self.action_spec.sanitize(actions)
         agent_states, map_state, waypoint_state = states
         alive_pre = agent_states["alive"]
@@ -168,40 +151,7 @@ class AeroJAXWaypoint(AeroJAXBase):
 
         x = agent_states["x"]
         y = agent_states["y"]
-        z = agent_states["z"]
-        alive = agent_states["alive"]
-
-        out_of_bounds = (
-            (x < 0)
-            | (x > self.limits[0])
-            | (y < 0)
-            | (y > self.limits[1])
-            | (z < 0)
-            | (z > self.limits[2])
-        )
-        alive = alive * (1.0 - out_of_bounds.astype(jnp.float32))
-
-        collided = tiled_collision_mask(
-            agent_states,
-            alive,
-            collision_range_sq=self.collision_range,
-            collision_altitude=self.collision_altitude,
-            block_size=self.interaction_tile_size,
-        )
-        alive = alive * (1.0 - collided.astype(jnp.float32))
-
-        if self._maps_names != "empty":
-            boxes = self._maps["boxes"][map_state["map_idx"]]
-            hit_box = (
-                (x[:, None] > boxes[None, :, 0])
-                & (x[:, None] < boxes[None, :, 2])
-                & (y[:, None] > boxes[None, :, 1])
-                & (y[:, None] < boxes[None, :, 3])
-            )
-            hit_box = jnp.any(hit_box, axis=1).astype(jnp.float32)
-        else:
-            hit_box = jnp.zeros_like(alive)
-        alive = alive * (1.0 - hit_box)
+        alive, safety = self._resolve_aircraft_safety(agent_states, map_state)
 
         wp = waypoint_state["location"]
         reached_pre = waypoint_state["reached"]
@@ -233,27 +183,24 @@ class AeroJAXWaypoint(AeroJAXBase):
             ),
         }
 
-        # Sparse common reward for the cooperative benchmark. A checkpoint only
-        # pays after every initial team member has safely checked in. Real safety
-        # failures are shared discrete events; already-dead agents remain inert.
-        team_scalar = self.reward_hit_waypoint * checkpoint_complete.astype(jnp.float32)
-        if self.reward_step != 0.0:
-            team_scalar = team_scalar + self.reward_step
-        team_scalar = team_scalar - self.reward_team_failure * any_new_death.astype(jnp.float32)
-        reward = self._share_team_scalars(team_scalar, 0.0, alive_pre)
-
+        terms = self._empty_reward_terms()
+        terms["reward_hit_waypoint"] = self._share_team_scalars(
+            self.reward_hit_waypoint * checkpoint_complete.astype(jnp.float32), 0.0, alive_pre
+        )
+        terms["reward_step"] = self._share_team_scalars(self.reward_step, 0.0, alive_pre)
+        terms["reward_team_failure"] = self._share_team_scalars(
+            -self.reward_team_failure * any_new_death.astype(jnp.float32), 0.0, alive_pre
+        )
         if self.reward_collision_agent > 0:
-            collision_count = self._team_sum(
-                collided.astype(jnp.float32), 0
-            ) * self._team_event_scale(0)
-            reward = reward - self.reward_collision_agent * self._share_team_scalars(
-                collision_count, 0.0, alive_pre
+            terms["reward_collision_agent"] = (
+                -self.reward_collision_agent
+                * self._team_event_reward(safety["collided"], alive_pre)
             )
         if self.reward_collision_obstacle > 0:
-            obstacle_events = (out_of_bounds + hit_box) * alive_pre
-            obstacle_count = self._team_sum(obstacle_events, 0) * self._team_event_scale(0)
-            reward = reward - self.reward_collision_obstacle * self._share_team_scalars(
-                obstacle_count, 0.0, alive_pre
+            obstacle_events = (safety["out_of_bounds"] + safety["hit_box"]) * alive_pre
+            terms["reward_collision_obstacle"] = (
+                -self.reward_collision_obstacle
+                * self._team_event_reward(obstacle_events, alive_pre)
             )
 
         map_state = {
@@ -263,6 +210,7 @@ class AeroJAXWaypoint(AeroJAXBase):
         }
         health = agent_states["health"] * alive
         agent_states = {**agent_states, "alive": alive, "health": health}
+        reward, agent_states = self._finish_rewards(agent_states, terms)
         next_states = (agent_states, map_state, waypoint_state)
 
         obs_keys = jax.random.split(key, self.n_agents)

@@ -1,10 +1,4 @@
-"""Shared AeroJAX primitives for concrete task environments.
-
-The base class is intentionally not a trainable environment. It owns only code that
-all task variants reuse: aircraft dynamics, heuristic autopilot dynamics, map/reset
-sampling, local/tiled interaction geometry, render metadata, and vectorized API setup.
-WVR, BVR, BVR CTF, and Waypoint define their task-specific state, observations,
-rewards, and complete ``reset``/``step``/``get_observation`` hot paths separately.
+"""Shared aircraft physics, maps and JAX APIs. Tasks define their own objectives.
 
 Based on Gigastep: https://github.com/mlech26l/gigastep
 """
@@ -74,6 +68,17 @@ def _limit_nose_angle(direction: jax.Array, nose: jax.Array, limit: float) -> ja
 class AeroJAXBase(ABC):
     """Shared aircraft, map, geometry, and vectorization utilities."""
 
+    _reward_names = (
+        "reward_game_won",
+        "reward_defeat_one_opponent",
+        "reward_detection",
+        "reward_damage",
+        "reward_idle",
+        "reward_agent_disabled",
+        "reward_collision_agent",
+        "reward_collision_obstacle",
+    )
+
     def __init__(
         self,
         very_close_cone_depth: float = 1.0,
@@ -124,123 +129,89 @@ class AeroJAXBase(ABC):
         heuristic_model_team1: bool = False,
         debug_reward: bool = False,
     ):
-        """Initialize shared aircraft, map, sensor, reward, and physics parameters.
+        """Configure shared aircraft, sensors and rewards.
 
-        Args:
-            very_close_cone_depth: Guaranteed detection range in km. Defaults to 1.0.
-            cone_depth: View cone detection range in km. Defaults to 8.0.
-            cone_horizontal_angle: View cone horizontal angle in radians. Defaults to 135°.
-            cone_vertical_angle: View cone vertical angle in radians. Defaults to 60°.
-            damage_cone_depth: Weapon range in km. Defaults to 4.0.
-            damage_cone_horizontal_angle: Weapon cone horizontal angle in radians. Defaults to 60°.
-            damage_cone_vertical_angle: Weapon cone vertical angle in radians. Defaults to 30°.
-            damage_per_second: Damage coefficient multiplied by lock time above the
-                minimum, capped at max_tracking_time - min_tracking_time. Defaults to 1.0.
-            min_tracking_time: Minimum lock-on time before damage in seconds. Defaults to 0.3.
-            max_tracking_time: Time for maximum damage in seconds. Defaults to 1.0.
-            communication_range: Allied communication range in km. Defaults to 8.
-            healing_per_second: Health regeneration rate per second. Defaults to 0.1.
-            use_stochastic_obs: Enable stochastic detection. Defaults to True.
-            use_stochastic_comm: Enable stochastic communication. Defaults to True.
-            collision_range: Agent collision radius (x/y) in km. Defaults to 0.2.
-            collision_altitude: Agent collision tolerance (z) in km. Defaults to 0.1.
-            limit_x: Environment boundary in x dimension in km. Defaults to 20.
-            limit_y: Environment boundary in y dimension in km. Defaults to 20.
-            limit_z: Environment boundary in z dimension in km. Defaults to 15.
-            n_agents: Total number of agents. Defaults to 10.
-            maps: Map configuration ("empty", "all", or specific map name). Defaults to "empty".
-            per_agent_type: Array of agent type IDs. Defaults to all type 0.
-            per_agent_thrust: Array of thrust multipliers. Defaults to all 1.0.
-            per_agent_max_health: Array of max health values. Defaults to all 1.0.
-            per_agent_range: Array of detection range multipliers. Defaults to all 1.0.
-            per_agent_damage_range: Array of weapon range multipliers. Defaults to all 1.0.
-            per_agent_team: Array of team assignments (0 or 1). Defaults to split evenly.
-            per_agent_idle_reward: Array of per-timestep idle rewards. Defaults to all 0.0.
-            num_agent_types: Number of unique agent types for observation encoding.
-                Auto-detected if None.
-            reward_game_won: Sparse terminal team reward for winning. Defaults to 5.0.
-            reward_defeat_one_opponent: Sparse team attrition reward. Enemy and friendly
-                losses are each normalized by that side's initial roster size when
-                ``divide_reward_by_team_size`` is enabled. Defaults to 2.0.
-            reward_detection: Dense reward for detecting enemies. Defaults to 0.0.
-            reward_damage: Dense reward for dealing damage. Defaults to 0.0.
-            reward_idle: Dense penalty per timestep for idle behavior. Defaults to 0.0.
-            reward_agent_disabled: Sparse penalty when agent is destroyed. Defaults to 0.0.
-            reward_collision_agent: Sparse penalty for agent collisions. Defaults to 0.0.
-            reward_collision_obstacle: Sparse penalty for obstacle/boundary collisions.
-                Defaults to 0.0.
-            divide_reward_by_team_size: Normalize team event counts by each team's initial
-                roster size. Shared team reward magnitudes therefore stay comparable as N
-                changes. Defaults to True.
-            max_agent_in_vec_obs: Optional explicit total aircraft-row capacity, including ego.
-                If omitted, observations use ego plus ``local_aircraft_capacity`` other aircraft.
-            local_aircraft_capacity: Maximum other-aircraft contacts exposed to one agent.
-                Defaults to 8 for every scenario scale.
-            local_track_capacity: Fixed per-aircraft WVR lock/contact memory capacity.
-                Defaults to 8.
-            interaction_tile_size: Internal target-block width for exact tiled interactions.
-                This affects implementation memory only, not environment semantics.
-            max_episode_length: Maximum timesteps per episode. Defaults to 1000.
-            episode_ends_one_team_dead: End episode when one team eliminated. Defaults to True.
-            heuristic_model_team0: Use heuristic physics for team 0. Defaults to False.
-            heuristic_model_team1: Use heuristic physics for team 1. Defaults to False.
-            debug_reward: Include detailed reward breakdown in state. Defaults to False.
+        Positions/ranges are km, speeds m/s, angles radians and tracking times seconds.
+        Cone angles are full widths. Collisions use XY distance plus an altitude tolerance;
+        obstacles are vertical columns. Per-agent arrays have shape ``(n_agents,)``.
+
+        WVR damage is ``damage_per_second * dt * clip(lock_time - min_tracking_time,
+        0, max_tracking_time - min_tracking_time)``. Range/thrust arrays are multipliers.
+        Team IDs are 0/1; type IDs index ``num_agent_types`` one-hot classes.
+
+        Rewards are shared among teammates alive before the transition. Team events
+        use initial roster sizes when ``divide_reward_by_team_size`` is enabled.
+        ``debug_reward`` stores each scaled contribution, whose sum equals the reward.
+        Local capacities bound information; tiling bounds memory while scanning all agents.
         """
-        # Basic environment parameters.
         if not isinstance(n_agents, Integral) or n_agents < 1:
             raise ValueError("n_agents must be a positive integer")
         if not all(isfinite(limit) and limit > 0 for limit in (limit_x, limit_y, limit_z)):
             raise ValueError("map limits must be finite and positive")
+        for name, value in {
+            "very_close_cone_depth": very_close_cone_depth,
+            "cone_depth": cone_depth,
+            "damage_cone_depth": damage_cone_depth,
+            "communication_range": communication_range,
+            "collision_range": collision_range,
+            "collision_altitude": collision_altitude,
+            "damage_per_second": damage_per_second,
+            "healing_per_second": healing_per_second,
+            "min_tracking_time": min_tracking_time,
+            "max_tracking_time": max_tracking_time,
+        }.items():
+            if not isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        if max_tracking_time < min_tracking_time:
+            raise ValueError("max_tracking_time must be >= min_tracking_time")
+        if not all(
+            isfinite(angle)
+            for angle in (
+                cone_horizontal_angle,
+                cone_vertical_angle,
+                damage_cone_horizontal_angle,
+                damage_cone_vertical_angle,
+            )
+        ):
+            raise ValueError("sensor cone angles must be finite")
         self.n_agents = n_agents
         self.local_aircraft_capacity = max(int(local_aircraft_capacity), 0)
         if max_agent_in_vec_obs is None:
             self.max_agent_in_vec_obs = min(self.n_agents, self.local_aircraft_capacity + 1)
         else:
-            # An explicit total row count includes ego. Built-ins use the unified
-            # ``local_aircraft_capacity`` control instead.
+            # Explicit row count includes ego.
             self.max_agent_in_vec_obs = min(self.n_agents, max(int(max_agent_in_vec_obs), 1))
             self.local_aircraft_capacity = max(self.max_agent_in_vec_obs - 1, 0)
         self.local_track_capacity = max(int(local_track_capacity), 1)
         self.interaction_tile_size = max(int(interaction_tile_size), 1)
-        # AeroJAX tasks are episodic, not continual: every environment must have a
-        # finite horizon so episodes always terminate for bootstrapping and returns.
+        # Finite horizons guarantee termination for return estimation.
         if not isinstance(max_episode_length, Integral) or max_episode_length < 1:
             raise ValueError("max_episode_length must be a positive integer")
         self.max_episode_length = max_episode_length
         self.episode_ends_one_team_dead = episode_ends_one_team_dead
         self.debug_reward = debug_reward
 
-        # Heterogeneous agent configuration.
-        if per_agent_type is None:
-            per_agent_type = jnp.zeros(n_agents, dtype=jnp.int32)
-        self._per_agent_type = jnp.asarray(per_agent_type, dtype=jnp.int32)
-        if per_agent_thrust is None:
-            per_agent_thrust = jnp.ones(n_agents, dtype=jnp.float32)
-        self._per_agent_thrust = jnp.asarray(per_agent_thrust, dtype=jnp.float32)
-        if per_agent_max_health is None:
-            per_agent_max_health = jnp.ones(n_agents, dtype=jnp.float32)
-        self._per_agent_max_health = jnp.asarray(per_agent_max_health, dtype=jnp.float32)
-        if per_agent_range is None:
-            per_agent_range = jnp.ones(n_agents, dtype=jnp.float32)
-        self._per_agent_range = jnp.asarray(per_agent_range, dtype=jnp.float32)
-        if per_agent_damage_range is None:
-            per_agent_damage_range = jnp.ones(n_agents, dtype=jnp.float32)
-        self._per_agent_damage_range = jnp.asarray(per_agent_damage_range, dtype=jnp.float32)
-        if per_agent_idle_reward is None:
-            per_agent_idle_reward = jnp.zeros(n_agents, dtype=jnp.float32)
-        self._per_agent_idle_reward = jnp.asarray(per_agent_idle_reward, dtype=jnp.float32)
+        self._per_agent_type = self._agent_parameter("type", per_agent_type, 0, integer=True)
+        self._per_agent_thrust = self._agent_parameter("thrust", per_agent_thrust, 1.0)
+        self._per_agent_max_health = self._agent_parameter("max_health", per_agent_max_health, 1.0)
+        self._per_agent_range = self._agent_parameter("range", per_agent_range, 1.0)
+        self._per_agent_damage_range = self._agent_parameter(
+            "damage_range", per_agent_damage_range, 1.0
+        )
+        self._per_agent_idle_reward = self._agent_parameter(
+            "idle_reward", per_agent_idle_reward, 0.0
+        )
         if num_agent_types is None:
-            # Type IDs are used as one-hot indices. Infer the number of classes for
-            # direct base-class construction; ScenarioBuilder already remaps
-            # arbitrary IDs to a dense 0..K-1 range before reaching this point.
+            # ScenarioBuilder remaps arbitrary IDs; direct constructors use one-hot indices.
             num_agent_types = (
                 int(jax.device_get(jnp.max(self._per_agent_type))) + 1
                 if self._per_agent_type.size
                 else 0
             )
+        if not isinstance(num_agent_types, Integral) or num_agent_types < 1:
+            raise ValueError("num_agent_types must be a positive integer")
         self._num_agent_types = num_agent_types
 
-        # Sensor and detection parameters.
         self.very_close_cone_depth = jnp.square(very_close_cone_depth)
         self.cone_depth = jnp.square(cone_depth)
         self.view_range_sq = (self.cone_depth * (self._per_agent_range**2))[None, :]
@@ -248,7 +219,6 @@ class AeroJAXBase(ABC):
         self.cone_vertical_angle = jnp.clip(cone_vertical_angle, 0.0, 0.5 * jnp.pi)
         self.use_stochastic_obs = use_stochastic_obs
 
-        # Weapon and damage parameters.
         self.damage_cone_depth = jnp.square(damage_cone_depth)
         self.damage_range_sq = (self.damage_cone_depth * (self._per_agent_damage_range**2))[None, :]
         self.damage_cone_horizontal_angle = jnp.clip(damage_cone_horizontal_angle, 0.0, jnp.pi)
@@ -258,19 +228,15 @@ class AeroJAXBase(ABC):
         self.max_tracking_time = max_tracking_time
         self.healing_per_second = healing_per_second
 
-        # Communication parameters.
         self.max_communication_range = communication_range
         self.use_stochastic_comm = use_stochastic_comm
 
-        # Collision parameters.
         self.collision_range = jnp.square(collision_range)
         self.collision_altitude = collision_altitude
 
-        # Physics model selection.
         self.heuristic_model_team0 = heuristic_model_team0
         self.heuristic_model_team1 = heuristic_model_team1
 
-        # Reward parameters.
         self.reward_game_won = reward_game_won
         self.reward_defeat_one_opponent = reward_defeat_one_opponent
         self.reward_detection = reward_detection
@@ -281,7 +247,6 @@ class AeroJAXBase(ABC):
         self.reward_collision_obstacle = reward_collision_obstacle
         self.divide_reward_by_team_size = divide_reward_by_team_size
 
-        # Team configuration.
         if per_agent_team is None:
             team0_count = self.n_agents // 2
             team1_count = self.n_agents - team0_count
@@ -292,19 +257,7 @@ class AeroJAXBase(ABC):
                 ],
                 axis=0,
             )
-        self._per_agent_team = jnp.asarray(per_agent_team, dtype=jnp.int32)
-        for name in (
-            "type",
-            "thrust",
-            "max_health",
-            "range",
-            "damage_range",
-            "idle_reward",
-            "team",
-        ):
-            value = getattr(self, f"_per_agent_{name}")
-            if value.shape != (n_agents,) or not bool(jnp.all(jnp.isfinite(value))):
-                raise ValueError(f"per_agent_{name} must contain {n_agents} finite values")
+        self._per_agent_team = self._agent_parameter("team", per_agent_team, 0, integer=True)
         if not bool(jnp.all((self._per_agent_team == 0) | (self._per_agent_team == 1))):
             raise ValueError("per_agent_team entries must be 0 or 1")
         if not bool(
@@ -317,43 +270,28 @@ class AeroJAXBase(ABC):
             if not bool(jnp.all(getattr(self, f"_per_agent_{name}") >= 0)):
                 raise ValueError(f"per_agent_{name} must be nonnegative")
 
-        # Count agents per team. These are Python ints because they are used for
-        # shape construction outside JIT-compiled code.
+        # Python team sizes determine static JAX shapes.
         n_ego_agents = int(jax.device_get(jnp.sum(self._per_agent_team == 0)))
         n_opponents = int(jax.device_get(jnp.sum(self._per_agent_team == 1)))
         self.n_teams = [n_ego_agents, n_opponents]
         self.n_agents_team0 = n_ego_agents
         self.n_agents_team1 = n_opponents
 
-        # Create static team indices and masks for efficient team-based operations.
         self._team0_mask = self._per_agent_team == 0
         self._team1_mask = self._per_agent_team == 1
         self._team0_indices = jnp.where(self._team0_mask, size=self.n_agents_team0)[0]
         self._team1_indices = jnp.where(self._team1_mask, size=self.n_agents_team1)[0]
 
-        # Static index/mask arrays used repeatedly in JAX hot paths. Keeping these
-        # on the instance avoids recreating small constants inside every traced step.
         self._agent_indices = jnp.arange(self.n_agents, dtype=jnp.int32)
         self._agent_type_one_hot = jax.nn.one_hot(
             self._per_agent_type, num_classes=self._num_agent_types
         ).astype(jnp.float32)
         self._down_vector = jnp.array([0.0, 0.0, -1.0], dtype=jnp.float32)
 
-        # Time parameters.
-        # Environment simulation timestep in seconds (10 Hz update rate).
-        # Note: reward parameters and tracking timers are specified in real-time seconds
-        # and automatically scale with this timestep.
-        self.time_delta = 0.1  # seconds per timestep (10 Hz)
+        self.time_delta = 0.1  # seconds (10 Hz)
 
-        # Map configuration.
-        self.limits = (
-            limit_x,
-            limit_y,
-            limit_z,
-        )  # Environment boundaries in km (x, y, z)
+        self.limits = (limit_x, limit_y, limit_z)  # km
         self.z_max = limit_z
-        # Spawn safety margins: keep initial positions away from ground/ceiling to prevent
-        # immediate collisions
         self.spawn_altitude_min_km = 0.15 * self.z_max  # 15% above ground
         self.spawn_altitude_max_km = 0.85 * self.z_max  # 85% below ceiling
         self._maps_names = maps
@@ -363,29 +301,23 @@ class AeroJAXBase(ABC):
             [[self.limits[0], self.limits[1], self.limits[0], self.limits[1]]],
             dtype=jnp.float32,
         )
-        self._far_distance = jnp.square(sum(self.limits)) + 1.0
 
-        # Simplified physics parameters.
-        # Gravitational acceleration.
         self.g = 9.81  # m/s^2
 
-        # Aircraft speed envelope for the arcade flight model.
-        self.v_max = 480.0  # m/s - maximum airspeed (never stall model)
-        self.v_min = 150.0  # m/s - minimum airspeed (soft floor)
-        self.v_nom = 300.0  # m/s - nominal cruise speed for initialization
+        # Speed clamps keep the arcade aircraft flying; there is no stall model.
+        self.v_max = 480.0  # m/s
+        self.v_min = 150.0  # m/s
+        self.v_nom = 300.0  # m/s
 
-        # Angular limits.
         self.roll_max = jnp.deg2rad(180.0)  # rad - maximum roll angle
         self.roll_min = jnp.deg2rad(-180.0)  # rad - minimum roll angle
         self.flight_path_angle_max = jnp.deg2rad(60.0)  # rad - maximum flight path angle
         self.flight_path_angle_min = jnp.deg2rad(-60.0)  # rad - minimum flight path angle
 
-        # Angle-of-attack limits.
         self.angle_of_attack_max = jnp.deg2rad(25.0)  # rad - maximum AoA
         self.angle_of_attack_min = jnp.deg2rad(-12.0)  # rad - minimum AoA
 
-        # Initial nose-up angle of attack. This is an initial attitude offset, not
-        # a level-flight equilibrium under neutral raw controls.
+        # Initial nose-up offset; neutral controls do not trim level flight.
         self.aoa_trim = jnp.deg2rad(2.0)  # rad
         # Derived pitch angle limits: sum of flight path angle and AoA, avoiding gimbal lock
         self.pitch_angle_max = jnp.minimum(
@@ -397,51 +329,29 @@ class AeroJAXBase(ABC):
             -jnp.deg2rad(90.0) + 1e-3,
         )
 
-        # Control response parameters.
         self.accel_rate = 9.0  # m/s^2 - maximum acceleration/deceleration
 
-        # Arcade attitude + decoupled velocity parameters (learnable, future-proof).
-        # Actions are interpreted as: aileron -> roll rate, elevator -> angle_of_attack rate
-        # throttle -> thrust fraction. Orientation can change faster than velocity
-        # direction, enabling "pointing" maneuvers (nose/attitude decoupled from flight path).
         self.roll_cmd_max = jnp.deg2rad(80.0)  # rad - max commanded bank angle
-        # Rate-command limits are calibrated for 10 Hz control.
-        self.roll_rate_max = jnp.deg2rad(240.0)  # rad/s - max roll rate command (~240 deg/s)
-        self.angle_of_attack_rate_max = jnp.deg2rad(
-            120.0
-        )  # rad/s - max angle_of_attack rate command (~120 deg/s)
+        self.roll_rate_max = jnp.deg2rad(240.0)  # rad/s
+        self.angle_of_attack_rate_max = jnp.deg2rad(120.0)  # rad/s
 
         # Coordinated-turn heading response from bank angle.
         self.turn_gain = 4.0  # dimensionless
         self.max_yaw_rate = jnp.deg2rad(170.0)  # rad/s safety clamp
 
-        # How quickly velocity direction aligns to the nose direction (1/s).
-        # Lower values -> more "slide / post-stall" feel; higher -> more coordinated flight.
-        self.align_rate = 1.6  # 1/s
+        self.align_rate = 1.6  # 1/s: velocity aligns toward the nose
 
-        # How quickly the nose heading is softly pulled toward the actual velocity track (1/s).
-        # Helps prevent heading/track divergence artifacts at higher frame rates, while still
-        # allowing pointing.
-        self.hdg_track_rate = 2.5  # 1/s
+        self.hdg_track_rate = 2.5  # 1/s: nose heading aligns toward velocity
 
-        # Maximum allowed angle between nose forward direction and velocity direction.
-        # Large values allow slice-backs and pointing maneuvers while maintaining stability.
-        self.max_nose_vel_angle = jnp.deg2rad(115.0)  # rad
+        self.max_nose_vel_angle = jnp.deg2rad(115.0)  # rad: nose/velocity separation limit
 
-        # Gravity / energy (arcade-friendly):
-        # - gravity_dir_scale bends the velocity direction downward a bit each step.
-        # - gravity_energy_scale couples climb/dive into speed loss/gain.
-        # Smaller values make altitude hold + learning easier.
-        self.gravity_dir_scale = 0.25
-        self.gravity_energy_scale = 0.6
+        self.gravity_dir_scale = 0.25  # gravity's downward bending of velocity
+        self.gravity_energy_scale = 0.6  # gravity's speed loss/gain in climbs/dives
 
-        # Induced drag / energy bleed: speed loss per G above 1g (more arcade => smaller).
-        self.induced_drag_factor = 2.0  # m/s^2 per (n_turn - 1)
+        self.induced_drag_factor = 2.0  # m/s² per load-factor unit above 1g
 
-        # Parasitic drag: baseline aero drag toward v_min (helps give a natural cruise speed).
-        self.parasitic_drag = 0.03  # 1/s
+        self.parasitic_drag = 0.03  # 1/s: baseline drag proportional to speed above v_min
 
-        # Observation dimension constants.
         self.obs_var_shared_count = (
             8 * self.max_agent_in_vec_obs + self._num_agent_types * self.max_agent_in_vec_obs
         )
@@ -451,11 +361,17 @@ class AeroJAXBase(ABC):
         else:
             self.obs_var_obstacle_count = 0
 
-        # Vectorized aircraft kernels are shared by all combat variants. Environment-level
-        # reset/step/observation vmaps are configured by concrete subclasses after their
-        # action and observation schemas are known.
         self._v_step_agents = jax.vmap(self._step_agents, in_axes=(0, 0, 0))
         self._v_heuristic_step_agents = jax.vmap(self._heuristic_step_agents, in_axes=(0, 0))
+
+    def _agent_parameter(self, name, value, default, *, integer=False) -> jax.Array:
+        """Validate per-aircraft metadata before converting to its runtime dtype."""
+        value = jnp.full(self.n_agents, default) if value is None else jnp.asarray(value)
+        if value.shape != (self.n_agents,) or not bool(jnp.all(jnp.isfinite(value))):
+            raise ValueError(f"per_agent_{name} must contain {self.n_agents} finite values")
+        if integer and not bool(jnp.all(value == jnp.floor(value))):
+            raise ValueError(f"per_agent_{name} entries must be integers")
+        return value.astype(jnp.int32 if integer else jnp.float32)
 
     def _configure_environment_api(
         self,
@@ -465,16 +381,7 @@ class AeroJAXBase(ABC):
         observation_vmap_in_axes: tuple,
         jit_vectorized: bool = True,
     ) -> None:
-        """Configure fixed specs and vectorized public methods for a concrete env.
-
-        The base class owns shared dimensions and kernels, while WVR/BVR subclasses own
-        their action/observation semantics. Keeping this configuration explicit avoids
-        hidden mode branches in the JAX hot path.
-
-        ``action_spec`` names the blocks of the flat action vector and marks which of them
-        are categorical, so bounds come from the declared structure rather than a blanket
-        ``[-1, 1]`` and learners can distribute each block appropriately.
-        """
+        """Set fixed action/observation specs and batch transforms after task initialization."""
         self.action_spec = action_spec
         self._jit_vectorized = jit_vectorized
         self.action_dim = action_spec.size
@@ -497,22 +404,11 @@ class AeroJAXBase(ABC):
 
     @property
     def teams(self):
-        """Get array of team assignments for all agents.
-
-        Returns:
-            Array of shape (n_agents,) with team IDs (0 or 1).
-        """
+        """Team IDs (0 or 1), with shape ``(n_agents,)``."""
         return self._per_agent_team
 
     def team_won(self, states, team_id: int) -> jax.Array:
-        """Return whether ``team_id`` satisfied this task's terminal win condition.
-
-        Standard two-team combat tasks use strict elimination: the opponent team must
-        have no surviving aircraft while the queried team retains at least one. Tasks
-        with different objectives (for example BVR CTF) override this method. Keeping
-        outcome semantics in AeroJAX lets any external MARL framework report the same
-        benchmark result without reproducing task-specific logic.
-        """
+        """An elimination win requires at least one survivor and no surviving opponent."""
         if team_id not in (0, 1):
             raise ValueError("team_id must be 0 or 1")
         if self.n_agents_team0 == 0 or self.n_agents_team1 == 0:
@@ -534,12 +430,7 @@ class AeroJAXBase(ABC):
     def _normalized_attrition_values(
         self, team0_losses: jax.Array | float, team1_losses: jax.Array | float
     ) -> tuple[jax.Array, jax.Array]:
-        """Return zero-sum attrition values normalized by each side's initial roster.
-
-        A loss is converted to a fraction of the roster that actually suffered it.
-        This preserves symmetric-team behavior while keeping custom
-        asymmetric scenarios zero-sum and scale-independent.
-        """
+        """Zero-sum difference of losses, each normalized by the roster that suffered them."""
         team0_loss_fraction = team0_losses * self._team_event_scale(0)
         team1_loss_fraction = team1_losses * self._team_event_scale(1)
         team0_value = team1_loss_fraction - team0_loss_fraction
@@ -548,20 +439,102 @@ class AeroJAXBase(ABC):
     def _share_team_scalars(
         self, team0_value: jax.Array | float, team1_value: jax.Array | float, eligible: jax.Array
     ) -> jax.Array:
-        """Broadcast one scalar reward per team to agents active at decision time.
-
-        ``eligible`` is normally the pre-transition alive mask. An agent that was already
-        inactive when the action was chosen therefore receives exactly zero forever, while
-        an agent whose action leads into death still receives that transition's team reward.
-        This is the standard absorbing-agent treatment and preserves the terminal learning
-        signal without leaking rewards to agents that were already dead.
-        """
+        """Share each team value with aircraft alive before the transition, including new deaths."""
         team_value = jnp.where(self._per_agent_team == 0, team0_value, team1_value)
         return team_value.astype(jnp.float32) * eligible.astype(jnp.float32)
 
     def _team_sum(self, values: jax.Array, team: int) -> jax.Array:
         """Sum a per-agent event quantity over one team."""
         return jnp.sum(values * (self._per_agent_team == team).astype(values.dtype))
+
+    def _team_event_reward(self, events: jax.Array, eligible: jax.Array) -> jax.Array:
+        """Share event counts, normalized by initial team size, among active teammates."""
+        events = events.astype(jnp.float32)
+        return self._share_team_scalars(
+            self._team_sum(events, 0) * self._team_event_scale(0),
+            self._team_sum(events, 1) * self._team_event_scale(1),
+            eligible,
+        )
+
+    def _empty_reward_terms(self) -> dict:
+        return {name: jnp.zeros(self.n_agents, dtype=jnp.float32) for name in self._reward_names}
+
+    def _combat_reward_terms(self, alive_pre: jax.Array, alive: jax.Array, events: dict) -> dict:
+        """Shared attrition, idle and safety rewards; task-specific terms are added later."""
+        terms = self._empty_reward_terms()
+        losses = alive_pre - alive
+        if self.reward_defeat_one_opponent > 0:
+            team0, team1 = self._normalized_attrition_values(
+                self._team_sum(losses, 0), self._team_sum(losses, 1)
+            )
+            terms["reward_defeat_one_opponent"] = (
+                self.reward_defeat_one_opponent * self._share_team_scalars(team0, team1, alive_pre)
+            )
+        terms["reward_idle"] = self._team_event_reward(
+            self._per_agent_idle_reward * alive_pre, alive_pre
+        )
+        if self.reward_idle > 0:
+            idle = -self.reward_idle * 0.01 * self.time_delta
+            terms["reward_idle"] += self._share_team_scalars(idle, idle, alive_pre)
+        if self.reward_collision_agent > 0:
+            terms["reward_collision_agent"] = (
+                -self.reward_collision_agent
+                * self._team_event_reward(events["collided"], alive_pre)
+            )
+        if self.reward_collision_obstacle > 0:
+            obstacle_events = (events["out_of_bounds"] + events["hit_box"]) * alive_pre
+            terms["reward_collision_obstacle"] = (
+                -self.reward_collision_obstacle
+                * self._team_event_reward(obstacle_events, alive_pre)
+            )
+        if self.reward_agent_disabled > 0:
+            terms["reward_agent_disabled"] = -self.reward_agent_disabled * self._team_event_reward(
+                losses, alive_pre
+            )
+        return terms
+
+    def _finish_rewards(self, agent_states: dict, terms: dict) -> tuple[jax.Array, dict]:
+        """Sum actual reward contributions and optionally retain their debug breakdown."""
+        reward = sum(terms.values(), jnp.zeros(self.n_agents, dtype=jnp.float32))
+        if self.debug_reward:
+            agent_states = {**agent_states, **terms}
+        return reward, agent_states
+
+    def _resolve_aircraft_safety(
+        self, agent_states: dict, map_state: dict
+    ) -> tuple[jax.Array, dict]:
+        """Resolve boundary exits, aircraft collisions, then obstacle-column impacts."""
+        x, y, z = (agent_states[axis] for axis in ("x", "y", "z"))
+        out_of_bounds = (
+            (x < 0)
+            | (x > self.limits[0])
+            | (y < 0)
+            | (y > self.limits[1])
+            | (z < 0)
+            | (z > self.limits[2])
+        )
+        alive = agent_states["alive"] * (1 - out_of_bounds)
+        collided = tiled_collision_mask(
+            agent_states,
+            alive,
+            collision_range_sq=self.collision_range,
+            collision_altitude=self.collision_altitude,
+            block_size=self.interaction_tile_size,
+        )
+        alive = alive * (1 - collided)
+        boxes = self._maps["boxes"][map_state["map_idx"]]
+        hit_box = jnp.any(
+            (x[:, None] > boxes[None, :, 0])
+            & (x[:, None] < boxes[None, :, 2])
+            & (y[:, None] > boxes[None, :, 1])
+            & (y[:, None] < boxes[None, :, 3]),
+            axis=1,
+        ).astype(jnp.float32)
+        return alive * (1 - hit_box), {
+            "out_of_bounds": out_of_bounds,
+            "collided": collided,
+            "hit_box": hit_box,
+        }
 
     def set_heuristic_model_team0(self, enabled: bool = True) -> None:
         """Change team 0's model and refresh built-in compiled steps.
@@ -583,8 +556,6 @@ class AeroJAXBase(ABC):
         step = jax.vmap(self.step)
         self.v_step = jax.jit(step) if self._jit_vectorized else step
         self.jit_v_step = self.v_step if self._jit_vectorized else jax.jit(step)
-
-    # Shared physics models.
 
     def _heuristic_step_agents(self, state: dict, action: jax.Array) -> dict:
         """Track [heading/π, normalized speed, normalized altitude] setpoints.
@@ -947,11 +918,8 @@ class AeroJAXBase(ABC):
         return self._v_step_agents(team_states, team_actions, team_thrust)
 
     def _step_agent_models(self, agent_states: dict, actions: jax.Array) -> dict:
-        """Step all agents while avoiding vmapped conditionals over physics branches.
-
-        A vmapped ``lax.cond`` can lower to a select-like computation that traces both
-        branches. Dispatching by static team mode keeps homogeneous cases fast and only
-        steps each mixed team with the model it actually uses.
+        """Static team dispatch avoids evaluating both physics models through a vmapped
+        conditional.
         """
         if self.heuristic_model_team0 == self.heuristic_model_team1:
             return self._step_physics_model(
@@ -986,13 +954,7 @@ class AeroJAXBase(ABC):
         selected_indices: jax.Array,
         selected_valid: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
-        """Build fixed local aircraft rows without materializing pairwise geometry.
-
-        ``selected_indices`` is observer-major and must put ego in column zero.  Every
-        later column is a bounded local contact.  The row encoding is intentionally the
-        same as the established observation row schema so downstream learners see only
-        the deliberate change in which contacts are exposed.
-        """
+        """Encode ego first, then body-frame contacts; invalid rows are zero-filled."""
         safe = jnp.clip(selected_indices, 0, max(self.n_agents - 1, 0))
         geometry = observer_target_geometry(agent_states, safe, selected_valid)
         seen = selected_valid.astype(jnp.float32)
@@ -1045,8 +1007,6 @@ class AeroJAXBase(ABC):
         ).astype(jnp.float32)
         return aircraft_rows, ego_attitude
 
-    # Abstract environment API.
-
     @abstractmethod
     def reset(self, key: jax.Array):
         """Reset a concrete task environment."""
@@ -1060,20 +1020,7 @@ class AeroJAXBase(ABC):
         """Build one concrete environment observation."""
 
     def action_availability(self, states) -> jax.Array:
-        """Per-agent, per-slot legality of the action taken from ``states``.
-
-        A ``False`` entry marks a slot whose command the environment would ignore on
-        the next step, so a policy can be masked away from it instead of spending
-        probability mass on a no-op. Every slot of a purely continuous action space is
-        always live; environments with conditional actions (such as a missile-fire
-        request that needs ammunition and a radar track) override this.
-
-        Args:
-            states: Full environment state tuple, as returned by ``reset``/``step``.
-
-        Returns:
-            Boolean array of shape ``(n_agents, action_dim)``.
-        """
+        """Boolean ``(n_agents, action_dim)`` mask: false slots cannot affect the next step."""
         del states
         return jnp.ones((self.n_agents, self.action_dim), dtype=jnp.bool_)
 
@@ -1086,90 +1033,35 @@ class AeroJAXBase(ABC):
         }
 
     def _sample_initial_agent_and_map_state(self, key: jax.Array) -> tuple[jax.Array, dict, dict]:
-        """Sample shared aircraft and map state without building combat observations.
-
-        Concrete environments add their own task-specific state and observations on
-        top of this aircraft reset. The implementation is intentionally static-shape and uses
-        masked resampling instead of Python-side variable-length loops.
-        """
+        """Sample aircraft/map state with three fixed collision-resampling attempts."""
         key, map_key = jax.random.split(key, 2)
         n_maps = self._maps["boxes"].shape[0]
         map_idx = jax.random.randint(map_key, shape=(), minval=0, maxval=n_maps)
         map_state = self._build_map_state(map_idx)
 
-        key, x_key_team_a, x_key_team_b = jax.random.split(key, 3)
-        x = self._per_agent_team * jax.random.uniform(
-            x_key_team_a,
-            shape=(self.n_agents,),
-            minval=self._maps["start_pos_team_a"][map_idx][0],
-            maxval=self._maps["start_pos_team_a"][map_idx][2],
-            dtype=jnp.float32,
-        ) + (1 - self._per_agent_team) * jax.random.uniform(
-            x_key_team_b,
-            shape=(self.n_agents,),
-            minval=self._maps["start_pos_team_b"][map_idx][0],
-            maxval=self._maps["start_pos_team_b"][map_idx][2],
-            dtype=jnp.float32,
-        )
-        key, y_key_team_a, y_key_team_b = jax.random.split(key, 3)
-        y = self._per_agent_team * jax.random.uniform(
-            y_key_team_a,
-            shape=(self.n_agents,),
-            minval=self._maps["start_pos_team_a"][map_idx][1],
-            maxval=self._maps["start_pos_team_a"][map_idx][3],
-            dtype=jnp.float32,
-        ) + (1 - self._per_agent_team) * jax.random.uniform(
-            y_key_team_b,
-            shape=(self.n_agents,),
-            minval=self._maps["start_pos_team_b"][map_idx][1],
-            maxval=self._maps["start_pos_team_b"][map_idx][3],
-            dtype=jnp.float32,
-        )
-        key, z_key_team_a, z_key_team_b = jax.random.split(key, 3)
-        z = self._per_agent_team * jax.random.uniform(
-            z_key_team_a,
-            shape=(self.n_agents,),
-            minval=self._maps["start_height_team_a"][map_idx][0],
-            maxval=self._maps["start_height_team_a"][map_idx][1],
-            dtype=jnp.float32,
-        ) + (1 - self._per_agent_team) * jax.random.uniform(
-            z_key_team_b,
-            shape=(self.n_agents,),
-            minval=self._maps["start_height_team_b"][map_idx][0],
-            maxval=self._maps["start_height_team_b"][map_idx][1],
-            dtype=jnp.float32,
-        )
+        def sample_team_range(key, bounds_a, bounds_b):
+            key, key_a, key_b = jax.random.split(key, 3)
+            a = jax.random.uniform(
+                key_a, (self.n_agents,), minval=bounds_a[0], maxval=bounds_a[1], dtype=jnp.float32
+            )
+            b = jax.random.uniform(
+                key_b, (self.n_agents,), minval=bounds_b[0], maxval=bounds_b[1], dtype=jnp.float32
+            )
+            # Map A hosts team 1; map B hosts team 0.
+            return key, self._per_agent_team * a + (1 - self._per_agent_team) * b
+
+        spawn_a = self._maps["start_pos_team_a"][map_idx]
+        spawn_b = self._maps["start_pos_team_b"][map_idx]
+        height_a = self._maps["start_height_team_a"][map_idx]
+        height_b = self._maps["start_height_team_b"][map_idx]
+        key, x = sample_team_range(key, spawn_a[jnp.array([0, 2])], spawn_b[jnp.array([0, 2])])
+        key, y = sample_team_range(key, spawn_a[jnp.array([1, 3])], spawn_b[jnp.array([1, 3])])
+        key, z = sample_team_range(key, height_a, height_b)
         z = jnp.clip(z, self.spawn_altitude_min_km, self.spawn_altitude_max_km)
-
-        key, heading_key_team_a, heading_key_team_b = jax.random.split(key, 3)
-        heading = self._per_agent_team * jax.random.uniform(
-            heading_key_team_a,
-            shape=(self.n_agents,),
-            minval=self._maps["start_heading_a"][map_idx][0],
-            maxval=self._maps["start_heading_a"][map_idx][1],
-            dtype=jnp.float32,
-        ) + (1 - self._per_agent_team) * jax.random.uniform(
-            heading_key_team_b,
-            shape=(self.n_agents,),
-            minval=self._maps["start_heading_b"][map_idx][0],
-            maxval=self._maps["start_heading_b"][map_idx][1],
-            dtype=jnp.float32,
+        key, heading = sample_team_range(
+            key, self._maps["start_heading_a"][map_idx], self._maps["start_heading_b"][map_idx]
         )
-
-        key, speed_key_team_a, speed_key_team_b = jax.random.split(key, 3)
-        speed = self._per_agent_team * jax.random.uniform(
-            speed_key_team_a,
-            shape=(self.n_agents,),
-            minval=290,
-            maxval=310,
-            dtype=jnp.float32,
-        ) + (1 - self._per_agent_team) * jax.random.uniform(
-            speed_key_team_b,
-            shape=(self.n_agents,),
-            minval=290,
-            maxval=310,
-            dtype=jnp.float32,
-        )
+        key, speed = sample_team_range(key, (290.0, 310.0), (290.0, 310.0))
 
         for _ in range(3):
             safety_margin = 0.2
@@ -1196,48 +1088,13 @@ class AeroJAXBase(ABC):
             obstacle_collided = jnp.any(obstacle_collision, axis=1)
             need_to_resample = agent_collided | obstacle_collided
 
-            key, x_new_key_team_a, x_new_key_team_b = jax.random.split(key, 3)
-            x_new = self._per_agent_team * jax.random.uniform(
-                x_new_key_team_a,
-                shape=(self.n_agents,),
-                minval=self._maps["start_pos_team_a"][map_idx][0],
-                maxval=self._maps["start_pos_team_a"][map_idx][2],
-                dtype=jnp.float32,
-            ) + (1 - self._per_agent_team) * jax.random.uniform(
-                x_new_key_team_b,
-                shape=(self.n_agents,),
-                minval=self._maps["start_pos_team_b"][map_idx][0],
-                maxval=self._maps["start_pos_team_b"][map_idx][2],
-                dtype=jnp.float32,
+            key, x_new = sample_team_range(
+                key, spawn_a[jnp.array([0, 2])], spawn_b[jnp.array([0, 2])]
             )
-            key, y_new_key_team_a, y_new_key_team_b = jax.random.split(key, 3)
-            y_new = self._per_agent_team * jax.random.uniform(
-                y_new_key_team_a,
-                shape=(self.n_agents,),
-                minval=self._maps["start_pos_team_a"][map_idx][1],
-                maxval=self._maps["start_pos_team_a"][map_idx][3],
-                dtype=jnp.float32,
-            ) + (1 - self._per_agent_team) * jax.random.uniform(
-                y_new_key_team_b,
-                shape=(self.n_agents,),
-                minval=self._maps["start_pos_team_b"][map_idx][1],
-                maxval=self._maps["start_pos_team_b"][map_idx][3],
-                dtype=jnp.float32,
+            key, y_new = sample_team_range(
+                key, spawn_a[jnp.array([1, 3])], spawn_b[jnp.array([1, 3])]
             )
-            key, z_new_key_team_a, z_new_key_team_b = jax.random.split(key, 3)
-            z_new = self._per_agent_team * jax.random.uniform(
-                z_new_key_team_a,
-                shape=(self.n_agents,),
-                minval=self._maps["start_height_team_a"][map_idx][0],
-                maxval=self._maps["start_height_team_a"][map_idx][1],
-                dtype=jnp.float32,
-            ) + (1 - self._per_agent_team) * jax.random.uniform(
-                z_new_key_team_b,
-                shape=(self.n_agents,),
-                minval=self._maps["start_height_team_b"][map_idx][0],
-                maxval=self._maps["start_height_team_b"][map_idx][1],
-                dtype=jnp.float32,
-            )
+            key, z_new = sample_team_range(key, height_a, height_b)
             z_new = jnp.clip(z_new, self.spawn_altitude_min_km, self.spawn_altitude_max_km)
             x = jnp.where(need_to_resample, x_new, x)
             y = jnp.where(need_to_resample, y_new, y)
@@ -1288,48 +1145,15 @@ class AeroJAXBase(ABC):
             ),
         }
         if self.debug_reward:
-            agent_state["reward_game_won"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
-            agent_state["reward_defeat_one_opponent"] = jnp.zeros(
-                (self.n_agents,), dtype=jnp.float32
-            )
-            agent_state["reward_detection"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
-            agent_state["reward_damage"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
-            agent_state["reward_idle"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
-            agent_state["reward_agent_disabled"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
-            agent_state["reward_collision_agent"] = jnp.zeros((self.n_agents,), dtype=jnp.float32)
-            agent_state["reward_collision_obstacle"] = jnp.zeros(
-                (self.n_agents,), dtype=jnp.float32
-            )
+            agent_state.update(self._empty_reward_terms())
         return key, agent_state, map_state
 
     def get_dones(self, states):
-        """Get agent alive status from states.
-
-        Args:
-            states: Tuple of (agent_states, map_state).
-
-        Returns:
-            Array of alive flags for all agents.
-        """
+        """Per-aircraft death flags, independent of episode termination."""
         return states[0]["alive"] <= 0
 
     def get_render_data(self, states: tuple[dict, dict]):
-        """Extract lightweight snapshot of agent states for visualization.
-
-        Returns minimal data needed for rendering: positions, headings, teams, alive status.
-        This method is JIT-compiled and returns only serializable arrays.
-
-        Args:
-            states: Tuple of (agent_states, map_state).
-
-        Returns:
-            Dictionary with keys:
-                - agent_id: Agent indices
-                - team: Team assignments
-                - alive: Alive status
-                - x, y, z: 3D positions
-                - heading: Agent headings
-        """
+        """Aircraft IDs, teams, alive flags, positions in km and headings in radians."""
         agent_states, _ = states
         x = agent_states["x"]
         y = agent_states["y"]
@@ -1356,23 +1180,7 @@ class AeroJAXBase(ABC):
         return (agent_states, map_state, *extra_state)
 
     def reset_done_episodes(self, obs, states, ep_dones, rng_key):
-        """Reset only the episodes that have terminated in a vectorized batch.
-
-        Used for efficient parallel training where multiple environment instances
-        run simultaneously. Only resets environments where ep_dones is True.
-
-        Args:
-            obs: Current observation array of shape (batch_size, n_agents, obs_dim).
-            states: Current batched state pytree; the concrete environment may add task state.
-            ep_dones: Boolean array of shape (batch_size,) indicating which
-                episodes are done.
-            rng_key: JAX random key for reset randomization.
-
-        Returns:
-            Tuple of (obs, reset_states):
-                - obs: Observation array with done episodes reset
-                - reset_states: State tuple with done episodes reset
-        """
+        """Replace completed rows in a batched observation/state using fresh reset keys."""
         batch_size = ep_dones.shape[0]
         reset_keys = jax.random.split(rng_key, batch_size)
         new_obs, new_states = self.v_reset(reset_keys)

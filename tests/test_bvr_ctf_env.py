@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import pytest
 
 from aerojax import AeroJAXBVRCaptureFlag
 from tests.bvr_helpers import make_bvr_state
@@ -381,3 +382,16 @@ def test_ctf_terminal_objective_is_common_payoff_and_inactive_agents_stay_zero()
     assert jnp.all(reward[:2] == 9.0)
     assert jnp.all(reward[2:4] == -9.0)
     assert reward[4] == 0.0
+
+
+def test_ctf_rejects_empty_roles_and_invalid_capture_geometry():
+    for kwargs in (
+        {"per_agent_team": [1, 1]},
+        {"per_agent_team": [0, 0]},
+        {"capture_quorum_max": 0.5},
+        {"capture_hold_time": float("nan")},
+        {"flag_zone_half_width": 0},
+        {"flag_zone_center_x_frac": 1.5},
+    ):
+        with pytest.raises(ValueError):
+            make_ctf_env(**kwargs)

@@ -1,12 +1,4 @@
-"""AeroJAX: JAX-based multi-agent aerial reinforcement-learning environments.
-
-This package provides a low-fidelity, aerial-platform-based, multi-agent reinforcement
-learning environment with simplified 3D physics for tactical scenarios including
-within-visual-range (WVR) combat, beyond-visual-range (BVR) combat,
-waypoint navigation, and BVR capture-the-flag tasks.
-
-Based on Gigastep: https://github.com/mlech26l/gigastep
-"""
+"""JAX aerial MARL tasks: visual combat, missile combat, capture-the-flag and waypoints."""
 
 from .action_spec import ActionBlock, ActionSpec
 from .bvr_ctf_env import AeroJAXBVRCaptureFlag

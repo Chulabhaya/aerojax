@@ -1,9 +1,4 @@
-"""Observation-limited reference heuristics shipped with AeroJAX.
-
-The canonical scripted opponents use each controlled team's AeroJAX observation,
-public action-availability mask, and static team-local row/role metadata. They never
-read hidden opponent state or other dynamic information unavailable to the team.
-"""
+"""Reference policies using only team observations, action masks and static task metadata."""
 
 from __future__ import annotations
 
@@ -127,29 +122,26 @@ class _ReferenceHeuristic:
             teammate,
         )
 
-    @staticmethod
     def _enemy_data(
+        self,
         context: _ObservationContext,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         """Return only hostile contacts from an already-decoded local observation."""
-        hostile = context.seen & (~context.teammate)
+        # BVR may display extra hostiles as backfill; only leading target rows are selectable.
+        width = getattr(self.env, "target_choice_capacity", context.seen.shape[1])
+        hostile = context.seen[:, :width] & (~context.teammate[:, :width])
         return (
             context.ego_x,
             context.ego_y,
             context.ego_z,
-            context.ego_x[:, None] + context.world_dx,
-            context.ego_y[:, None] + context.world_dy,
-            context.ego_z[:, None] + context.world_dz,
+            context.ego_x[:, None] + context.world_dx[:, :width],
+            context.ego_y[:, None] + context.world_dy[:, :width],
+            context.ego_z[:, None] + context.world_dz[:, :width],
             hostile.astype(jnp.float32),
         )
 
     def _local_deconfliction_bias(self, context: _ObservationContext) -> jax.Array:
-        """Compute bounded teammate separation using only locally observed contacts.
-
-        This is deliberately O(N*K), where K is the fixed contact capacity. It avoids
-        the old all-own-team scan and therefore neither leaks hidden teammate state nor
-        grows quadratically with team population.
-        """
+        """Separate nearby observed teammates vertically in O(aircraft * contact_capacity) work."""
         dxy = jnp.sqrt(context.world_dx * context.world_dx + context.world_dy * context.world_dy)
         proximity = jnp.clip(1.0 - dxy / jnp.maximum(self.deconflict_radius_km, 1e-6), 0.0, 1.0)
 
@@ -353,6 +345,11 @@ class _ReferenceHeuristic:
 class WVRHeuristicPolicy(_ReferenceHeuristic):
     """Observation-limited bracket-and-pursuit WVR reference policy."""
 
+    def __init__(self, env: Any, team_id: int):
+        super().__init__(env, team_id)
+        indices = env._team0_indices if team_id == 0 else env._team1_indices
+        self._weapon_range_km = jnp.sqrt(env.damage_range_sq[0, indices])
+
     def act(self, params, policy_state, observation, action_mask, done, step, key):
         del params, action_mask, done, step, key
         context = self._decode_observation(observation)
@@ -369,7 +366,7 @@ class WVRHeuristicPolicy(_ReferenceHeuristic):
         side = jnp.where((rows % 2) == 0, 1.0, -1.0)
         los = _wrap_pi(jnp.arctan2(ty - ego_y, tx - ego_x))
         bracket_weight = jnp.clip(
-            (target_range - 0.75 * jnp.sqrt(self.env.damage_range_sq[0, 0])) / 5.0,
+            (target_range - 0.75 * self._weapon_range_km) / 5.0,
             0.0,
             1.0,
         )

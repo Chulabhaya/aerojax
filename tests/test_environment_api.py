@@ -5,7 +5,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from aerojax import AeroJAXBVR, AeroJAXBVRCaptureFlag, AeroJAXWaypoint, AeroJAXWVR
+from aerojax import (
+    ActionBlock,
+    ActionSpec,
+    AeroJAXBVR,
+    AeroJAXBVRCaptureFlag,
+    AeroJAXWaypoint,
+    AeroJAXWVR,
+)
 from aerojax.base_env import AeroJAXBase
 from tests.helpers import assert_tree_allclose
 
@@ -15,7 +22,10 @@ from tests.helpers import assert_tree_allclose
 )
 def test_public_api_jit_vmap_accessors_reset_done_and_render(env_cls):
     teams = jnp.array([0, 0, 0, 0] if env_cls is AeroJAXWaypoint else [0, 0, 1, 1])
+    extra = {"reward_step": 0.25} if env_cls is AeroJAXWaypoint else {"reward_idle": 2.0}
     env = env_cls(
+        debug_reward=True,
+        **extra,
         n_agents=4,
         per_agent_team=teams,
         maps="all",
@@ -48,6 +58,11 @@ def test_public_api_jit_vmap_accessors_reset_done_and_render(env_cls):
     assert dones.dtype == jnp.bool_ and done.shape == ()
     assert np.isfinite(obs).all() and np.isfinite(reward).all()
     assert int(state[1]["episode_length"]) == 1
+    np.testing.assert_allclose(
+        sum(value for name, value in state[0].items() if name.startswith("reward_")),
+        reward,
+        atol=1e-6,
+    )
     for i in range(4):
         np.testing.assert_allclose(
             env.get_observation(state, None, None, key, i), obs[i], atol=2e-6
@@ -139,8 +154,22 @@ def test_stochastic_observations_and_steps_are_key_deterministic():
         {"max_episode_length": None},
         {"max_episode_length": 0},
         {"max_episode_length": 1.5},
+        {"per_agent_team": [0.5] * 10},
+        {"per_agent_type": [0.5] * 10},
+        {"communication_range": -1.0},
+        {"cone_depth": float("nan")},
+        {"min_tracking_time": 2.0, "max_tracking_time": 1.0},
     ],
 )
 def test_invalid_world_shapes_and_horizons_fail_at_construction(kwargs):
     with pytest.raises(ValueError):
         AeroJAXWVR(**kwargs)
+
+
+def test_hybrid_specs_reject_fractional_shapes_and_report_unknown_blocks():
+    for kwargs in ({"size": 1.5}, {"num_categories": 2.5}):
+        with pytest.raises(ValueError):
+            ActionBlock("invalid", **kwargs)
+    spec = ActionSpec.of(ActionBlock.continuous("flight", 3))
+    with pytest.raises(KeyError, match="unknown action block"):
+        spec.categories(jnp.zeros(3), "missing")

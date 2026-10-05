@@ -1,23 +1,10 @@
-"""Structured description of the flat action vector an environment consumes.
-
-Every AeroJAX environment takes actions as one ``(n_agents, action_dim)`` float array so
-the vectorized physics kernels keep a single homogeneous shape. The slots of that array
-are not all the same kind of quantity: aileron/elevator/throttle are continuous commands,
-while BVR target selection and weapon release are categorical. ``ActionSpec`` records
-which slots are which, so
-
-* the environment can bound and interpret each slot correctly, and
-* a learner can place an appropriate distribution on each block instead of squashing
-  everything through one Gaussian and thresholding.
-
-Blocks are ordered and named, and any mix is expressible, so adding a second weapon, a
-discrete sensor mode, or another n-way selector only means declaring another block.
-"""
+"""Named continuous/categorical blocks in one flat float action vector."""
 
 from __future__ import annotations
 
 import dataclasses
 from functools import cached_property
+from numbers import Integral
 
 import jax
 import jax.numpy as jnp
@@ -25,12 +12,7 @@ import jax.numpy as jnp
 
 @dataclasses.dataclass(frozen=True)
 class ActionBlock:
-    """One contiguous, named run of slots in the flat action vector.
-
-    A block is continuous when ``num_categories`` is ``None``: its slots are commands in
-    ``[-1, 1]``. Otherwise its slots each carry a category index in
-    ``[0, num_categories - 1]``, encoded as a float so the action array stays homogeneous.
-    """
+    """Named slots: continuous commands in [-1, 1], or float-encoded integer categories."""
 
     name: str
     size: int = 1
@@ -38,9 +20,11 @@ class ActionBlock:
 
     def __post_init__(self) -> None:
         """Reject block shapes that cannot describe a slot range."""
-        if self.size < 1:
+        if not isinstance(self.size, Integral) or self.size < 1:
             raise ValueError(f"action block {self.name!r} needs size >= 1, got {self.size}")
-        if self.num_categories is not None and self.num_categories < 2:
+        if self.num_categories is not None and (
+            not isinstance(self.num_categories, Integral) or self.num_categories < 2
+        ):
             raise ValueError(
                 f"categorical action block {self.name!r} needs num_categories >= 2, "
                 f"got {self.num_categories}"
@@ -142,8 +126,9 @@ class ActionSpec:
 
     def categories(self, actions: jax.Array, name: str) -> jax.Array:
         """Read a categorical block as integer indices."""
+        block_slice = self.slots(name)
         block = next(block for block in self.blocks if block.name == name)
         if not block.is_categorical:
             raise ValueError(f"action block {name!r} is continuous, not categorical")
-        indices = jnp.round(actions[..., self.slots(name)])
+        indices = jnp.round(actions[..., block_slice])
         return jnp.clip(indices, 0, block.num_categories - 1).astype(jnp.int32)

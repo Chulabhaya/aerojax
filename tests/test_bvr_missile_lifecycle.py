@@ -339,3 +339,16 @@ def test_masked_fire_slot_marks_requests_the_environment_would_discard(key):
     # With ammo the slot is open and the same request does put missiles in the air.
     _, states_open, *_ = env.step((agent_state, map_state, bvr_state), fire_all, key)
     assert jnp.sum(states_open[2]["missile_alive"]) == env.n_agents
+
+
+def test_invalid_missile_parameters_fail_before_simulation():
+    for kwargs in (
+        {"missiles_per_agent": 1.5},
+        {"missile_density_scale_km": 0},
+        {"missile_max_speed": 0},
+        {"missile_launch_max_range": -1},
+        {"missile_motor_accel": float("nan")},
+        {"min_launch_track_quality": 1.5},
+    ):
+        with pytest.raises(ValueError):
+            make_bvr_env(**kwargs)

@@ -1,6 +1,7 @@
 """Beyond-visual-range AeroJAX environment with radar tracks and missiles."""
 
 import math
+from numbers import Integral
 
 import jax
 import jax.numpy as jnp
@@ -14,20 +15,12 @@ from aerojax.locality import (
     observer_target_geometry,
     select_nearest_from_ids,
     stable_smallest_k_indices,
-    tiled_collision_mask,
     tiled_nearest_agents,
 )
 
 
 class AeroJAXBVR(AeroJAXBase):
-    """Beyond-visual-range AeroJAX environment with radar tracks and missiles.
-
-    The BVR environment intentionally exposes a different RL interface from WVR:
-    actions are ``[aileron, elevator, throttle, target, fire]`` and kills come from
-    fixed-slot missile flyout rather than direct cone damage. ``target`` explicitly
-    selects one of the four nearest hostile tracks in the same fused tactical picture
-    exposed to the policy; the environment never allocates targets across teammates.
-    """
+    """Radar/missile combat with [flight controls, target rank, fire] actions."""
 
     def __init__(
         self,
@@ -63,22 +56,46 @@ class AeroJAXBVR(AeroJAXBase):
         end_on_missiles_exhausted: bool = True,
         **kwargs,
     ):
-        """Initialize the BVR environment and fixed missile/radar schema.
-
-        BVR uses a compact hybrid action space with three continuous flight controls,
-        one four-way target choice, and one binary fire decision. Target choices refer to
-        the nearest hostile rows in the policy's fused radar/datalink picture. All missile
-        and contact arrays remain fixed-size so reset/step stay vmap- and jit-friendly.
-        """
+        """Configure fixed radar/missile capacities. Ranges are km, speeds m/s, times seconds."""
         kwargs.setdefault("limit_x", 100.0)
         kwargs.setdefault("limit_y", 100.0)
-        # Aircraft share the same altitude ceiling as WVR; missiles are allowed to
-        # loft above it via ``missile_ceiling_z`` for realistic BVR flyout.
+        # Aircraft and missiles have separate altitude ceilings.
         kwargs.setdefault("limit_z", 15.0)
         kwargs.setdefault("cone_depth", 5.0)
         kwargs.setdefault("damage_cone_depth", 0.0)
         kwargs.setdefault("reward_damage", 0.0)
         super().__init__(*args, **kwargs)
+
+        for name, value in {
+            "radar_range": radar_range,
+            "radar_track_gain": radar_track_gain,
+            "radar_track_decay": radar_track_decay,
+            "datalink_range": datalink_range,
+            "missile_launch_boost": missile_launch_boost,
+            "missile_motor_accel": missile_motor_accel,
+            "missile_burn_time": missile_burn_time,
+            "missile_drag_k": missile_drag_k,
+            "missile_guidance_gain": missile_guidance_gain,
+            "missile_max_lateral_g": missile_max_lateral_g,
+            "missile_kill_radius": missile_kill_radius,
+            "missile_launch_max_range": missile_launch_max_range,
+        }.items():
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        for name, value in {
+            "missile_max_speed": missile_max_speed,
+            "missile_max_flight_time": missile_max_flight_time,
+            "missile_density_scale_km": missile_density_scale_km,
+            "missile_ceiling_z": missile_ceiling_z,
+        }.items():
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        if not all(
+            math.isfinite(angle) for angle in (radar_horizontal_angle, radar_vertical_angle)
+        ):
+            raise ValueError("radar cone angles must be finite")
+        if not 0.0 <= min_launch_track_quality <= 1.0:
+            raise ValueError("min_launch_track_quality must be in [0, 1]")
 
         self.radar_range = radar_range
         self.radar_range_sq = jnp.square(radar_range)
@@ -93,8 +110,7 @@ class AeroJAXBVR(AeroJAXBase):
         self.max_radar_tracks = max(int(max_radar_tracks), 1)
         self.max_fused_contacts = max(int(max_fused_contacts), 1)
         self.target_choice_count = 4
-        # ``compose_local_slots`` reserves this many leading non-ego rows for
-        # hostiles. Restrict launchable target ranks to rows guaranteed to be visible.
+        # Only the leading hostile observation rows are selectable targets.
         self.target_choice_capacity = min(
             self.target_choice_count,
             self.max_fused_contacts,
@@ -102,15 +118,14 @@ class AeroJAXBVR(AeroJAXBase):
         )
         self.radar_track_retention_bonus = float(radar_track_retention_bonus)
 
+        if not isinstance(missiles_per_agent, Integral) or missiles_per_agent < 1:
+            raise ValueError("missiles_per_agent must be a positive integer")
         self.missiles_per_agent = int(missiles_per_agent)
-        if self.missiles_per_agent < 1:
-            raise ValueError("missiles_per_agent must be positive")
         self.n_missiles = self.n_agents * self.missiles_per_agent
         # End as a draw once every surviving aircraft has exhausted its missiles and
         # no missile remains in flight.
         self.end_on_missiles_exhausted = bool(end_on_missiles_exhausted)
-        # Retain compatible constructor values, but fire is now a category index;
-        # thresholds that invert/suppress binary categories are invalid.
+        # Retain the old threshold argument only when it preserves 0/1 fire categories.
         if not 0.0 <= missile_fire_threshold < 1.0:
             raise ValueError("missile_fire_threshold must separate fire categories 0 and 1")
         self.missile_fire_threshold = missile_fire_threshold
@@ -130,8 +145,7 @@ class AeroJAXBVR(AeroJAXBase):
         self.missile_max_lateral_accel = missile_max_lateral_g * self.g
         self.missile_kill_radius = missile_kill_radius
         self.missile_launch_max_range_sq = jnp.square(missile_launch_max_range)
-        # Missiles may fly above the aircraft ceiling (self.limits[2]) up to this
-        # altitude, so a lofted BVR shot is not clipped at the platform ceiling.
+        # Missile ceiling must be at least the aircraft ceiling.
         self.missile_ceiling_z = jnp.maximum(float(missile_ceiling_z), float(self.limits[2]))
         self.reward_missile_fire = reward_missile_fire
         self.reward_missile_miss = reward_missile_miss
@@ -227,12 +241,8 @@ class AeroJAXBVR(AeroJAXBase):
         return self._radar_score_for_ids(agent_states, ids, valid)
 
     def _update_radar_track_file(self, agent_states: dict, bvr_state: dict) -> dict:
-        """Update bounded persistent radar tracks and mark current sensor hits.
-
-        Track quality may persist briefly after radar evidence is lost, but ``radar_fresh``
-        is true only for tracks with current geometry-backed evidence. Observations and
-        launch choices consume only fresh tracks, preventing a retained target ID from
-        revealing the target's current ground-truth state while the radar is blind.
+        """Integrate/decay track quality; only fresh radar evidence enters observations and launch
+        choices.
         """
         prev_ids = bvr_state["radar_track_ids"]
         prev_quality = bvr_state["radar_track"]
@@ -310,14 +320,7 @@ class AeroJAXBVR(AeroJAXBase):
     def _target_candidates(
         self, agent_states: dict, bvr_state: dict
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Return the four policy-visible target choices and their launch validity.
-
-        Choice ``k`` refers to the ``k``-th nearest hostile in the cached fused
-        radar/datalink picture used to build the observation. Categories beyond the
-        guaranteed hostile-row capacity remain valid action categories but cannot
-        launch; this keeps the action schema static for JIT/vmap while never exposing
-        a selectable target the policy cannot see.
-        """
+        """Four cached hostile target ranks; unused or out-of-range choices cannot launch."""
         width = self.target_choice_capacity
         ids = bvr_state["fused_contact_ids"][:, :width]
         valid = bvr_state["fused_contact_valid"][:, :width]
@@ -365,14 +368,7 @@ class AeroJAXBVR(AeroJAXBase):
         has_target: jax.Array,
         cooldown_steps: jax.Array,
     ) -> jax.Array:
-        """Whether each agent's fire request would actually put a missile in the air.
-
-        A request only becomes a launch when the shooter is alive, still has an unspent
-        missile, holds a hostile radar track inside the launch-range limit, and its
-        physical launch cooldown has elapsed. Sharing this predicate between
-        :meth:`_launch_missiles` and :meth:`action_availability` keeps the action mask
-        exactly equal to the gate it advertises.
-        """
+        """Launch requires a live shooter, valid target, ammunition and expired cooldown."""
         return (
             (agent_states["alive"] == 1)
             & has_target
@@ -381,12 +377,8 @@ class AeroJAXBVR(AeroJAXBase):
         )
 
     def action_availability(self, states) -> jax.Array:
-        """Expose whether targeting and firing can have an effect in the current state.
-
-        MAPX masks whole action slots rather than individual categorical values, so a
-        live target slot means "at least one target category is launch-valid". The
-        selected category is still checked exactly in :meth:`_select_action_targets`
-        before any missile is launched.
+        """Mark target/fire slots live when at least one target is launchable; check the selected
+        rank at launch.
         """
         agent_states, _, bvr_state = states[0], states[1], states[2]
         _, target_valid, _ = self._target_candidates(agent_states, bvr_state)
@@ -409,12 +401,7 @@ class AeroJAXBVR(AeroJAXBase):
         target_for_agent: jax.Array,
         target_valid: jax.Array,
     ) -> tuple[dict, jax.Array]:
-        """Fill one available missile slot per valid shooter-fire request.
-
-        The selected slot is the next unspent slot owned by each shooter. This
-        deterministic slot policy avoids dynamic queues and keeps ammo accounting
-        transparent for tests and batched training.
-        """
+        """Launch the next unspent owner-major slot for each valid fire request."""
         fire = self.action_spec.categories(actions, "fire")[:, 0] == 1
         spent_by_owner = self._spent_by_owner(bvr_state)
         valid_fire = fire & self._can_launch(
@@ -472,12 +459,8 @@ class AeroJAXBVR(AeroJAXBase):
     def _step_missiles(
         self, bvr_state: dict, agent_states: dict, previous_agent_states: dict | None = None
     ) -> tuple[dict, jax.Array, jax.Array]:
-        """Advance every missile slot with loft-relevant point-mass dynamics.
-
-        Active missiles receive thrust while fuel remains, density-scaled drag,
-        gravity, and capped proportional-navigation guidance toward their assigned target. Higher
-        launch altitude reduces drag and upward/high-energy launches retain more
-        range, which gives policies an incentive to learn lofting behavior.
+        """Integrate motor, drag, gravity and capped guidance toward the assigned target; use a
+        swept proximity fuse.
         """
         mx = bvr_state["missile_x"]
         my = bvr_state["missile_y"]
@@ -510,12 +493,8 @@ class AeroJAXBVR(AeroJAXBase):
         vel_y = mvy / speed
         vel_z = mvz / speed
 
-        # Proportional-navigation guidance. Positions are stored in km while velocities
-        # are m/s, so convert the relative position to metres for LOS-rate math. PN
-        # leads maneuvering targets instead of tail-chasing them with pure pursuit. A
-        # small boresight-acquisition term keeps guidance well behaved immediately after
-        # launch when closing speed is near zero or the target is far off the velocity
-        # vector. Both components are gated by the same navigation-gain parameter.
+        # PN turns with line-of-sight rotation (positions converted to metres).
+        # A small perpendicular acquisition term steers off-axis/low-closing-speed shots.
         r_m = jnp.stack([dx, dy, dz], axis=-1) * 1000.0
         rel_v = jnp.stack(
             [
@@ -555,8 +534,7 @@ class AeroJAXBVR(AeroJAXBase):
         thrust_y = burning * self.missile_motor_accel * vel_y
         thrust_z = burning * self.missile_motor_accel * vel_z
 
-        # Exponential density makes high-altitude launches retain more energy, which
-        # creates the learning signal for lofting without hard-coding a loft reward.
+        # Air density, hence drag, decreases with altitude.
         density = jnp.exp(-jnp.maximum(mz, 0.0) / self.missile_density_scale_km)
         drag_x = -self.missile_drag_k * density * speed * mvx
         drag_y = -self.missile_drag_k * density * speed * mvy
@@ -581,10 +559,7 @@ class AeroJAXBVR(AeroJAXBase):
         fuel_next = jnp.maximum(bvr_state["missile_fuel"] - self.time_delta, 0.0)
 
         target_alive = agent_states["alive"][target] == 1
-        # Swept relative-motion proximity test.  r0/r1 are target-minus-missile
-        # relative positions at the start/end of the timestep.  The closest point on
-        # that relative segment catches a crossing inside the fuse radius even when
-        # neither endpoint happens to lie inside it.
+        # Closest point on the relative-motion segment catches crossings between endpoints.
         r0x = tx_prev - mx
         r0y = ty_prev - my
         r0z = tz_prev - mz
@@ -616,9 +591,7 @@ class AeroJAXBVR(AeroJAXBase):
         )
         timed_out = age_next >= self.missile_max_flight_time
         alive_next = active & (~hit) & (~out_of_bounds) & (~timed_out) & target_alive
-        # A "miss" is a wasted shot the owner is responsible for: the missile fell out
-        # of bounds or timed out without a hit. A missile that deactivates only because
-        # its target died to another cause is not charged as a miss.
+        # Charge timeout/boundary misses; target death alone does not waste a shot.
         miss = active & (~hit) & (out_of_bounds | timed_out)
 
         next_state = dict(bvr_state)
@@ -665,40 +638,7 @@ class AeroJAXBVR(AeroJAXBase):
         agent_states_before_motion = agent_states
         flight_actions = actions[:, self.action_spec.slots("flight_controls")]
         agent_states = self._step_agent_models(agent_states, flight_actions)
-        x = agent_states["x"]
-        y = agent_states["y"]
-        z = agent_states["z"]
-        alive = agent_states["alive"]
-
-        out_of_bounds = (
-            (x < 0)
-            | (x > self.limits[0])
-            | (y < 0)
-            | (y > self.limits[1])
-            | (z < 0)
-            | (z > self.limits[2])
-        )
-        alive = alive * (1 - out_of_bounds)
-        collided = tiled_collision_mask(
-            agent_states,
-            alive,
-            collision_range_sq=self.collision_range,
-            collision_altitude=self.collision_altitude,
-            block_size=self.interaction_tile_size,
-        )
-        alive = alive * (1 - collided)
-        if self._maps_names != "empty":
-            boxes = self._maps["boxes"][map_state["map_idx"]]
-            hit_box = (
-                (x[:, None] > boxes[None, :, 0])
-                & (x[:, None] < boxes[None, :, 2])
-                & (y[:, None] > boxes[None, :, 1])
-                & (y[:, None] < boxes[None, :, 3])
-            )
-            hit_box = (jnp.sum(hit_box.astype(jnp.float32), axis=1) > 0).astype(jnp.float32)
-        else:
-            hit_box = jnp.zeros_like(alive)
-        alive = alive * (1.0 - hit_box)
+        alive, safety = self._resolve_aircraft_safety(agent_states, map_state)
 
         # Missiles fly against the post-aircraft, post-collision world state.
         agent_states = {**agent_states, "alive": alive, "health": agent_states["health"] * alive}
@@ -722,11 +662,23 @@ class AeroJAXBVR(AeroJAXBase):
             {
                 "launches": launch_count_by_agent,
                 "misses": miss_by_owner,
-                "out_of_bounds": out_of_bounds,
-                "collided": collided,
-                "hit_box": hit_box,
+                **safety,
             },
         )
+
+    _reward_names = AeroJAXBase._reward_names + ("reward_missile_fire", "reward_missile_miss")
+
+    def _combat_reward_terms(self, alive_pre, alive, events):
+        terms = super()._combat_reward_terms(alive_pre, alive, events)
+        if self.reward_missile_fire > 0:
+            terms["reward_missile_fire"] = -self.reward_missile_fire * self._team_event_reward(
+                events["launches"], alive_pre
+            )
+        if self.reward_missile_miss > 0:
+            terms["reward_missile_miss"] = -self.reward_missile_miss * self._team_event_reward(
+                events["misses"], alive_pre
+            )
+        return terms
 
     def step(self, states: tuple[dict, dict, dict], actions: jax.Array | int, key: jax.Array):
         """Advance aircraft, radar tracks, missile lifecycle, rewards, and observations."""
@@ -734,13 +686,10 @@ class AeroJAXBVR(AeroJAXBase):
         agent_states, map_state, bvr_state = states
         alive_pre = agent_states["alive"]
         teams = self._per_agent_team
-        alive_team0_pre = jnp.sum(alive_pre * (teams == 0))
-        alive_team1_pre = jnp.sum(alive_pre * (teams == 1))
         agent_states, bvr_state, events = self._advance_combat(
             agent_states, map_state, bvr_state, actions
         )
         alive = agent_states["alive"]
-        num_agents = self.n_agents
         alive_team0 = jnp.sum(alive * (teams == 0))
         alive_team1 = jnp.sum(alive * (teams == 1))
 
@@ -750,87 +699,8 @@ class AeroJAXBVR(AeroJAXBase):
             "episode_length": map_state["episode_length"] + 1,
         }
 
-        # Common-payoff, event-driven reward. Defaults are intentionally sparse:
-        # attrition events and the terminal outcome are the only non-zero signals.
-        # Optional missile/safety costs are also team-shared so enabling them does not
-        # change the task into a mixed-reward stochastic game.
-        auxiliary_reward = jnp.zeros(num_agents, dtype=jnp.float32)
-        team0_losses = alive_team0_pre - alive_team0
-        team1_losses = alive_team1_pre - alive_team1
+        terms = self._combat_reward_terms(alive_pre, alive, events)
 
-        if self.reward_defeat_one_opponent > 0:
-            team0_attrition, team1_attrition = self._normalized_attrition_values(
-                team0_losses, team1_losses
-            )
-            auxiliary_reward = (
-                auxiliary_reward
-                + self.reward_defeat_one_opponent
-                * self._share_team_scalars(team0_attrition, team1_attrition, alive_pre)
-            )
-
-        if self.reward_idle > 0:
-            idle_scalar = -self.reward_idle * 0.01 * self.time_delta
-            auxiliary_reward = auxiliary_reward + self._share_team_scalars(
-                idle_scalar, idle_scalar, alive_pre
-            )
-
-        if self.reward_collision_agent > 0:
-            team0_collisions = self._team_sum(
-                events["collided"].astype(jnp.float32), 0
-            ) * self._team_event_scale(0)
-            team1_collisions = self._team_sum(
-                events["collided"].astype(jnp.float32), 1
-            ) * self._team_event_scale(1)
-            auxiliary_reward = (
-                auxiliary_reward
-                - self.reward_collision_agent
-                * self._share_team_scalars(team0_collisions, team1_collisions, alive_pre)
-            )
-
-        if self.reward_collision_obstacle > 0:
-            obstacle_events = (events["out_of_bounds"] + events["hit_box"]) * alive_pre
-            team0_obstacles = self._team_sum(obstacle_events, 0) * self._team_event_scale(0)
-            team1_obstacles = self._team_sum(obstacle_events, 1) * self._team_event_scale(1)
-            auxiliary_reward = (
-                auxiliary_reward
-                - self.reward_collision_obstacle
-                * self._share_team_scalars(team0_obstacles, team1_obstacles, alive_pre)
-            )
-
-        if self.reward_agent_disabled > 0:
-            auxiliary_reward = (
-                auxiliary_reward
-                - self.reward_agent_disabled
-                * self._share_team_scalars(
-                    team0_losses * self._team_event_scale(0),
-                    team1_losses * self._team_event_scale(1),
-                    alive_pre,
-                )
-            )
-
-        if self.reward_missile_fire > 0:
-            team0_launches = self._team_sum(events["launches"], 0) * self._team_event_scale(0)
-            team1_launches = self._team_sum(events["launches"], 1) * self._team_event_scale(1)
-            auxiliary_reward = (
-                auxiliary_reward
-                - self.reward_missile_fire
-                * self._share_team_scalars(team0_launches, team1_launches, alive_pre)
-            )
-
-        if self.reward_missile_miss > 0:
-            team0_misses = self._team_sum(events["misses"], 0) * self._team_event_scale(0)
-            team1_misses = self._team_sum(events["misses"], 1) * self._team_event_scale(1)
-            auxiliary_reward = (
-                auxiliary_reward
-                - self.reward_missile_miss
-                * self._share_team_scalars(team0_misses, team1_misses, alive_pre)
-            )
-
-        # BVR uses the same victory semantics as WVR: the terminal game-win reward is
-        # reserved for eliminating the opposing team while retaining at least one
-        # survivor. Running out of missiles or reaching the time limit may still end
-        # the episode for efficiency, but if both teams still have survivors the
-        # outcome is a draw; partial success is represented by the attrition reward.
         spent_by_owner = self._spent_by_owner(bvr_state)
         alive_has_ammo = (alive == 1) & (spent_by_owner < self.missiles_per_agent)
         missiles_in_flight = jnp.any(bvr_state["missile_alive"])
@@ -843,7 +713,9 @@ class AeroJAXBVR(AeroJAXBase):
             team0_won.astype(jnp.float32) - team1_won.astype(jnp.float32)
         )
         terminal_reward = self._share_team_scalars(team0_terminal, -team0_terminal, alive_pre)
-        reward = map_state["aux_rewards_factor"] * auxiliary_reward + terminal_reward
+        terms = {name: map_state["aux_rewards_factor"] * value for name, value in terms.items()}
+        terms["reward_game_won"] = terminal_reward
+        reward, agent_states = self._finish_rewards(agent_states, terms)
 
         next_states = (agent_states, map_state, bvr_state)
         obs = self._build_observations(next_states)
@@ -866,15 +738,7 @@ class AeroJAXBVR(AeroJAXBase):
     def _fused_contact_file(
         self, agent_states: dict, bvr_state: dict
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Fuse direct and all in-range teammate radar files into a bounded picture.
-
-        Every live same-team aircraft inside ``datalink_range`` may contribute its
-        finite radar file, even when that teammate is not one of the aircraft shown
-        in the observer's local aircraft rows. Candidate teammates are scanned in
-        fixed-width blocks, and only the nearest ``max_fused_contacts`` unique hostile
-        target IDs are retained. Thus datalink semantics remain exact with respect to
-        physical range while persistent/temporary memory stays bounded.
-        """
+        """Fuse fresh tracks from every in-range teammate, retaining nearest unique hostile IDs."""
         track_ids = bvr_state["radar_track_ids"]
         track_quality = bvr_state["radar_track"]
         track_fresh = bvr_state["radar_fresh"]
