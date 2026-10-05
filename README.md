@@ -68,7 +68,7 @@ Missiles inherit shooter velocity plus a nose-direction boost. Their point-mass 
 
 WVR/BVR award an elimination win only if the winner retains a survivor. Timeout, simultaneous elimination and BVR missile exhaustion with survivors on both teams are draws. BVR waits until no missile remains in flight before ending for exhaustion.
 
-**CTF:** the flag sits on the defenders' side of each spawn orientation. By default, half the initial attackers (rounded up, at least two for multi-aircraft teams, capped at eight) must remain in its XY rectangle together for one second. Falling below quorum resets progress. Defenders win when too few attackers remain to capture, or when time expires. Capture on the final step wins for attackers.
+**CTF:** the flag's x position mirrors with the defenders' spawn x; built-in scenarios use left/right spawn layouts. Custom layouts can set the flag's position and rectangular XY bounds. By default, half the initial attackers (rounded up, at least two for multi-aircraft teams, capped at eight) must remain in the zone together for one second. Falling below quorum resets progress. Defenders win when too few attackers remain to capture, or when time expires. Capture on the final step wins for attackers.
 
 **Waypoint:** all aircraft must be team 0. A checkpoint is a square wholly inside the map and outside obstacle columns. Each aircraft checks in once; visits may happen at different times. Completion rewards the team and samples a new square. Any aircraft loss ends the episode.
 

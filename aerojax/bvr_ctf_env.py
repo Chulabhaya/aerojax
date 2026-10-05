@@ -53,7 +53,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         ):
             raise ValueError("flag half-width and half-height must be finite and positive")
 
-        # Map A hosts team 1. Mirror the flag with the defenders' spawn side.
+        # Map A hosts team 1. Mirror flag x with its spawn x; y stays configured.
         center_y = flag_zone_center_y_frac * self.limits[1]
         team_a_box = self._maps["start_pos_team_a"]  # (n_maps, 4) in km
         defender_center_x = 0.5 * (team_a_box[:, 0] + team_a_box[:, 2])
