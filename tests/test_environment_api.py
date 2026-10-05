@@ -93,6 +93,18 @@ def test_base_environment_is_abstract():
         AeroJAXBase()
 
 
+def test_no_opponent_does_not_count_as_an_elimination_win():
+    key = jax.random.key(5)
+    for env_cls in (AeroJAXWVR, AeroJAXBVR):
+        env = env_cls(n_agents=1, per_agent_team=[0], episode_ends_one_team_dead=False)
+        _, state = env.reset(key)
+        _, state, reward, _, done = jax.jit(env.step)(state, jnp.zeros((1, env.action_dim)), key)
+        np.testing.assert_array_equal(reward, [0])
+        assert not bool(done)
+        assert not bool(env.team_won(state, 0))
+        assert not bool(env.team_won(state, 1))
+
+
 def test_changing_model_refreshes_a_previously_compiled_vectorized_step():
     env = AeroJAXWVR(n_agents=2, use_stochastic_obs=False, use_stochastic_comm=False)
     keys = jax.random.split(jax.random.key(11), 1)

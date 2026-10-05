@@ -427,6 +427,17 @@ class AeroJAXBase(ABC):
         team_size = self.n_agents_team0 if team == 0 else self.n_agents_team1
         return 1.0 / max(team_size, 1)
 
+    def _elimination_reward(self, alive_team0, alive_team1, eligible) -> jax.Array:
+        """Reward surviving winners only when both teams had an initial roster."""
+        if self.n_agents_team0 == 0 or self.n_agents_team1 == 0:
+            return jnp.zeros(self.n_agents, dtype=jnp.float32)
+        team0_won = (alive_team1 == 0) & (alive_team0 > 0)
+        team1_won = (alive_team0 == 0) & (alive_team1 > 0)
+        terminal = self.reward_game_won * (
+            team0_won.astype(jnp.float32) - team1_won.astype(jnp.float32)
+        )
+        return self._share_team_scalars(terminal, -terminal, eligible)
+
     def _normalized_attrition_values(
         self, team0_losses: jax.Array | float, team1_losses: jax.Array | float
     ) -> tuple[jax.Array, jax.Array]:

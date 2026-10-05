@@ -135,16 +135,8 @@ class AeroJAXWVR(AeroJAXBase):
                 damage_raw, alive_pre
             )
 
-        # Zero-sum terminal outcome. A time-limit or simultaneous elimination is a draw.
-        team0_won = (alive_team1 == 0) & (alive_team0 > 0)
-        team1_won = (alive_team0 == 0) & (alive_team1 > 0)
-        team0_terminal = self.reward_game_won * (
-            team0_won.astype(jnp.float32) - team1_won.astype(jnp.float32)
-        )
         terms = {name: map_state["aux_rewards_factor"] * value for name, value in terms.items()}
-        terms["reward_game_won"] = self._share_team_scalars(
-            team0_terminal, -team0_terminal, alive_pre
-        )
+        terms["reward_game_won"] = self._elimination_reward(alive_team0, alive_team1, alive_pre)
         agent_states = {
             **agent_states,
             "health": health,
