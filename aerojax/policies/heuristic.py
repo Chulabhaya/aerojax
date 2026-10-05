@@ -204,8 +204,8 @@ class _ReferenceHeuristic:
         enemy_y: jax.Array,
         enemy_z: jax.Array,
         enemy_mask: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        """Spread shooters over at most their four nearest visible hostiles."""
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Spread shooters over visible hostiles and return the chosen target rank."""
         n = ego_x.shape[0]
         if enemy_x.shape[1] == 0:
             return (
@@ -214,6 +214,7 @@ class _ReferenceHeuristic:
                 ego_z,
                 jnp.full((n,), jnp.inf, dtype=jnp.float32),
                 jnp.zeros((n,), dtype=jnp.bool_),
+                jnp.zeros((n,), dtype=jnp.int32),
             )
         dx = enemy_x - ego_x[:, None]
         dy = enemy_y - ego_y[:, None]
@@ -226,13 +227,15 @@ class _ReferenceHeuristic:
         count = jnp.sum(valid, axis=1).astype(jnp.int32)
         rows = jnp.arange(n)
         task_width = jnp.minimum(jnp.maximum(count, 1), width)
-        idx = order[rows, jnp.mod(rows, task_width)]
+        target_choice = jnp.mod(rows, task_width).astype(jnp.int32)
+        idx = order[rows, target_choice]
         return (
             enemy_x[rows, idx],
             enemy_y[rows, idx],
             enemy_z[rows, idx],
             jnp.sqrt(masked[rows, idx]),
             count > 0,
+            target_choice,
         )
 
     def _nearest_inbound(self, obs: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -338,7 +341,7 @@ class _ReferenceHeuristic:
         heading = context.heading
         speed = context.speed
         fpa = context.fpa
-        target_x, target_y, target_z, target_range, has_target = assigned
+        target_x, target_y, target_z, target_range, has_target, target_choice = assigned
         tx, ty, tz = target_x - ego_x, target_y - ego_y, target_z - ego_z
 
         horizontal = speed * jnp.cos(fpa)
@@ -357,10 +360,14 @@ class _ReferenceHeuristic:
         rows = jnp.arange(obs.shape[0])
         phase = (rows * self.fire_stagger) % self.fire_interval
         cadence = ((step - phase) % self.fire_interval) == 0
+        target_slot = self.env.action_spec.slot("target")
         fire_slot = self.env.action_spec.slot("fire")
         want_fire = has_target & in_envelope & cadence & action_mask[:, fire_slot]
         fire = jnp.where(want_fire, 1.0, 0.0).astype(jnp.float32)
-        return jnp.concatenate([flight, fire[:, None]], axis=1)
+        action = jnp.zeros((flight.shape[0], self.action_dim), dtype=jnp.float32)
+        action = action.at[:, self.env.action_spec.slots("flight_controls")].set(flight)
+        action = action.at[:, target_slot].set(target_choice.astype(jnp.float32))
+        return action.at[:, fire_slot].set(fire)
 
 
 class WVRHeuristicPolicy(_ReferenceHeuristic):
@@ -371,7 +378,7 @@ class WVRHeuristicPolicy(_ReferenceHeuristic):
         context = self._decode_observation(observation)
         enemy_data = self._enemy_data(context)
         ego_x, ego_y, ego_z, *_ = enemy_data
-        tx, ty, tz, target_range, has_enemy = self._assigned_enemy(*enemy_data)
+        tx, ty, tz, target_range, has_enemy, _ = self._assigned_enemy(*enemy_data)
         lim_x, lim_y, z_max = self.env.limits
         tx = jnp.where(has_enemy, tx, 0.5 * lim_x)
         ty = jnp.where(has_enemy, ty, 0.5 * lim_y)
@@ -410,7 +417,7 @@ class BVRHeuristicPolicy(_ReferenceHeuristic):
         enemy_data = self._enemy_data(context)
         ego_x, ego_y, ego_z, *_ = enemy_data
         assigned = self._assigned_enemy(*enemy_data)
-        tx, ty, tz, target_range, has_enemy = assigned
+        tx, ty, tz, target_range, has_enemy, _ = assigned
         lim_x, lim_y, z_max = self.env.limits
         tx = jnp.where(has_enemy, tx, 0.5 * lim_x)
         ty = jnp.where(has_enemy, ty, 0.5 * lim_y)

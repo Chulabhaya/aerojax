@@ -146,13 +146,14 @@ def test_radar_track_decays_and_masks_dead_targets():
     assert track[0, 1] == 0.0  # Dead observer cannot keep tracks either.
 
 
-def test_auto_target_selection_chooses_nearest_valid_hostile_track():
-    """Verify auto-targeting selects the nearest valid hostile radar track."""
+def test_explicit_target_choice_uses_nearest_visible_hostile_rank():
+    """Target category zero selects the nearest launch-valid fused hostile."""
     env = make_bvr_env(
         n_agents=4,
         per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32),
         min_launch_track_quality=0.5,
         missile_launch_max_range=80.0,
+        datalink_range=0.0,
     )
     radar_track = jnp.array(
         [
@@ -163,43 +164,80 @@ def test_auto_target_selection_chooses_nearest_valid_hostile_track():
         ],
         dtype=jnp.float32,
     )
-    state = make_bvr_state(
+    agent_state, _, bvr_state = make_bvr_state(
         env,
         x=[10.0, 12.0, 20.0, 40.0],
         y=[10.0, 10.0, 10.0, 10.0],
         z=[5.0, 5.0, 5.0, 5.0],
         radar_track=radar_track,
     )
-    agent_state, _, bvr_state = state
+    actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
 
-    target_for_agent, has_target, _ = env._select_auto_targets(agent_state, bvr_state)
+    target_for_agent, target_valid, _ = env._select_action_targets(agent_state, bvr_state, actions)
 
-    assert bool(has_target[0])
-    assert int(target_for_agent[0]) == 2  # Target 2 is the nearer valid hostile track.
-    assert not bool(has_target[1])  # Agent 1 has no qualifying tracks.
+    assert bool(target_valid[0])
+    assert int(target_for_agent[0]) == 2
+    assert not bool(target_valid[1])
 
 
-def test_auto_target_selection_rejects_low_quality_or_out_of_range_tracks():
-    """Verify auto-targeting rejects weak tracks and out-of-range targets."""
+def test_target_categories_match_visible_hostile_observation_rows():
+    """Explicit target ranks must refer to the same hostile ordering shown to the policy."""
+    env = make_bvr_env(
+        n_agents=5,
+        per_agent_team=jnp.array([0, 0, 1, 1, 1], dtype=jnp.int32),
+        max_agent_in_vec_obs=5,
+        local_aircraft_capacity=4,
+        max_fused_contacts=4,
+        min_launch_track_quality=0.5,
+        missile_launch_max_range=100.0,
+        datalink_range=0.0,
+    )
+    radar_track = jnp.zeros((5, 5), dtype=jnp.float32)
+    radar_track = radar_track.at[2:, 0].set(1.0)
+    agent_state, map_state, bvr_state = make_bvr_state(
+        env,
+        x=[10.0, 8.0, 20.0, 30.0, 40.0],
+        y=[10.0] * 5,
+        z=[5.0] * 5,
+        heading=[0.0] * 5,
+        radar_track=radar_track,
+    )
+
+    obs = env._build_observations((agent_state, map_state, bvr_state))
+    rows = agent_feature_rows(env, obs[0])
+    target_ids, target_valid, _ = env._target_candidates(agent_state, bvr_state)
+
+    assert jnp.array_equal(target_ids[0, :2], jnp.array([2, 3], dtype=jnp.int32))
+    assert jnp.all(target_valid[0, :2])
+    # With four non-ego rows, compose_local_slots guarantees two leading hostile rows.
+    assert rows[1, 0] == 1.0 and rows[1, 1] == 0.0
+    assert rows[2, 0] == 1.0 and rows[2, 1] == 0.0
+    np.testing.assert_allclose(float(rows[1, 2]), 10.0 / env.limits[0], atol=1e-6)
+    np.testing.assert_allclose(float(rows[2, 2]), 20.0 / env.limits[0], atol=1e-6)
+
+
+def test_explicit_target_choice_rejects_low_quality_or_out_of_range_tracks():
+    """A selected category cannot launch through weak or out-of-range tracks."""
     env = make_bvr_env(
         n_agents=3,
         per_agent_team=jnp.array([0, 1, 1], dtype=jnp.int32),
         min_launch_track_quality=0.5,
         missile_launch_max_range=20.0,
     )
-    radar_track = jnp.array([[0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [0.9, 0.0, 0.0]], dtype=jnp.float32)
-    state = make_bvr_state(
+    radar_track = jnp.array(
+        [[0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [0.9, 0.0, 0.0]],
+        dtype=jnp.float32,
+    )
+    agent_state, _, bvr_state = make_bvr_state(
         env,
         x=[10.0, 15.0, 80.0],
         y=[10.0, 10.0, 10.0],
         z=[5.0, 5.0, 5.0],
         radar_track=radar_track,
     )
-    agent_state, _, bvr_state = state
+    _, valid_choices, _ = env._target_candidates(agent_state, bvr_state)
 
-    _, has_target, _ = env._select_auto_targets(agent_state, bvr_state)
-
-    assert not bool(has_target[0])
+    assert not bool(jnp.any(valid_choices[0]))
 
 
 def test_datalink_shares_allied_tracks_without_enemy_track_leakage():
@@ -319,8 +357,8 @@ def test_datalink_range_blocks_out_of_range_allied_tracks():
     assert rows[2, 0] == 0.0
 
 
-def test_auto_target_selection_distributes_large_team_over_local_threat_set():
-    """Binary fire requests use deterministic local fire-control allocation at large N."""
+def test_explicit_target_choice_has_no_hidden_team_allocation():
+    """Identical target categories mean identical target ranks for every shooter."""
     env = make_bvr_env(
         n_agents=8,
         per_agent_team=jnp.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=jnp.int32),
@@ -338,9 +376,41 @@ def test_auto_target_selection_distributes_large_team_over_local_threat_set():
         radar_track=track,
     )
 
-    targets, has_target, _ = env._select_auto_targets(agent_state, bvr_state)
-    assert jnp.all(has_target[:4])
+    actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
+    targets, valid, _ = env._select_action_targets(agent_state, bvr_state, actions)
+    assert jnp.all(valid[:4])
+    assert jnp.array_equal(targets[:4], jnp.array([4, 4, 4, 4], dtype=jnp.int32))
+
+    choices = jnp.arange(4, dtype=jnp.float32)
+    actions = actions.at[:4, env.action_spec.slot("target")].set(choices)
+    targets, valid, _ = env._select_action_targets(agent_state, bvr_state, actions)
+    assert jnp.all(valid[:4])
     assert jnp.array_equal(targets[:4], jnp.array([4, 5, 6, 7], dtype=jnp.int32))
+
+
+def test_decaying_stale_radar_track_is_not_exposed_as_current_contact():
+    """Retained quality must not reveal current target state after radar evidence is lost."""
+    env = make_bvr_env(
+        radar_track_gain=0.0,
+        radar_track_decay=1.0,
+        min_launch_track_quality=0.25,
+        radar_range=20.0,
+    )
+    agent_state, _, bvr_state = make_bvr_state(
+        env,
+        x=[10.0, 5.0],
+        y=[10.0, 10.0],
+        z=[5.0, 5.0],
+        heading=[0.0, jnp.pi],
+        radar_track=jnp.array([[0.0, 0.8], [0.8, 0.0]], dtype=jnp.float32),
+    )
+
+    updated = env._update_radar_track_file(agent_state, bvr_state)
+    assert jnp.any(updated["radar_track"] > 0.25)
+    assert not bool(jnp.any(updated["radar_fresh"]))
+
+    updated = env._update_fused_contacts(agent_state, updated)
+    assert not bool(jnp.any(updated["fused_contact_valid"]))
 
 
 def test_datalink_scans_all_in_range_teammates_before_contact_capacity():

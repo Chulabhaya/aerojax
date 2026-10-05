@@ -131,7 +131,8 @@ def test_fire_and_timeout_miss_penalties_are_charged_to_owner(key):
     )
     _, state = env.reset(key)
     state = set_head_on_state(state)
-    actions = jnp.zeros((env.n_agents, 4), dtype=jnp.float32).at[0, 3].set(1.0)
+    actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
+    actions = actions.at[0, env.action_spec.slot("fire")].set(1.0)
 
     _, next_state, reward, _, _ = env.step(state, actions, jax.random.PRNGKey(1))
     assert reward[0] == -0.5
@@ -142,7 +143,7 @@ def test_fire_and_timeout_miss_penalties_are_charged_to_owner(key):
         **bvr_state,
         "missile_age": bvr_state["missile_age"].at[0].set(env.missile_max_flight_time),
     }
-    no_fire = jnp.zeros((env.n_agents, 4), dtype=jnp.float32)
+    no_fire = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
     _, _, miss_reward, _, _ = env.step(
         (agent_state, map_state, bvr_state), no_fire, jax.random.PRNGKey(2)
     )
@@ -178,7 +179,7 @@ def test_missile_hit_kills_target_and_sets_done_flag():
 
     _, next_state, _, dones, episode_done = env.step(
         state,
-        jnp.zeros((env.n_agents, 4), dtype=jnp.float32),
+        jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32),
         jax.random.PRNGKey(3),
     )
 
@@ -215,7 +216,7 @@ def test_bvr_game_win_reward_is_paid_to_surviving_team_after_final_missile_kill(
 
     _, _, reward, dones, episode_done = env.step(
         state,
-        jnp.zeros((env.n_agents, 4), dtype=jnp.float32),
+        jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32),
         jax.random.PRNGKey(7),
     )
 
@@ -326,7 +327,8 @@ def test_bvr_optional_fire_cost_is_common_payoff_within_the_active_team():
         z=[5.0] * 4,
         radar_track=radar_track,
     )
-    actions = jnp.zeros((4, 4), dtype=jnp.float32).at[0, 3].set(1.0)
+    actions = jnp.zeros((4, env.action_dim), dtype=jnp.float32)
+    actions = actions.at[0, env.action_spec.slot("fire")].set(1.0)
     _, _, reward, _, _ = env.step(state, actions, jax.random.PRNGKey(32))
 
     # One launch / initial team size 2 -> -0.3 for both active team-0 aircraft.

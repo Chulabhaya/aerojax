@@ -16,8 +16,8 @@ Each task family has its own observations, state schema, rewards, and terminal c
 | Environment | Class | Core task | Action space | AeroJAX reference policy | Representative built-ins |
 | --- | --- | --- | --- | --- | --- |
 | WVR | `AeroJAXWVR` | Close-range dogfight with cone-based sensing and direct lock-on damage | 3 continuous flight controls | `WVRHeuristicPolicy`: bracket + pursuit | `wvr_8_vs_8` … `wvr_128_vs_128` |
-| BVR | `AeroJAXBVR` | Radar-track combat with explicit missiles | `[aileron, elevator, throttle, fire]` | `BVRHeuristicPolicy`: commit/crank/drag + missile defense + disciplined fire | `bvr_4_vs_4` … `bvr_128_vs_128` |
-| BVR CTF | `AeroJAXBVRCaptureFlag` | Cooperative attackers penetrate and hold the defended flag zone | `[aileron, elevator, throttle, fire]` | `CTFHeuristicPolicy`: objective attacker / screened defender | `bvr_ctf_4_vs_4` … `bvr_ctf_128_vs_128` |
+| BVR | `AeroJAXBVR` | Radar-track combat with explicit missiles | `[aileron, elevator, throttle, target, fire]` | `BVRHeuristicPolicy`: commit/crank/drag + missile defense + disciplined fire | `bvr_4_vs_4` … `bvr_128_vs_128` |
+| BVR CTF | `AeroJAXBVRCaptureFlag` | Cooperative attackers penetrate and hold the defended flag zone | `[aileron, elevator, throttle, target, fire]` | `CTFHeuristicPolicy`: objective attacker / screened defender | `bvr_ctf_4_vs_4` … `bvr_ctf_128_vs_128` |
 | Waypoint | `AeroJAXWaypoint` | One team cooperatively completes checkpoints | 3 continuous flight controls | No adversarial reference policy | `waypoint_8_agent` … `waypoint_128_agent` |
 
 > AeroJAX includes its environment definitions and reference policies directly; external training frameworks are optional integrations.
@@ -60,9 +60,9 @@ Each task family has its own observations, state schema, rewards, and terminal c
 ### Task mechanics
 
 - Each aircraft maintains radar-track information rather than receiving omniscient enemy state.
-- Radar tracks have memory and quality, so launch opportunities depend on the information state available to the shooter.
+- Radar tracks retain quality for reacquisition, while only fresh radar hits enter the current fused tactical picture, observations, and launch choices.
 - Missiles are explicit fixed-slot simulation objects with guidance, seeker, fuse, lifetime/energy, and hit/miss logic.
-- The fire action is a **request**; the environment gates invalid launches using track quality, range, target availability, and remaining ammunition.
+- The policy explicitly selects one of its four nearest visible fused hostile tracks, then chooses whether to fire; the environment rejects launches when the selected track is invalid, out of range, on cooldown, or ammunition is exhausted.
 - Missile launches have a physical per-aircraft cooldown (2.5 seconds by default), exposed through the fire action mask, so neither learned nor scripted policies can dump a magazine unrealistically.
 - BVR uses the same victory definition as WVR: eliminating the opposing team while retaining at least one survivor. Timeout or complete missile exhaustion may terminate an episode for efficiency, but if both teams still have survivors the result is a draw; partial success is represented by the attrition reward.
 - The default benchmark reward is sparse and shared within each team: attrition events plus the terminal outcome, with missile-fire/miss and other dense shaping terms disabled unless explicitly enabled.

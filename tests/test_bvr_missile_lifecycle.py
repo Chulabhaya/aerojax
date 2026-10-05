@@ -15,7 +15,8 @@ def test_launch_requires_fire_alive_target_track_and_ammo(key):
     _, state = env.reset(key)
     agent_state, _, bvr_state = set_head_on_state(state)
     target_for_agent = jnp.array([1, 0], dtype=jnp.int32)
-    actions = jnp.zeros((env.n_agents, 4), dtype=jnp.float32).at[0, 3].set(1.0)
+    actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
+    actions = actions.at[0, env.action_spec.slot("fire")].set(1.0)
 
     no_target_state, no_target_launches = env._launch_missiles(
         agent_state,
@@ -56,7 +57,8 @@ def test_multiple_launches_use_each_owners_slots_in_order(key):
     agent_state, _, bvr_state = set_head_on_state(state)
     target_for_agent = jnp.array([1, 0], dtype=jnp.int32)
     has_target = jnp.array([True, False])
-    actions = jnp.zeros((env.n_agents, 4), dtype=jnp.float32).at[0, 3].set(1.0)
+    actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
+    actions = actions.at[0, env.action_spec.slot("fire")].set(1.0)
 
     bvr_state, first_count = env._launch_missiles(
         agent_state, bvr_state, actions, target_for_agent, has_target
@@ -86,7 +88,8 @@ def test_launch_initializes_position_target_age_fuel_and_nose_boost(key):
         "vz": agent_state["vz"].at[0].set(0.0),
     }
     target_for_agent = jnp.array([1, 0], dtype=jnp.int32)
-    actions = jnp.zeros((env.n_agents, 4), dtype=jnp.float32).at[0, 3].set(1.0)
+    actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
+    actions = actions.at[0, env.action_spec.slot("fire")].set(1.0)
 
     launched_state, _ = env._launch_missiles(
         agent_state,
@@ -256,7 +259,12 @@ def test_action_availability_closes_the_fire_slot_exactly_when_a_launch_is_impos
     spent = {**bvr_state, "missile_spent": bvr_state["missile_spent"].at[0].set(True)}
     assert not bool(env.action_availability((agent_state, map_state, spent))[0, fire_slot])
 
-    cold = {**bvr_state, "radar_track": jnp.zeros_like(bvr_state["radar_track"])}
+    cold = {
+        **bvr_state,
+        "radar_track": jnp.zeros_like(bvr_state["radar_track"]),
+        "radar_fresh": jnp.zeros_like(bvr_state["radar_fresh"]),
+        "fused_contact_valid": jnp.zeros_like(bvr_state["fused_contact_valid"]),
+    }
     assert not bool(jnp.any(env.action_availability((agent_state, map_state, cold))[:, fire_slot]))
 
 
@@ -285,7 +293,8 @@ def test_masked_fire_slot_marks_requests_the_environment_would_discard(key):
     _, reset_state = env.reset(key)
     agent_state, map_state, bvr_state = set_head_on_state(reset_state)
     fire_slot = env.action_spec.slot("fire")
-    fire_all = jnp.ones((env.n_agents, env.action_dim), dtype=jnp.float32)
+    fire_all = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
+    fire_all = fire_all.at[:, env.action_spec.slot("fire")].set(1.0)
 
     # Empty every magazine, so no request can be honoured however hard the policy fires.
     empty = {**bvr_state, "missile_spent": jnp.ones_like(bvr_state["missile_spent"])}

@@ -87,7 +87,7 @@ def test_team0_flag_capture_terminates_with_attacker_win_reward(key):
     )
 
     _, next_state, reward, _, episode_done = env.step(
-        state, jnp.zeros((2, 4), dtype=jnp.float32), key
+        state, jnp.zeros((2, env.action_dim), dtype=jnp.float32), key
     )
 
     assert bool(episode_done)
@@ -116,7 +116,7 @@ def test_team0_elimination_terminates_with_defender_win_reward(key):
     )
 
     _, next_state, reward, dones, episode_done = env.step(
-        state, jnp.zeros((2, 4), dtype=jnp.float32), key
+        state, jnp.zeros((2, env.action_dim), dtype=jnp.float32), key
     )
 
     assert bool(episode_done)
@@ -137,7 +137,7 @@ def test_timeout_without_capture_terminates_with_defender_win_reward(key):
         episode_length=2,
     )
 
-    _, _, reward, _, episode_done = env.step(state, jnp.zeros((2, 4)), key)
+    _, _, reward, _, episode_done = env.step(state, jnp.zeros((2, env.action_dim)), key)
 
     assert bool(episode_done)
     assert reward[0] < 0.0
@@ -165,7 +165,9 @@ def test_ctf_terminates_when_attacker_quorum_becomes_impossible(key):
         health=jnp.array([1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
     )
 
-    _, _, reward, _, episode_done = env.step(state, jnp.zeros((8, 4), dtype=jnp.float32), key)
+    _, _, reward, _, episode_done = env.step(
+        state, jnp.zeros((8, env.action_dim), dtype=jnp.float32), key
+    )
     assert bool(episode_done)
     assert reward[0] < 0.0
     assert reward[4] > 0.0
@@ -212,7 +214,7 @@ def test_team1_elimination_does_not_end_pure_capture_the_flag_game(key):
         health=jnp.array([1.0, 0.0], dtype=jnp.float32),
     )
 
-    _, _, _, _, episode_done = env.step(state, jnp.zeros((2, 4)), key)
+    _, _, _, _, episode_done = env.step(state, jnp.zeros((2, env.action_dim)), key)
 
     assert not bool(episode_done)
 
@@ -237,7 +239,9 @@ def test_same_step_attacker_death_prevents_capture(key):
         bvr_overrides=overrides,
     )
 
-    _, next_state, reward, dones, episode_done = env.step(state, jnp.zeros((2, 4)), key)
+    _, next_state, reward, dones, episode_done = env.step(
+        state, jnp.zeros((2, env.action_dim)), key
+    )
 
     assert bool(episode_done)
     assert bool(dones[0])
@@ -286,7 +290,7 @@ def test_flag_captured_reports_the_objective_rather_than_attrition(key):
     assert not bool(env.flag_captured(dead_inside))
     assert not bool(env.flag_captured(defender_inside))
     # The predicate becomes true only after the environment latches a completed capture.
-    _, next_state, _, _, episode_done = env.step(inside, jnp.zeros((2, 4)), key)
+    _, next_state, _, _, episode_done = env.step(inside, jnp.zeros((2, env.action_dim)), key)
     assert bool(episode_done)
     assert bool(env.flag_captured(next_state))
 
@@ -353,7 +357,7 @@ def test_bvr_ctf_scenarios_construct_capture_flag_environment():
         env = make_scenario(name)
         assert isinstance(env, AeroJAXBVRCaptureFlag)
         assert env.n_agents == expected_agents
-        assert env.action_dim == 4
+        assert env.action_dim == 5
 
 
 def test_ctf_capture_requires_scalable_quorum_and_hold_time():
@@ -385,7 +389,7 @@ def test_ctf_capture_requires_scalable_quorum_and_hold_time():
         z=jnp.array([4.0, 6.0, 8.0, 10.0, 5.0, 7.0, 9.0, 11.0]),
     )
     env.time_delta = 0.1
-    actions = jnp.zeros((8, 4), dtype=jnp.float32)
+    actions = jnp.zeros((8, env.action_dim), dtype=jnp.float32)
     _, state1, _, _, done1 = env.step(state, actions, jax.random.PRNGKey(20))
     assert not bool(done1)
     assert state1[3]["capture_progress"] == 0.0
@@ -432,7 +436,7 @@ def test_ctf_terminal_objective_is_common_payoff_and_inactive_agents_stay_zero()
         health=jnp.array([1.0, 1.0, 1.0, 1.0, 0.0]),
     )
     _, _, reward, _, done = env.step(
-        state, jnp.zeros((5, 4), dtype=jnp.float32), jax.random.PRNGKey(33)
+        state, jnp.zeros((5, env.action_dim), dtype=jnp.float32), jax.random.PRNGKey(33)
     )
     assert bool(done)
     assert jnp.all(reward[:2] == 9.0)

@@ -156,9 +156,12 @@ def make_bvr_state(
             **bvr_state,
             "radar_track_ids": ids,
             "radar_track": quality,
+            "radar_fresh": ids >= 0,
         }
     if bvr_overrides is not None:
         bvr_state = {**bvr_state, **bvr_overrides}
+        if "radar_track_ids" in bvr_overrides and "radar_fresh" not in bvr_overrides:
+            bvr_state = {**bvr_state, "radar_fresh": bvr_state["radar_track_ids"] >= 0}
 
     vxy = speed * jnp.cos(flight_path_angle)
     contact_width = max(env.local_aircraft_capacity, 1)
@@ -182,11 +185,12 @@ def make_bvr_state(
         "health": health,
         "alive": alive,
         "type": env._per_agent_type,
-        "tracked_ids": bvr_state["radar_track_ids"],
-        "tracked": bvr_state["radar_track"],
+        "tracked_ids": jnp.full((n, env.local_track_capacity), -1, dtype=jnp.int32),
+        "tracked": jnp.zeros((n, env.local_track_capacity), dtype=jnp.float32),
         "contact_ids": jnp.full((n, contact_width), -1, dtype=jnp.int32),
         "contact_valid": jnp.zeros((n, contact_width), dtype=jnp.bool_),
     }
+    bvr_state = env._update_fused_contacts(agent_state, bvr_state)
     map_state = {
         "map_idx": jnp.int32(0),
         "aux_rewards_factor": jnp.float32(1.0),
@@ -225,8 +229,18 @@ def set_head_on_state(state):
     quality = jnp.zeros_like(bvr_state["radar_track"])
     ids = ids.at[0, 0].set(1).at[1, 0].set(0)
     quality = quality.at[0, 0].set(1.0).at[1, 0].set(1.0)
-    bvr_state = {**bvr_state, "radar_track_ids": ids, "radar_track": quality}
-    agent_state = {**agent_state, "tracked_ids": ids, "tracked": quality}
+    fused_ids = jnp.full_like(bvr_state["fused_contact_ids"], -1)
+    fused_valid = jnp.zeros_like(bvr_state["fused_contact_valid"])
+    fused_ids = fused_ids.at[0, 0].set(1).at[1, 0].set(0)
+    fused_valid = fused_valid.at[0, 0].set(True).at[1, 0].set(True)
+    bvr_state = {
+        **bvr_state,
+        "radar_track_ids": ids,
+        "radar_track": quality,
+        "radar_fresh": ids >= 0,
+        "fused_contact_ids": fused_ids,
+        "fused_contact_valid": fused_valid,
+    }
     return agent_state, map_state, bvr_state
 
 

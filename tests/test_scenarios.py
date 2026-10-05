@@ -69,14 +69,14 @@ def test_scenario_builder_can_select_waypoint_environment():
     assert env.n_agents == 1
 
 
-def test_bvr_four_vs_four_uses_density_matched_arena():
-    """The 4v4 BVR diagnostics preserve density and expose the full local roster."""
+def test_bvr_four_vs_four_uses_canonical_arena():
+    """The 4v4 BVR/CTF tasks use canonical BVR geometry and the full local roster."""
     for name in ("bvr_4_vs_4", "bvr_ctf_4_vs_4"):
         env = make_scenario(name)
         assert env.n_agents == 8
         assert env.n_agents_team0 == 4
         assert env.n_agents_team1 == 4
-        assert env.limits[:2] == (70, 70)
+        assert env.limits[:2] == (100, 100)
         assert env.max_episode_length == 10_000
         assert env.local_aircraft_capacity == 8
         assert env.max_agent_in_vec_obs == 8
@@ -113,3 +113,34 @@ def test_builtin_reward_defaults_are_sparse_and_event_driven():
     assert ctf.reward_missile_fire == 0
     assert ctf.reward_missile_miss == 0
     assert waypoint.reward_step == 0
+
+
+def test_builtin_scenario_arena_and_horizon_ladders_are_canonical():
+    """Freeze the audited arena/horizon ladder for every built-in task family."""
+    wvr_waypoint = {
+        8: (30, 10_000),
+        16: (40, 12_000),
+        32: (50, 15_000),
+        64: (70, 18_000),
+        128: (100, 20_000),
+    }
+    bvr = {
+        4: (100, 10_000),
+        8: (100, 10_000),
+        16: (120, 12_000),
+        32: (165, 15_000),
+        64: (230, 18_000),
+        128: (330, 20_000),
+    }
+
+    for size, (arena, horizon) in wvr_waypoint.items():
+        for name in (f"wvr_{size}_vs_{size}", f"waypoint_{size}_agent"):
+            env = make_scenario(name)
+            assert tuple(float(v) for v in env.limits[:2]) == (float(arena), float(arena))
+            assert env.max_episode_length == horizon
+
+    for size, (arena, horizon) in bvr.items():
+        for name in (f"bvr_{size}_vs_{size}", f"bvr_ctf_{size}_vs_{size}"):
+            env = make_scenario(name)
+            assert tuple(float(v) for v in env.limits[:2]) == (float(arena), float(arena))
+            assert env.max_episode_length == horizon

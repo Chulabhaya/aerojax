@@ -109,7 +109,7 @@ def test_bvr_reference_policy_commit_crank_and_fire_discipline():
     far_heading, far_speed = _decode_flight(env, far_action)
     np.testing.assert_allclose(far_heading[0], 0.0, atol=3e-3)
     np.testing.assert_allclose(far_speed[0], 335.0, atol=3e-3)
-    assert far_action[0, 3] == 0.0
+    assert far_action[0, env.action_spec.slot("fire")] == 0.0
 
     launch = _neutral_observation(env, target_range=40.0)
     launch_action, _ = policy.act(
@@ -124,7 +124,7 @@ def test_bvr_reference_policy_commit_crank_and_fire_discipline():
     launch_heading, launch_speed = _decode_flight(env, launch_action)
     np.testing.assert_allclose(launch_heading[0], np.deg2rad(38.0), atol=3e-3)
     np.testing.assert_allclose(launch_speed[0], 360.0, atol=3e-3)
-    assert launch_action[0, 3] == 1.0
+    assert launch_action[0, env.action_spec.slot("fire")] == 1.0
 
 
 def test_bvr_reference_policy_never_fires_through_closed_action_mask():
@@ -151,7 +151,7 @@ def test_bvr_reference_policy_never_fires_through_closed_action_mask():
         jnp.int32(0),
         jax.random.PRNGKey(3),
     )
-    assert action[0, 3] == 0.0
+    assert action[0, env.action_spec.slot("fire")] == 0.0
 
 
 def test_local_teammate_deconfliction_is_observation_bounded():
@@ -244,7 +244,7 @@ def test_bvr_128v128_reference_policy_jits_with_fixed_local_width():
     jax.block_until_ready(action)
 
     assert env.max_agent_in_vec_obs == 9
-    assert action.shape == (128, 4)
+    assert action.shape == (128, env.action_dim)
     assert np.isfinite(np.asarray(action)).all()
 
 

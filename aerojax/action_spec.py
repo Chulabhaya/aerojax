@@ -3,14 +3,15 @@
 Every AeroJAX environment takes actions as one ``(n_agents, action_dim)`` float array so
 the vectorized physics kernels keep a single homogeneous shape. The slots of that array
 are not all the same kind of quantity: aileron/elevator/throttle are continuous commands,
-while BVR weapon release is a switch. ``ActionSpec`` records which slots are which, so
+while BVR target selection and weapon release are categorical. ``ActionSpec`` records
+which slots are which, so
 
 * the environment can bound and interpret each slot correctly, and
 * a learner can place an appropriate distribution on each block instead of squashing
   everything through one Gaussian and thresholding.
 
 Blocks are ordered and named, and any mix is expressible, so adding a second weapon, a
-discrete sensor mode, or an n-way target-select later only means declaring another block.
+discrete sensor mode, or another n-way selector only means declaring another block.
 """
 
 from __future__ import annotations

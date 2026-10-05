@@ -21,8 +21,8 @@ from aerojax.locality import tiled_collision_mask
 class AeroJAXBVRCaptureFlag(AeroJAXBVR):
     """BVR missile-combat environment with a team-0 flag-capture objective.
 
-    All aircraft use the same ``[aileron, elevator, throttle, fire]`` action layout
-    and a shared attacker/defender observation schema.
+    All aircraft use the same ``[aileron, elevator, throttle, target, fire]`` action
+    layout and a shared attacker/defender observation schema.
     """
 
     def __init__(
@@ -141,6 +141,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         self._configure_environment_api(
             action_spec=ActionSpec.of(
                 ActionBlock.continuous("flight_controls", 3),
+                ActionBlock.categorical("target", num_categories=self.target_choice_count),
                 ActionBlock.categorical("fire", num_categories=2),
             ),
             observation_dim=observation_dim,
@@ -269,11 +270,13 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         agent_states, map_state, bvr_state, ctf_state = states
         alive_pre = agent_states["alive"]
 
-        # Fire requests use pre-movement tracks, matching the observation that produced
+        # Target/fire decisions use the same cached tactical picture that produced
         # the action. Capture is checked after movement and same-step missile resolution.
-        target_for_agent, has_target, _ = self._select_auto_targets(agent_states, bvr_state)
+        target_for_agent, target_valid, _ = self._select_action_targets(
+            agent_states, bvr_state, actions
+        )
         bvr_state, launch_count_by_agent = self._launch_missiles(
-            agent_states, bvr_state, actions, target_for_agent, has_target
+            agent_states, bvr_state, actions, target_for_agent, target_valid
         )
 
         agent_states_before_motion = agent_states
@@ -357,9 +360,9 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             "capture_progress": capture_progress,
         }
 
-        bvr_state = self._update_radar_track_file(
-            {**pre_missile_agent_states, "alive": alive}, bvr_state
-        )
+        sensing_state = {**pre_missile_agent_states, "alive": alive}
+        bvr_state = self._update_radar_track_file(sensing_state, bvr_state)
+        bvr_state = self._update_fused_contacts(sensing_state, bvr_state)
         map_state = {
             "map_idx": map_state["map_idx"],
             "aux_rewards_factor": map_state["aux_rewards_factor"],
@@ -470,8 +473,8 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
             "health": health,
             "alive": alive,
             "type": agent_states["type"],
-            "tracked_ids": bvr_state["radar_track_ids"],
-            "tracked": bvr_state["radar_track"],
+            "tracked_ids": agent_states["tracked_ids"],
+            "tracked": agent_states["tracked"],
             "contact_ids": agent_states["contact_ids"],
             "contact_valid": agent_states["contact_valid"],
             "ail_cmd": agent_states["ail_cmd"],

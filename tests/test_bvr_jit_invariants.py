@@ -14,7 +14,7 @@ def test_bvr_step_is_jittable_with_fixed_state_shapes(key):
     """Verify BVR step compiles with fixed state and observation shapes."""
     env = make_bvr_env(n_agents=4, per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32))
     _, state = env.reset(key)
-    actions = jnp.zeros((env.n_agents, 4), dtype=jnp.float32)
+    actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
 
     obs, next_state, reward, dones, episode_done = jax.jit(env.step)(
         state, actions, jax.random.PRNGKey(1)
@@ -34,7 +34,7 @@ def test_bvr_vectorized_reset_and_step_have_stable_shapes(key):
     env = make_bvr_env(n_agents=4, per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32))
     keys = jax.random.split(key, 3)
     obs, state = env.v_reset(keys)
-    actions = jnp.zeros((3, env.n_agents, 4), dtype=jnp.float32)
+    actions = jnp.zeros((3, env.n_agents, env.action_dim), dtype=jnp.float32)
 
     next_obs, next_state, reward, dones, episode_done = env.v_step(
         state, actions, jax.random.split(jax.random.PRNGKey(2), 3)
@@ -80,3 +80,16 @@ def test_bvr_render_data_includes_fixed_shape_missile_arrays(key):
     assert render_data["missile_x"].shape == (env.n_missiles,)
     assert render_data["missile_alive"].shape == (env.n_missiles,)
     assert render_data["missile_team"].shape == (env.n_missiles,)
+
+
+def test_bvr_radar_capacity_does_not_change_shared_aircraft_state_shape(key):
+    """BVR-specific radar widths must stay isolated from WVR sensor leaves."""
+    env = make_bvr_env(max_radar_tracks=3, local_track_capacity=8)
+    _, state = env.reset(key)
+    assert state[0]["tracked_ids"].shape == (env.n_agents, 8)
+    assert state[2]["radar_track_ids"].shape == (env.n_agents, 3)
+
+    actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
+    _, next_state, *_ = env.step(state, actions, jax.random.PRNGKey(99))
+    assert next_state[0]["tracked_ids"].shape == (env.n_agents, 8)
+    assert next_state[2]["radar_track_ids"].shape == (env.n_agents, 3)

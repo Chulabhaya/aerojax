@@ -9,26 +9,29 @@ from aerojax import AeroJAXBVR, make_scenario
 from tests.bvr_helpers import make_bvr_env, set_head_on_state
 
 
-def test_bvr_uses_distinct_four_dimensional_action_and_state(key):
-    """Verify the BVR API exposes a four-action control space and three-part state."""
+def test_bvr_uses_explicit_target_action_and_three_part_state(key):
+    """Verify BVR exposes explicit target/fire controls and a three-part state."""
     env = make_bvr_env()
     obs, state = env.reset(key)
 
-    assert env.action_space.shape == (4,)
-    assert env.action_dim == 4
+    assert env.action_space.shape == (5,)
+    assert env.action_dim == 5
     assert obs.shape == (env.n_agents, env.obs_var_count)
     assert len(state) == 3
     assert state[2]["missile_alive"].shape == (env.n_agents * env.missiles_per_agent,)
     assert state[2]["radar_track_ids"].shape == (env.n_agents, env.max_radar_tracks)
     assert state[2]["radar_track"].shape == (env.n_agents, env.max_radar_tracks)
+    assert state[2]["radar_fresh"].shape == (env.n_agents, env.max_radar_tracks)
 
 
-def test_fire_button_launches_one_nearest_tracked_missile(key):
-    """Verify the fire action launches one missile at the nearest valid radar track."""
+def test_target_and_fire_launch_selected_tracked_missile(key):
+    """Verify explicit target choice controls which tracked hostile receives the missile."""
     env = make_bvr_env(reward_missile_fire=0.0)
     _, state = env.reset(key)
     state = set_head_on_state(state)
-    actions = jnp.zeros((env.n_agents, 4), dtype=jnp.float32).at[0, 3].set(1.0)
+    actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
+    actions = actions.at[0, env.action_spec.slot("target")].set(0.0)
+    actions = actions.at[0, env.action_spec.slot("fire")].set(1.0)
 
     _, next_state, _, _, _ = env.step(state, actions, jax.random.PRNGKey(1))
     bvr_state = next_state[2]
@@ -83,4 +86,4 @@ def test_bvr_scenarios_default_to_bvr_class():
     env = make_scenario("bvr_8_vs_8")
 
     assert isinstance(env, AeroJAXBVR)
-    assert env.action_space.shape == (4,)
+    assert env.action_space.shape == (5,)

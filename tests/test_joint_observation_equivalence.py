@@ -73,8 +73,9 @@ def test_bvr_scalar_accessor_matches_finite_builder_during_rollout(env_cls, n: i
     for step_index in range(6):
         key = jax.random.key(1200 + 31 * n + step_index)
         flight = jax.random.uniform(jax.random.fold_in(key, 1), (n, 3), minval=-0.45, maxval=0.45)
-        fire = jnp.where((jnp.arange(n) + step_index) % 3 == 0, 1.0, -1.0)[:, None]
-        actions = jnp.concatenate([flight, fire], axis=1)
+        target = jnp.mod(jnp.arange(n) + step_index, 4).astype(jnp.float32)[:, None]
+        fire = ((jnp.arange(n) + step_index) % 3 == 0).astype(jnp.float32)[:, None]
+        actions = jnp.concatenate([flight, target, fire], axis=1)
         obs, state, _, _, _ = env.step(state, actions, key)
         expected = env._build_observations(state)
         _assert_numerically_equivalent(obs, expected)
@@ -97,7 +98,7 @@ def test_finite_paths_jit_and_outer_vmap() -> None:
     reset = jax.jit(env.reset)
     step = jax.jit(env.step)
     obs, state = reset(jax.random.key(17))
-    actions = jnp.zeros((8, 4), dtype=jnp.float32).at[:, 3].set(-1.0)
+    actions = jnp.zeros((8, env.action_dim), dtype=jnp.float32)
     obs, state, reward, done, episode_done = step(state, actions, jax.random.key(18))
     assert obs.shape == (8, env.observation_space.shape[0])
     assert reward.shape == (8,)

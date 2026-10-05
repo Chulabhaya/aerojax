@@ -512,7 +512,12 @@ def test_bvr_track_count_normalization_preserves_small_n_semantics() -> None:
     )
     ids = bvr_state["radar_track_ids"].at[0, :3].set(jnp.array([1, 2, 3]))
     quality = bvr_state["radar_track"].at[0, :3].set(1.0)
-    bvr_state = {**bvr_state, "radar_track_ids": ids, "radar_track": quality}
+    bvr_state = {
+        **bvr_state,
+        "radar_track_ids": ids,
+        "radar_track": quality,
+        "radar_fresh": ids >= 0,
+    }
     obs = env._build_observations((agent_state, map_state, bvr_state))
     row_width = 8 + env._num_agent_types
     bvr_ego_start = env.max_agent_in_vec_obs * row_width + env.obs_var_ego_count
