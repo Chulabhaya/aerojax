@@ -4,9 +4,62 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import pytest
 
 from aerojax import AeroJAXWaypoint, make_scenario
 from tests.helpers import make_state
+
+
+def test_waypoint_samples_and_resets_avoid_every_selected_map_obstacle_under_jit_vmap():
+    """Check the whole checkpoint square against obstacle columns across every map."""
+    env = make_waypoint_env(maps="all", waypoint_size=2.0)
+    n_maps = env._maps["boxes"].shape[0]
+    keys = jax.random.split(jax.random.PRNGKey(100), 256 * n_maps)
+    map_indices = jnp.tile(jnp.arange(n_maps), 256)
+    samples = jax.jit(jax.vmap(env._sample_waypoint_state))(keys, map_indices)
+
+    def assert_clear(locations, indices):
+        boxes = env._maps["boxes"][indices]
+        active = (boxes[:, :, 2] > boxes[:, :, 0]) & (boxes[:, :, 3] > boxes[:, :, 1])
+        overlaps = (
+            (locations[:, None, 0] < boxes[:, :, 2])
+            & (locations[:, None, 2] > boxes[:, :, 0])
+            & (locations[:, None, 1] < boxes[:, :, 3])
+            & (locations[:, None, 3] > boxes[:, :, 1])
+            & active
+        )
+        assert not bool(jnp.any(overlaps))
+        assert bool(jnp.all(locations[:, :2] >= 0.0))
+        assert bool(jnp.all(locations[:, 2:] <= jnp.asarray(env.limits[:2])))
+
+    assert_clear(samples["location"], map_indices)
+    _, states = jax.jit(jax.vmap(env.reset))(keys[:32])
+    assert_clear(states[2]["location"], states[1]["map_idx"])
+
+
+def test_waypoint_completion_resamples_outside_obstacles_on_the_current_map():
+    env = make_waypoint_env(maps="center_block", waypoint_size=2.0)
+    env.time_delta = 0.0
+    state = add_waypoint_state(
+        make_state(env, x=[2.0, 2.0], y=[2.0, 2.0], z=[5.0, 6.0]),
+        [1.0, 1.0, 3.0, 3.0],
+    )
+    _, state, reward, _, _ = jax.jit(env.step)(state, jnp.zeros((2, 3)), jax.random.PRNGKey(101))
+    assert bool(jnp.all(reward == env.reward_hit_waypoint))
+    wp = state[2]["location"]
+    box = env._maps["boxes"][state[1]["map_idx"], 0]
+    assert not bool((wp[0] < box[2]) & (wp[2] > box[0]) & (wp[1] < box[3]) & (wp[3] > box[1]))
+
+
+@pytest.mark.parametrize("size", [0.0, -1.0, 20.0])
+def test_waypoint_rejects_sizes_that_do_not_fit_inside_the_map(size):
+    with pytest.raises(ValueError, match="waypoint_size"):
+        make_waypoint_env(waypoint_size=size)
+
+
+def test_waypoint_rejects_maps_without_any_obstacle_free_placement():
+    with pytest.raises(ValueError, match="obstacle-free"):
+        make_waypoint_env(maps="center_block", waypoint_size=19.0)
 
 
 def make_waypoint_env(**kwargs) -> AeroJAXWaypoint:

@@ -18,6 +18,37 @@ def _altitude_action(env, altitude: float) -> float:
     return float(2.0 * altitude / env.z_max - 1.0)
 
 
+def test_heuristic_climb_conversion_uses_total_airspeed() -> None:
+    """Altitude control converts its vertical-speed command using w = V sin(gamma)."""
+    env = make_env(n_agents=1, per_agent_team=jnp.array([0], dtype=jnp.int32))
+    state = make_state(env, x=[10.0], y=[10.0], z=[6.0], heading=[0.0], speed=[150.0])[0]
+    blend = 1.0 - np.exp(-env.time_delta / 0.9)
+    for target in (4.0, 8.0):
+        action = jnp.asarray([0.0, _speed_action(env, 150.0), _altitude_action(env, target)])
+        stepped = env._heuristic_step_agents(state, action)
+        desired_vertical_speed = np.clip(1600.0 * (target - 6.0), -80.0, 80.0)
+        expected_gamma = blend * np.arcsin(desired_vertical_speed / 150.0)
+        np.testing.assert_allclose(stepped["flight_path_angle"], expected_gamma, atol=1e-6)
+
+
+def test_heuristic_bank_matches_learned_turn_sign_without_changing_setpoint_turn() -> None:
+    """Both models report negative bank for a positive heading change."""
+    env = make_env(n_agents=1, per_agent_team=jnp.array([0], dtype=jnp.int32))
+    state = make_state(env, x=[10.0], y=[10.0], z=[6.0], heading=[0.0], speed=[300.0])[0]
+    for direction in (-1.0, 1.0):
+        target = direction * 0.1
+        action = jnp.asarray(
+            [target / jnp.pi, _speed_action(env, 300.0), _altitude_action(env, 6.0)]
+        )
+        heuristic = env._heuristic_step_agents(state, action)
+        np.testing.assert_allclose(heuristic["heading"], 1.2 * target * env.time_delta, atol=1e-6)
+        assert float(heuristic["roll"][0]) * direction < 0.0
+        assert float(heuristic["ail_cmd"][0]) * direction < 0.0
+        learned = env._step_agents(state, jnp.asarray([-direction * 0.01, 0.0, 0.0]), 1.0)
+        assert float(learned["roll"][0]) * direction < 0.0
+        assert float(_wrap_pi(learned["heading"][0])) * direction > 0.0
+
+
 def test_dead_heuristic_aircraft_freezes_full_state_and_display_controls() -> None:
     """A dead scripted aircraft must be an absorbing state under any setpoint."""
     env = make_env(n_agents=1, per_agent_team=jnp.array([0], dtype=jnp.int32))

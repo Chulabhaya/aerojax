@@ -39,6 +39,9 @@ class AeroJAXWaypoint(AeroJAXBase):
         kwargs.setdefault("episode_ends_one_team_dead", False)
         super().__init__(*args, **kwargs)
         self.waypoint_size = waypoint_size
+        if not 0.0 < waypoint_size < min(self.limits[:2]):
+            raise ValueError("waypoint_size must be positive and smaller than the XY map limits")
+        self._prepare_waypoint_regions()
         self.reward_hit_waypoint = reward_hit_waypoint
         self.reward_step = reward_step
         self.reward_team_failure = reward_team_failure
@@ -63,15 +66,68 @@ class AeroJAXWaypoint(AeroJAXBase):
             observation_vmap_in_axes=(None, None, None, 0, 0),
         )
 
-    def _sample_waypoint_state(self, key: jax.Array) -> dict:
-        """Sample an always-active square waypoint inside map bounds."""
-        lower_left = jax.random.uniform(
-            key,
-            shape=(2,),
-            minval=jnp.zeros(2, dtype=jnp.float32),
-            maxval=self._limits_xy - self.waypoint_size,
+    def _prepare_waypoint_regions(self) -> None:
+        """Partition legal lower-left positions once, outside the JAX step kernel.
+
+        Obstacle columns exclude rectangles in waypoint-placement space. Splitting
+        at their boundaries gives disjoint cells that are either wholly legal or
+        wholly excluded. Area-weighted sampling is uniform over legal placements,
+        requires no rejection loop, and fails at construction if a map cannot fit
+        a checkpoint. Padded tensors keep the runtime shape fixed across maps.
+        """
+        if self._maps["boxes"].shape[1] == 0:
+            return
+        size = self.waypoint_size
+        max_x, max_y = (float(limit) - size for limit in self.limits[:2])
+        regions = []
+        for map_boxes in jax.device_get(self._maps["boxes"]).tolist():
+            boxes = [box for box in map_boxes if box[2] > box[0] and box[3] > box[1]]
+            xs = sorted(
+                {0.0, max_x}
+                | {min(max(edge, 0.0), max_x) for box in boxes for edge in (box[0] - size, box[2])}
+            )
+            ys = sorted(
+                {0.0, max_y}
+                | {min(max(edge, 0.0), max_y) for box in boxes for edge in (box[1] - size, box[3])}
+            )
+            cells = []
+            for x0, x1 in zip(xs[:-1], xs[1:], strict=True):
+                for y0, y1 in zip(ys[:-1], ys[1:], strict=True):
+                    x, y = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+                    overlaps = any(
+                        x < box[2] and x + size > box[0] and y < box[3] and y + size > box[1]
+                        for box in boxes
+                    )
+                    if not overlaps:
+                        cells.append([x0, y0, x1, y1])
+            if not cells:
+                raise ValueError("waypoint_size leaves no obstacle-free placement on a map")
+            regions.append(cells)
+        capacity = max(len(cells) for cells in regions)
+        self._waypoint_regions = jnp.asarray(
+            [cells + [[0.0] * 4] * (capacity - len(cells)) for cells in regions],
             dtype=jnp.float32,
         )
+        extents = self._waypoint_regions[:, :, 2:] - self._waypoint_regions[:, :, :2]
+        areas = jnp.prod(extents, axis=-1)
+        cumulative = jnp.cumsum(areas, axis=-1)
+        self._waypoint_region_cdf = cumulative / cumulative[:, -1:]
+
+    def _sample_waypoint_state(self, key: jax.Array, map_idx: jax.Array) -> dict:
+        """Sample an active square wholly outside the selected map's obstacle columns."""
+        if self._maps["boxes"].shape[1] == 0:
+            lower_left = jax.random.uniform(
+                key,
+                shape=(2,),
+                minval=jnp.zeros(2, dtype=jnp.float32),
+                maxval=self._limits_xy - self.waypoint_size,
+                dtype=jnp.float32,
+            )
+        else:
+            uniform = jax.random.uniform(key, shape=(3,), dtype=jnp.float32)
+            index = jnp.sum(uniform[0] >= self._waypoint_region_cdf[map_idx])
+            region = self._waypoint_regions[map_idx, index]
+            lower_left = region[:2] + uniform[1:] * (region[2:] - region[:2])
         return {
             "location": jnp.array(
                 [
@@ -90,7 +146,7 @@ class AeroJAXWaypoint(AeroJAXBase):
         """Reset aircraft, map and waypoint state, then build bounded local observations."""
         key, waypoint_key = jax.random.split(key)
         key, agent_state, map_state = self._sample_initial_agent_and_map_state(key)
-        waypoint_state = self._sample_waypoint_state(waypoint_key)
+        waypoint_state = self._sample_waypoint_state(waypoint_key, map_state["map_idx"])
         state = (agent_state, map_state, waypoint_state)
         obs_keys = jax.random.split(key, self.n_agents)
         obs = self._build_observations(state, obs_keys)
@@ -166,7 +222,7 @@ class AeroJAXWaypoint(AeroJAXBase):
         checkpoint_complete = jnp.all(reached_next) & (~any_new_death)
 
         key, waypoint_key = jax.random.split(key)
-        sampled_waypoint = self._sample_waypoint_state(waypoint_key)
+        sampled_waypoint = self._sample_waypoint_state(waypoint_key, map_state["map_idx"])
         waypoint_state = {
             "location": jnp.where(checkpoint_complete, sampled_waypoint["location"], wp),
             "enabled": jnp.float32(1.0),

@@ -150,6 +150,22 @@ class AeroJAXWVR(AeroJAXBase):
         health = jnp.clip(health, 0, self._per_agent_max_health)
 
         alive = alive * (health > 0)
+        # Damage is simultaneous among aircraft alive at the sensing phase. Once
+        # resolved, the returned contact/lock files must describe surviving pairs,
+        # including contacts that teammates may communicate in the next observation.
+        direct_valid = (
+            direct_valid
+            & (alive[:, None] > 0)
+            & (alive[jnp.clip(direct_ids, 0, num_agents - 1)] > 0)
+        )
+        direct_ids = jnp.where(direct_valid, direct_ids, -1)
+        track_valid = (
+            (tracked_ids >= 0)
+            & (alive[:, None] > 0)
+            & (alive[jnp.clip(tracked_ids, 0, num_agents - 1)] > 0)
+        )
+        tracked_ids = jnp.where(track_valid, tracked_ids, -1)
+        tracked = jnp.where(track_valid, tracked, 0.0)
         alive_team0 = jnp.sum(alive * (teams == 0))
         alive_team1 = jnp.sum(alive * (teams == 1))
 

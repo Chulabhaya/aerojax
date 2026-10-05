@@ -5,8 +5,31 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from tests.bvr_helpers import make_bvr_env, make_bvr_state, set_head_on_state
+
+
+@pytest.mark.parametrize(
+    "fire_input, expected", [(-1.0, 0), (0.0, 0), (0.25, 0), (0.75, 1), (1.0, 1), (2.0, 1)]
+)
+def test_fire_uses_the_same_category_decoder_as_target(fire_input, expected):
+    """Fractional/malformed inputs decode by category rounding, not positive threshold."""
+    env = make_bvr_env(missiles_per_agent=1)
+    state = make_bvr_state(env, x=[10.0, 30.0], y=[10.0, 10.0], z=[5.0, 5.0])
+    actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
+    actions = actions.at[0, env.action_spec.slot("fire")].set(fire_input)
+    _, launches = jax.jit(env._launch_missiles)(
+        state[0], state[2], actions, jnp.array([1, 0]), jnp.array([True, False])
+    )
+    assert launches[0] == expected
+    assert launches[1] == 0
+
+
+@pytest.mark.parametrize("threshold", [-0.1, 1.0])
+def test_fire_rejects_thresholds_that_change_the_binary_category_meaning(threshold):
+    with pytest.raises(ValueError, match="fire categories"):
+        make_bvr_env(missile_fire_threshold=threshold)
 
 
 def test_launch_requires_fire_alive_target_track_and_ammo(key):

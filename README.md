@@ -128,6 +128,7 @@ The default reward is a sparse common-payoff objective: combat attrition is a re
 
 Each sampled waypoint is a team checkpoint:
 
+- the complete waypoint square fits inside the map and outside obstacle columns,
 - every initial aircraft must safely enter the waypoint once,
 - check-ins may happen at different times, avoiding an unrealistic requirement for the whole team to pile into the waypoint simultaneously,
 - once every aircraft has checked in, the team receives the sparse checkpoint reward and a new waypoint is sampled,

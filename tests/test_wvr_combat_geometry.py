@@ -5,8 +5,67 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from tests.helpers import agent_feature_rows, make_env, make_state, wvr_track_quality
+
+
+@pytest.mark.parametrize("tile_size", [1, 3])
+def test_heterogeneous_sensor_and_weapon_ranges_belong_to_the_observer(tile_size):
+    """Asymmetric reciprocal ranges catch observer/target-axis mixups, including padding."""
+    for sensor, weapon, expected_seen, expected_locked in [
+        ([2.0, 1.0], [1.0, 1.0], [True, False], [False, False]),
+        ([2.0, 2.0], [1.0, 2.0], [True, True], [False, True]),
+    ]:
+        env = make_env(
+            cone_depth=2.0,
+            damage_cone_depth=2.0,
+            per_agent_range=jnp.asarray(sensor),
+            per_agent_damage_range=jnp.asarray(weapon),
+            interaction_tile_size=tile_size,
+        )
+        agents = make_state(env, x=[5.0, 8.0], y=[5.0, 5.0], z=[5.0, 5.0], heading=[0.0, jnp.pi])[0]
+        result = jax.jit(env._scan_combat_interactions)(
+            agents, agents["tracked_ids"], agents["tracked"], jax.random.PRNGKey(0)
+        )
+        np.testing.assert_array_equal(jnp.any(result[1], axis=1), expected_seen)
+        np.testing.assert_array_equal(jnp.any(result[2] >= 0, axis=1), expected_locked)
+
+
+def test_simultaneous_damage_clears_dead_contacts_and_locks_before_communication():
+    """Mutual kills resolve simultaneously, then surviving teammates see no dead hostile."""
+    env = make_env(
+        n_agents=3,
+        per_agent_team=jnp.array([0, 1, 0]),
+        cone_depth=6.0,
+        cone_horizontal_angle=jnp.deg2rad(20.0),
+        damage_cone_depth=6.0,
+        damage_cone_horizontal_angle=jnp.deg2rad(20.0),
+        min_tracking_time=0.0,
+        max_tracking_time=1.0,
+        damage_per_second=200.0,
+        healing_per_second=0.0,
+        collision_range=0.01,
+        communication_range=10.0,
+    )
+    state = make_state(
+        env,
+        x=[5.0, 7.0, 5.0],
+        y=[5.0, 5.0, 7.0],
+        z=[5.0, 5.0, 5.0],
+        heading=[0.0, jnp.pi, 0.0],
+    )
+    obs, next_state, _, dones, _ = jax.jit(env.step)(
+        state, jnp.zeros((3, 3)), jax.random.PRNGKey(0)
+    )
+    agents = next_state[0]
+    np.testing.assert_array_equal(dones, [True, True, False])
+    assert not bool(jnp.any(agents["contact_valid"]))
+    assert bool(jnp.all(agents["contact_ids"] == -1))
+    assert bool(jnp.all(agents["tracked_ids"] == -1))
+    assert bool(jnp.all(agents["tracked"] == 0.0))
+    rows = agent_feature_rows(env, obs[2])
+    assert not bool(jnp.any((rows[:, 0] > 0) & (rows[:, 1] == 0)))
 
 
 def _visible_to_agent0(env, state):

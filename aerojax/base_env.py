@@ -329,8 +329,8 @@ class AeroJAXBase(ABC):
         self.angle_of_attack_max = jnp.deg2rad(25.0)  # rad - maximum AoA
         self.angle_of_attack_min = jnp.deg2rad(-12.0)  # rad - minimum AoA
 
-        # Neutral trim angle of attack for stable level flight initialization.
-        # Slightly positive (nose-up) for natural equilibrium. Policies learn their own trim.
+        # Initial nose-up angle of attack. This is an initial attitude offset, not
+        # a level-flight equilibrium under neutral raw controls.
         self.aoa_trim = jnp.deg2rad(2.0)  # rad
         # Derived pitch angle limits: sum of flight path angle and AoA, avoiding gimbal lock
         self.pitch_angle_max = jnp.minimum(
@@ -350,7 +350,7 @@ class AeroJAXBase(ABC):
 
         # Arcade attitude + decoupled velocity parameters (learnable, future-proof).
         # Actions are interpreted as: aileron -> roll rate, elevator -> angle_of_attack rate
-        # (Option 2), throttle -> target speed. Orientation can change faster than velocity
+        # throttle -> thrust fraction. Orientation can change faster than velocity
         # direction, enabling "pointing" maneuvers (nose/attitude decoupled from flight path).
         self.roll_cmd_max = jnp.deg2rad(80.0)  # rad - max commanded bank angle
         self.pitch_cmd_max = jnp.deg2rad(40.0)  # rad - max commanded pitch angle (nose)
@@ -613,15 +613,15 @@ class AeroJAXBase(ABC):
         # Use a safety factor (0.90) to keep within comfortable flight path angle limits
         v_safe = jnp.maximum(v, 150.0)  # Minimum speed for flight path angle calculation
         flight_path_angle_limit = 0.90 * self.flight_path_angle_max  # rad - conservative limit
-        max_achievable_climb_kms = (v_safe * jnp.tan(flight_path_angle_limit)) / 1000.0
+        max_achievable_climb_kms = (v_safe * jnp.sin(flight_path_angle_limit)) / 1000.0
         climb_rate_desired_kms = jnp.clip(
             climb_rate_desired_kms, -max_achievable_climb_kms, +max_achievable_climb_kms
         )
 
         # Stage 2 maps climb rate to desired flight-path angle.
-        # γ = arctan(w / V_horizontal), approximated by arctan(w / V).
+        # v_safe is total airspeed, so w = V sin(γ), not V tan(γ).
         climb_rate_desired_ms = 1000.0 * climb_rate_desired_kms  # Convert km/s → m/s
-        flight_path_angle_desired = jnp.arctan2(climb_rate_desired_ms, v_safe)
+        flight_path_angle_desired = jnp.arcsin(jnp.clip(climb_rate_desired_ms / v_safe, -1.0, 1.0))
 
         # Apply a first-order lag filter for smooth transitions.
         # Using exponential blend: α = 1 - exp(-dt/τ) for proper time-constant behavior
@@ -672,8 +672,10 @@ class AeroJAXBase(ABC):
         # Total load factor is the Pythagorean combination of vertical/lateral components.
         load_factor = jnp.clip(jnp.sqrt(accel_z_component**2 + accel_y_component**2), 0.1, 12.0)
 
-        # Bank angle comes from lateral versus vertical acceleration.
-        roll_angle = jnp.arctan2(accel_y_component, accel_z_component)
+        # Match the learned model's bank convention: positive heading rate has
+        # negative roll. The setpoint trajectory is unchanged; sensors and display
+        # controls consume this reported attitude in the shared body frame.
+        roll_angle = jnp.arctan2(-accel_y_component, accel_z_component)
 
         aoa_gain = jnp.asarray(0.08)  # rad per g - empirical gain
         angle_of_attack_next = jnp.clip(

@@ -107,6 +107,10 @@ class AeroJAXBVR(AeroJAXBase):
         # End as a draw once every surviving aircraft has exhausted its missiles and
         # no missile remains in flight.
         self.end_on_missiles_exhausted = bool(end_on_missiles_exhausted)
+        # Retain compatible constructor values, but fire is now a category index;
+        # thresholds that invert/suppress binary categories are invalid.
+        if not 0.0 <= missile_fire_threshold < 1.0:
+            raise ValueError("missile_fire_threshold must separate fire categories 0 and 1")
         self.missile_fire_threshold = missile_fire_threshold
         self.missile_launch_cooldown = max(float(missile_launch_cooldown), 0.0)
         self.missile_launch_cooldown_steps = max(
@@ -407,7 +411,7 @@ class AeroJAXBVR(AeroJAXBase):
         deterministic slot policy avoids dynamic queues and keeps ammo accounting
         transparent for tests and batched training.
         """
-        fire = actions[:, self.action_spec.slot("fire")] > self.missile_fire_threshold
+        fire = self.action_spec.categories(actions, "fire")[:, 0] == 1
         spent_by_owner = self._spent_by_owner(bvr_state)
         valid_fire = fire & self._can_launch(
             agent_states,
