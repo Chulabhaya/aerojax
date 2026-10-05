@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from aerojax.policies import WVRHeuristicPolicy
 from tests.helpers import agent_feature_rows, make_env, make_state, wvr_track_quality
 
 
@@ -78,7 +79,6 @@ def _visible_to_agent0(env, state):
 
 
 def test_view_cone_horizontal_boundary_uses_inclusive_half_angle():
-    """Verify horizontal WVR cone boundaries are inclusive at the half angle."""
     half_angle = jnp.deg2rad(20.0)
     eps = jnp.deg2rad(0.25)
     env = make_env(
@@ -111,7 +111,6 @@ def test_view_cone_horizontal_boundary_uses_inclusive_half_angle():
 
 
 def test_view_cone_vertical_boundary_uses_inclusive_half_angle():
-    """Verify vertical WVR cone boundaries are inclusive at the half angle."""
     half_angle = jnp.deg2rad(15.0)
     eps = jnp.deg2rad(0.25)
     env = make_env(
@@ -144,7 +143,6 @@ def test_view_cone_vertical_boundary_uses_inclusive_half_angle():
 
 
 def test_damage_cone_boundary_controls_lock_even_when_view_cone_is_wider():
-    """Verify the damage cone controls lock when the visual cone is wider."""
     half_angle = jnp.deg2rad(10.0)
     eps = jnp.deg2rad(0.25)
     env = make_env(
@@ -190,7 +188,6 @@ def test_damage_cone_boundary_controls_lock_even_when_view_cone_is_wider():
 
 
 def test_roll_rotates_sensor_frame_for_vertical_cone_geometry():
-    """Verify roll rotates the vertical sensor frame consistently."""
     env = make_env(
         cone_depth=6.0,
         cone_horizontal_angle=jnp.deg2rad(30.0),
@@ -224,7 +221,6 @@ def test_roll_rotates_sensor_frame_for_vertical_cone_geometry():
 
 
 def test_detection_and_damage_are_global_yaw_rotation_invariant():
-    """Verify detection and damage are invariant to global yaw rotation."""
     env = make_env(
         cone_depth=6.0,
         cone_horizontal_angle=jnp.deg2rad(70.0),
@@ -268,7 +264,6 @@ def test_detection_and_damage_are_global_yaw_rotation_invariant():
 
 
 def test_damage_tracking_has_min_time_reset_and_max_saturation():
-    """Verify WVR tracking respects min-time, reset, and saturation behavior."""
     env = make_env(
         cone_depth=6.0,
         cone_horizontal_angle=jnp.deg2rad(90.0),
@@ -327,8 +322,8 @@ def test_damage_tracking_has_min_time_reset_and_max_saturation():
     )
 
 
-def test_observation_body_frame_forward_right_up_and_sort_order():
-    """Verify WVR observation rows use body-frame axes and stable sort order."""
+@pytest.mark.parametrize("roll", [0.0, jnp.pi / 2.0])
+def test_observation_body_frame_forward_left_up_and_policy_decode(roll):
     env = make_env(
         n_agents=4,
         per_agent_team=jnp.array([0, 1, 1, 1], dtype=jnp.int32),
@@ -344,6 +339,7 @@ def test_observation_body_frame_forward_right_up_and_sort_order():
         speed=[300.0, 310.0, 320.0, 330.0],
     )
     agent_state, map_state = state
+    agent_state = {**agent_state, "roll": agent_state["roll"].at[0].set(roll)}
     contact_ids = agent_state["contact_ids"].at[0, :3].set(jnp.array([1, 2, 3]))
     contact_valid = agent_state["contact_valid"].at[0, :3].set(True)
     state = (
@@ -362,12 +358,23 @@ def test_observation_body_frame_forward_right_up_and_sort_order():
     )
     # Sorted by distance after ego: +x (2 km), +y (3 km), +z (4 km).
     assert rows[1, 2] > 0.0 and abs(float(rows[1, 3])) < 1e-6 and abs(float(rows[1, 4])) < 1e-6
-    assert abs(float(rows[2, 2])) < 1e-6 and rows[2, 3] > 0.0 and abs(float(rows[2, 4])) < 1e-6
-    assert abs(float(rows[3, 2])) < 1e-6 and abs(float(rows[3, 3])) < 1e-6 and rows[3, 4] > 0.0
+    np.testing.assert_allclose(
+        rows[2, 2:5] * jnp.asarray(env.limits),
+        [0.0, 3.0 * jnp.cos(roll), -3.0 * jnp.sin(roll)],
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        rows[3, 2:5] * jnp.asarray(env.limits),
+        [0.0, 4.0 * jnp.sin(roll), 4.0 * jnp.cos(roll)],
+        atol=1e-6,
+    )
+    decoded = WVRHeuristicPolicy(env, team_id=0)._decode_observation(obs0[None, :])
+    np.testing.assert_allclose(decoded.world_dx[0], [2.0, 0.0, 0.0], atol=2e-6)
+    np.testing.assert_allclose(decoded.world_dy[0], [0.0, 3.0, 0.0], atol=2e-6)
+    np.testing.assert_allclose(decoded.world_dz[0], [0.0, 0.0, 4.0], atol=2e-6)
 
 
 def test_collision_cylinder_edges_require_xy_and_altitude_overlap():
-    """Verify collision cylinders require both XY and altitude overlap."""
     env = make_env(
         collision_range=1.0,
         collision_altitude=0.5,

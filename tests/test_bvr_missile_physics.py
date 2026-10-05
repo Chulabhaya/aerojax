@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from tests.bvr_helpers import make_bvr_env, make_bvr_state
 
@@ -17,8 +18,8 @@ def _speed(state, idx: int) -> jnp.ndarray:
     )
 
 
-def test_motor_burn_accelerates_missile_and_depletes_fuel():
-    """Verify motor burn accelerates the missile and consumes fuel."""
+@pytest.mark.parametrize("fuel", [0.0, 0.025, 1.0])
+def test_motor_burn_accelerates_missile_and_depletes_fuel(fuel):
     env = make_bvr_env(
         missile_motor_accel=100.0,
         missile_guidance_gain=0.0,
@@ -36,47 +37,21 @@ def test_motor_burn_accelerates_missile_and_depletes_fuel():
         "missile_alive": bvr_state["missile_alive"].at[0].set(True),
         "missile_spent": bvr_state["missile_spent"].at[0].set(True),
         "missile_target": bvr_state["missile_target"].at[0].set(1),
-        "missile_fuel": bvr_state["missile_fuel"].at[0].set(1.0),
+        "missile_fuel": bvr_state["missile_fuel"].at[0].set(fuel),
     }
 
     stepped_state, _, _ = env._step_missiles(bvr_state, agent_state)
 
-    assert _speed(stepped_state, 0) > _speed(bvr_state, 0)
     np.testing.assert_allclose(
-        float(stepped_state["missile_fuel"][0]), 1.0 - env.time_delta, atol=1e-6
+        stepped_state["missile_vx"][0], 500.0 + 100.0 * min(fuel, env.time_delta), atol=1e-5
     )
-
-
-def test_coast_phase_has_no_motor_acceleration():
-    """Verify coast phase removes motor thrust while gravity still acts."""
-    env = make_bvr_env(
-        missile_motor_accel=100.0,
-        missile_guidance_gain=0.0,
-        missile_drag_k=0.0,
-        missile_max_speed=2000.0,
+    np.testing.assert_allclose(stepped_state["missile_vz"][0], -env.g * env.time_delta, atol=1e-6)
+    np.testing.assert_allclose(
+        float(stepped_state["missile_fuel"][0]), max(fuel - env.time_delta, 0.0), atol=1e-6
     )
-    state = make_bvr_state(env, x=[10.0, 90.0], y=[10.0, 10.0], z=[10.0, 10.0])
-    agent_state, _, bvr_state = state
-    bvr_state = {
-        **bvr_state,
-        "missile_x": bvr_state["missile_x"].at[0].set(10.0),
-        "missile_y": bvr_state["missile_y"].at[0].set(10.0),
-        "missile_z": bvr_state["missile_z"].at[0].set(10.0),
-        "missile_vx": bvr_state["missile_vx"].at[0].set(500.0),
-        "missile_alive": bvr_state["missile_alive"].at[0].set(True),
-        "missile_spent": bvr_state["missile_spent"].at[0].set(True),
-        "missile_target": bvr_state["missile_target"].at[0].set(1),
-        "missile_fuel": bvr_state["missile_fuel"].at[0].set(0.0),
-    }
-
-    stepped_state, _, _ = env._step_missiles(bvr_state, agent_state)
-
-    np.testing.assert_allclose(float(stepped_state["missile_vx"][0]), 500.0, atol=1e-5)
-    assert stepped_state["missile_vz"][0] < 0.0  # Gravity still bends coast trajectory down.
 
 
 def test_missile_speed_cap_is_enforced():
-    """Verify missile velocity is clipped by the configured speed cap."""
     env = make_bvr_env(
         missile_motor_accel=500.0,
         missile_guidance_gain=0.0,
@@ -103,7 +78,6 @@ def test_missile_speed_cap_is_enforced():
 
 
 def test_guidance_turn_acceleration_is_capped():
-    """Verify pursuit guidance respects the lateral acceleration cap."""
     env = make_bvr_env(
         missile_motor_accel=0.0,
         missile_guidance_gain=100.0,
@@ -135,10 +109,11 @@ def test_guidance_turn_acceleration_is_capped():
 
     assert lateral_delta_v <= env.missile_max_lateral_accel * env.time_delta + 1e-4
     assert stepped_state["missile_vy"][0] > 0.0
+    # Steering is perpendicular to initial velocity; it must not add axial thrust.
+    np.testing.assert_allclose(stepped_state["missile_vx"][0], 800.0, atol=1e-5)
 
 
 def test_lofted_high_altitude_shot_flies_farther_in_controlled_coast():
-    """Verify lofted high-altitude shots retain more range in a controlled coast."""
     env = make_bvr_env(
         missile_motor_accel=0.0,
         missile_guidance_gain=0.0,

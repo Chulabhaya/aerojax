@@ -103,6 +103,8 @@ class AeroJAXBVR(AeroJAXBase):
         self.radar_track_retention_bonus = float(radar_track_retention_bonus)
 
         self.missiles_per_agent = int(missiles_per_agent)
+        if self.missiles_per_agent < 1:
+            raise ValueError("missiles_per_agent must be positive")
         self.n_missiles = self.n_agents * self.missiles_per_agent
         # End as a draw once every surviving aircraft has exhausted its missiles and
         # no missile remains in flight.
@@ -133,7 +135,9 @@ class AeroJAXBVR(AeroJAXBase):
         self.missile_ceiling_z = jnp.maximum(float(missile_ceiling_z), float(self.limits[2]))
         self.reward_missile_fire = reward_missile_fire
         self.reward_missile_miss = reward_missile_miss
-        self.max_inbound_missiles_in_obs = min(max_inbound_missiles_in_obs, self.n_missiles)
+        self.max_inbound_missiles_in_obs = min(
+            max(int(max_inbound_missiles_in_obs), 0), self.n_missiles
+        )
 
         # Precompute fixed missile ownership metadata once; launch/step only uses masks.
         self._missile_indices = jnp.arange(self.n_missiles, dtype=jnp.int32)
@@ -529,11 +533,15 @@ class AeroJAXBVR(AeroJAXBase):
         pn_accel = (
             self.missile_guidance_gain * closing_speed[..., None] * jnp.cross(los_rate, missile_hat)
         )
+        acquisition_direction = jnp.stack([dir_x, dir_y, dir_z], axis=-1)
         acquisition_accel = (
             0.05
             * self.missile_guidance_gain
             * speed[..., None]
-            * (jnp.stack([dir_x, dir_y, dir_z], axis=-1) - missile_hat)
+            * (
+                acquisition_direction
+                - jnp.sum(acquisition_direction * missile_hat, axis=-1)[..., None] * missile_hat
+            )
         )
         guide = pn_accel + acquisition_accel
         guide_norm = jnp.linalg.norm(guide, axis=-1) + 1e-8
@@ -542,7 +550,7 @@ class AeroJAXBVR(AeroJAXBase):
         guide_x, guide_y, guide_z = guide[:, 0], guide[:, 1], guide[:, 2]
 
         # Motor burn adds thrust along current velocity; after burnout the missile coasts.
-        burning = (bvr_state["missile_fuel"] > 0).astype(jnp.float32)
+        burning = jnp.clip(bvr_state["missile_fuel"] / jnp.maximum(self.time_delta, 1e-6), 0.0, 1.0)
         thrust_x = burning * self.missile_motor_accel * vel_x
         thrust_y = burning * self.missile_motor_accel * vel_y
         thrust_z = burning * self.missile_motor_accel * vel_z
@@ -640,13 +648,10 @@ class AeroJAXBVR(AeroJAXBase):
         obs = self._build_observations(state)
         return obs, state
 
-    def step(self, states: tuple[dict, dict, dict], actions: jax.Array | int, key: jax.Array):
-        """Advance aircraft, radar tracks, missile lifecycle, rewards, and observations."""
-        actions = self.action_spec.sanitize(actions)
-        flight_actions = actions[:, self.action_spec.slots("flight_controls")]
-        agent_states, map_state, bvr_state = states
-        alive_pre = agent_states["alive"]
-
+    def _advance_combat(
+        self, agent_states: dict, map_state: dict, bvr_state: dict, actions: jax.Array
+    ) -> tuple[dict, dict, dict]:
+        """Shared BVR/CTF transition: launch, move, resolve deaths, refresh sensors."""
         # Target and fire decisions use the cached tactical picture that produced
         # the current observation. Aircraft and missiles move only after launch.
         target_for_agent, target_valid, _ = self._select_action_targets(
@@ -658,15 +663,12 @@ class AeroJAXBVR(AeroJAXBase):
 
         # Step aircraft first, then resolve terrain/collision deaths before missiles.
         agent_states_before_motion = agent_states
+        flight_actions = actions[:, self.action_spec.slots("flight_controls")]
         agent_states = self._step_agent_models(agent_states, flight_actions)
-        num_agents = agent_states["x"].shape[0]
         x = agent_states["x"]
         y = agent_states["y"]
         z = agent_states["z"]
         alive = agent_states["alive"]
-        teams = self._per_agent_team
-        alive_team0_pre = jnp.sum(alive_pre * (teams == 0))
-        alive_team1_pre = jnp.sum(alive_pre * (teams == 1))
 
         out_of_bounds = (
             (x < 0)
@@ -711,14 +713,37 @@ class AeroJAXBVR(AeroJAXBase):
         }
         alive = alive * (1 - hit_by_missile.astype(jnp.float32))
         health = jnp.where(hit_by_missile, 0.0, agent_states["health"]) * alive
+        agent_states = {**agent_states, "alive": alive, "health": health}
+        bvr_state = self._update_radar_track_file(agent_states, bvr_state)
+        bvr_state = self._update_fused_contacts(agent_states, bvr_state)
+        return (
+            agent_states,
+            bvr_state,
+            {
+                "launches": launch_count_by_agent,
+                "misses": miss_by_owner,
+                "out_of_bounds": out_of_bounds,
+                "collided": collided,
+                "hit_box": hit_box,
+            },
+        )
+
+    def step(self, states: tuple[dict, dict, dict], actions: jax.Array | int, key: jax.Array):
+        """Advance aircraft, radar tracks, missile lifecycle, rewards, and observations."""
+        actions = self.action_spec.sanitize(actions)
+        agent_states, map_state, bvr_state = states
+        alive_pre = agent_states["alive"]
+        teams = self._per_agent_team
+        alive_team0_pre = jnp.sum(alive_pre * (teams == 0))
+        alive_team1_pre = jnp.sum(alive_pre * (teams == 1))
+        agent_states, bvr_state, events = self._advance_combat(
+            agent_states, map_state, bvr_state, actions
+        )
+        alive = agent_states["alive"]
+        num_agents = self.n_agents
         alive_team0 = jnp.sum(alive * (teams == 0))
         alive_team1 = jnp.sum(alive * (teams == 1))
 
-        # Update the finite track file and cache the fused tactical picture after
-        # all deaths so the next observation and next action use the same contacts.
-        sensing_state = {**agent_states, "alive": alive}
-        bvr_state = self._update_radar_track_file(sensing_state, bvr_state)
-        bvr_state = self._update_fused_contacts(sensing_state, bvr_state)
         map_state = {
             "map_idx": map_state["map_idx"],
             "aux_rewards_factor": map_state["aux_rewards_factor"],
@@ -751,10 +776,10 @@ class AeroJAXBVR(AeroJAXBase):
 
         if self.reward_collision_agent > 0:
             team0_collisions = self._team_sum(
-                collided.astype(jnp.float32), 0
+                events["collided"].astype(jnp.float32), 0
             ) * self._team_event_scale(0)
             team1_collisions = self._team_sum(
-                collided.astype(jnp.float32), 1
+                events["collided"].astype(jnp.float32), 1
             ) * self._team_event_scale(1)
             auxiliary_reward = (
                 auxiliary_reward
@@ -763,7 +788,7 @@ class AeroJAXBVR(AeroJAXBase):
             )
 
         if self.reward_collision_obstacle > 0:
-            obstacle_events = (out_of_bounds + hit_box) * alive_pre
+            obstacle_events = (events["out_of_bounds"] + events["hit_box"]) * alive_pre
             team0_obstacles = self._team_sum(obstacle_events, 0) * self._team_event_scale(0)
             team1_obstacles = self._team_sum(obstacle_events, 1) * self._team_event_scale(1)
             auxiliary_reward = (
@@ -784,8 +809,8 @@ class AeroJAXBVR(AeroJAXBase):
             )
 
         if self.reward_missile_fire > 0:
-            team0_launches = self._team_sum(launch_count_by_agent, 0) * self._team_event_scale(0)
-            team1_launches = self._team_sum(launch_count_by_agent, 1) * self._team_event_scale(1)
+            team0_launches = self._team_sum(events["launches"], 0) * self._team_event_scale(0)
+            team1_launches = self._team_sum(events["launches"], 1) * self._team_event_scale(1)
             auxiliary_reward = (
                 auxiliary_reward
                 - self.reward_missile_fire
@@ -793,8 +818,8 @@ class AeroJAXBVR(AeroJAXBase):
             )
 
         if self.reward_missile_miss > 0:
-            team0_misses = self._team_sum(miss_by_owner, 0) * self._team_event_scale(0)
-            team1_misses = self._team_sum(miss_by_owner, 1) * self._team_event_scale(1)
+            team0_misses = self._team_sum(events["misses"], 0) * self._team_event_scale(0)
+            team1_misses = self._team_sum(events["misses"], 1) * self._team_event_scale(1)
             auxiliary_reward = (
                 auxiliary_reward
                 - self.reward_missile_miss
@@ -820,34 +845,6 @@ class AeroJAXBVR(AeroJAXBase):
         terminal_reward = self._share_team_scalars(team0_terminal, -team0_terminal, alive_pre)
         reward = map_state["aux_rewards_factor"] * auxiliary_reward + terminal_reward
 
-        agent_states = {
-            **agent_states,
-            "x": x,
-            "y": y,
-            "z": z,
-            "v": agent_states["v"],
-            "vx": agent_states["vx"],
-            "vy": agent_states["vy"],
-            "vz": agent_states["vz"],
-            "heading": agent_states["heading"],
-            "roll": agent_states["roll"],
-            "pitch": agent_states["pitch"],
-            "flight_path_angle": agent_states["flight_path_angle"],
-            "angle_of_attack": agent_states["angle_of_attack"],
-            "health": health,
-            "alive": alive,
-            "type": agent_states["type"],
-            # WVR-only sensor leaves stay empty in BVR; radar state lives exclusively
-            # in ``bvr_state`` so alternate radar capacities cannot change this pytree.
-            "tracked_ids": agent_states["tracked_ids"],
-            "tracked": agent_states["tracked"],
-            "contact_ids": agent_states["contact_ids"],
-            "contact_valid": agent_states["contact_valid"],
-            "ail_cmd": agent_states["ail_cmd"],
-            "ele_cmd": agent_states["ele_cmd"],
-            "thr_cmd": agent_states["thr_cmd"],
-            "n": agent_states["n"],
-        }
         next_states = (agent_states, map_state, bvr_state)
         obs = self._build_observations(next_states)
         dones = (1 - alive).astype(jnp.bool_)
@@ -943,27 +940,12 @@ class AeroJAXBVR(AeroJAXBase):
     def _inbound_missile_file(
         self, agent_states: dict, bvr_state: dict
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Find each aircraft's nearest inbound missiles with segmented reductions.
+        """Keep each aircraft's nearest inbound missiles, breaking ties by slot ID.
 
-        Each missile already has exactly one assigned target, so scanning missile slots
-        sequentially is unnecessary. For each retained observation slot, reduce all
-        candidate missiles by target to find the nearest range, then the lowest missile
-        ID as the deterministic equal-range tie break. ``k`` is a small static
-        observation capacity (four by default), so this loop is unrolled by JAX while
-        work over the population-sized missile array remains parallel.
-
-        Scaling caveat: the two segmented reductions per slot are serially dependent
-        through ``remaining``, so cost grows as ``O(k * n_missiles)`` and the unrolled
-        chain cannot overlap. Measured on 128v128 BVR this is 0.011 s at ``k = 4``,
-        0.037 s at ``k = 16`` and 0.075 s at ``k = 32``. If
-        ``max_inbound_missiles_in_obs`` ever needs to grow past roughly eight, replace
-        the loop with a single ``jnp.lexsort((range_sq, targets))`` plus a
-        ``searchsorted`` for each target's segment start, then slice ``k`` entries per
-        segment: one sort of a length ``n_missiles`` vector is essentially independent
-        of ``k`` (0.018 s at ``k = 4``, 0.022 s at ``k = 32``) and yields identical
-        results because sorting by range with a stable ID order reproduces the same tie
-        break. The sort loses at small ``k`` only because it pays for the full ordering
-        up front, so keep the reductions while ``k`` stays small.
+        Each missile has one target. Segment reductions find the nearest range and
+        then its lowest slot ID; removing that slot repeats the process for the
+        small observation capacity. Work is O(capacity * missile_count), with no
+        aircraft-by-missile matrix.
         """
         k = self.max_inbound_missiles_in_obs
         if k <= 0:
@@ -1096,10 +1078,14 @@ class AeroJAXBVR(AeroJAXBase):
             ],
             axis=2,
         ).reshape(self.n_agents, -1)
-        nearest_inbound = jnp.where(
-            jnp.any(inbound_valid, axis=1),
-            missile_range[:, 0] / jnp.maximum(self.radar_range, 1e-6),
-            1.0,
+        nearest_inbound = (
+            jnp.where(
+                jnp.any(inbound_valid, axis=1),
+                missile_range[:, 0] / jnp.maximum(self.radar_range, 1e-6),
+                1.0,
+            )
+            if self.max_inbound_missiles_in_obs > 0
+            else jnp.ones((self.n_agents,), dtype=jnp.float32)
         )
         bvr_ego_obs = jnp.stack(
             [

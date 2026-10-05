@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 
-from aerojax.locality import stable_smallest_k_indices
+from aerojax.locality import aircraft_body_basis, stable_smallest_k_indices
 from aerojax.policies.base import AircraftControlMode
 
 
@@ -33,7 +33,7 @@ class _ObservationContext(NamedTuple):
     roll: jax.Array
     alive: jax.Array
     forward: jax.Array
-    right: jax.Array
+    left: jax.Array
     up: jax.Array
     world_dx: jax.Array
     world_dy: jax.Array
@@ -91,31 +91,11 @@ class _ReferenceHeuristic:
         roll = roll_norm * (env.roll_max - env.roll_min) + env.roll_min
         return ego_x, ego_y, ego_z, heading, speed, fpa, pitch, roll, alive
 
-    @staticmethod
-    def _basis_from_attitude(
-        heading: jax.Array, pitch: jax.Array, roll: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Return body-frame basis vectors in world coordinates."""
-        cp, sp = jnp.cos(pitch), jnp.sin(pitch)
-        ch, sh = jnp.cos(heading), jnp.sin(heading)
-        cr, sr = jnp.cos(roll), jnp.sin(roll)
-
-        forward = jnp.stack([cp * ch, cp * sh, sp], axis=1)
-        world_up = jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32)
-        right0 = jnp.cross(world_up, forward)
-        norm = jnp.linalg.norm(right0, axis=1, keepdims=True)
-        fallback = jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0], dtype=jnp.float32), forward.shape)
-        right0 = jnp.where(norm > 1e-6, right0 / jnp.maximum(norm, 1e-6), fallback)
-        up0 = jnp.cross(forward, right0)
-        right = cr[:, None] * right0 - sr[:, None] * up0
-        up = sr[:, None] * right0 + cr[:, None] * up0
-        return forward, right, up
-
     def _decode_observation(self, obs: jax.Array) -> _ObservationContext:
         """Decode ego state and bounded local contacts once for the policy hot path."""
         env = self.env
         ego_x, ego_y, ego_z, heading, speed, fpa, pitch, roll, alive = self._ego(obs)
-        forward, right, up = self._basis_from_attitude(heading, pitch, roll)
+        forward, left, up = aircraft_body_basis(heading, pitch, roll)
 
         starts = jnp.arange(1, env.max_agent_in_vec_obs) * self._row_width
         seen = obs[:, starts] > 0.5
@@ -124,9 +104,9 @@ class _ReferenceHeuristic:
         rel_y = obs[:, starts + 3] * env.limits[1]
         rel_z = obs[:, starts + 4] * env.limits[2]
 
-        world_dx = rel_x * forward[:, :1] + rel_y * right[:, :1] + rel_z * up[:, :1]
-        world_dy = rel_x * forward[:, 1:2] + rel_y * right[:, 1:2] + rel_z * up[:, 1:2]
-        world_dz = rel_x * forward[:, 2:3] + rel_y * right[:, 2:3] + rel_z * up[:, 2:3]
+        world_dx = rel_x * forward[:, :1] + rel_y * left[:, :1] + rel_z * up[:, :1]
+        world_dy = rel_x * forward[:, 1:2] + rel_y * left[:, 1:2] + rel_z * up[:, 1:2]
+        world_dz = rel_x * forward[:, 2:3] + rel_y * left[:, 2:3] + rel_z * up[:, 2:3]
         return _ObservationContext(
             ego_x,
             ego_y,
@@ -138,7 +118,7 @@ class _ReferenceHeuristic:
             roll,
             alive,
             forward,
-            right,
+            left,
             up,
             world_dx,
             world_dy,
@@ -474,9 +454,9 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
         bx = ctf[:, 2] * self.env.limits[0]
         by = ctf[:, 3] * self.env.limits[1]
         bz = ctf[:, 4] * self.env.limits[2]
-        dx = bx * context.forward[:, 0] + by * context.right[:, 0] + bz * context.up[:, 0]
-        dy = bx * context.forward[:, 1] + by * context.right[:, 1] + bz * context.up[:, 1]
-        dz = bx * context.forward[:, 2] + by * context.right[:, 2] + bz * context.up[:, 2]
+        dx = bx * context.forward[:, 0] + by * context.left[:, 0] + bz * context.up[:, 0]
+        dy = bx * context.forward[:, 1] + by * context.left[:, 1] + bz * context.up[:, 1]
+        dz = bx * context.forward[:, 2] + by * context.left[:, 2] + bz * context.up[:, 2]
         return context.ego_x + dx, context.ego_y + dy, context.ego_z + dz
 
     def _attacker(self, policy_state, observation, action_mask, step):

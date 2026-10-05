@@ -61,7 +61,7 @@ Each task family has its own observations, state schema, rewards, and terminal c
 
 - Each aircraft maintains radar-track information rather than receiving omniscient enemy state.
 - Radar tracks retain quality for reacquisition, while only fresh radar hits enter the current fused tactical picture, observations, and launch choices.
-- Missiles are explicit fixed-slot simulation objects with guidance, seeker, fuse, lifetime/energy, and hit/miss logic.
+- Missiles use fixed slots with proportional-navigation guidance, a swept proximity fuse, motor burn, drag, gravity, and hit/miss logic. Guidance follows the assigned target's true state; there is no separate seeker simulation.
 - The policy explicitly selects one of its four nearest visible fused hostile tracks, then chooses whether to fire; the environment rejects launches when the selected track is invalid, out of range, on cooldown, or ammunition is exhausted.
 - Missile launches have a physical per-aircraft cooldown (2.5 seconds by default), exposed through the fire action mask, so neither learned nor scripted policies can dump a magazine unrealistically.
 - BVR uses the same victory definition as WVR: eliminating the opposing team while retaining at least one survivor. Timeout or complete missile exhaustion may terminate an episode for efficiency, but if both teams still have survivors the result is a draw; partial success is represented by the attrition reward.
@@ -155,11 +155,17 @@ The default scale controls are:
 - `local_aircraft_capacity=8`: expose at most eight other aircraft per agent, plus ego.
 - `local_track_capacity=8`: keep a fixed-capacity WVR lock/contact memory per aircraft.
 - `interaction_tile_size=32`: scan physical targets in fixed-width blocks for exact interactions without materializing full `N x N` temporary geometry.
+
 - BVR uses fixed-capacity radar/fused-contact and inbound-missile files rather than population-sized track tensors.
 
 Tiling is an implementation-memory strategy, not a spatial approximation. Exact operations such as collision checks still scan every physical aircraft. Nearest-contact selection also scans the full world, but continuously retains only the best fixed number of contacts. Consequently, temporary interaction memory scales approximately as `O(N * tile_size)` rather than `O(N^2)`, while retained local information scales as `O(N * capacity)`.
 
 The local capacities determine information available to an agent; `interaction_tile_size` does **not** change environment semantics. Custom callers can use `max_agent_in_vec_obs` when they need an explicit total aircraft-row count (including ego); otherwise `local_aircraft_capacity` is the preferred scale control.
+
+Positions and ranges use kilometres, velocities use metres per second, angles use radians, and each step advances 0.1 seconds. Heading increases from world +x toward +y; pitch raises the nose and positive roll banks right. Contact coordinates use body forward/left/up axes. Ego position/heading, waypoint bounds, obstacle boxes, and inbound missile offsets/velocities use world coordinates.
+
+Learned flight actions command aileron, elevator, and throttle in `[-1, 1]`. Throttle sets thrust fraction; elevator changes pitch relative to flight path. Nose direction and velocity align with a lag, so neutral controls are not an automatic level-flight trim. Heuristic flight actions instead set heading, speed, and altitude; its bank/load metadata describe the commanded trajectory. Both are arcade models. BVR radar range is configured separately from WVR visual-range multipliers; sensors do not model obstacle occlusion.
+
 
 ---
 

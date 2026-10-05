@@ -10,64 +10,39 @@ from aerojax import AeroJAXWVR
 
 
 def dense_pairwise_agent_geometry(agent_states: dict) -> dict[str, jax.Array]:
-    """Independent dense geometry oracle used only by small-N regression tests."""
-    dx = agent_states["x"][:, None] - agent_states["x"][None, :]
-    dy = agent_states["y"][:, None] - agent_states["y"][None, :]
-    dz = agent_states["z"][:, None] - agent_states["z"][None, :]
-    dist_sq = dx * dx + dy * dy + dz * dz
-
-    cos_pitch = jnp.cos(agent_states["pitch"])
-    sin_pitch = jnp.sin(agent_states["pitch"])
-    cos_heading = jnp.cos(agent_states["heading"])
-    sin_heading = jnp.sin(agent_states["heading"])
-    forward_x = cos_pitch * cos_heading
-    forward_y = cos_pitch * sin_heading
-    forward_z = sin_pitch
-
-    right_norm = jnp.sqrt(forward_x * forward_x + forward_y * forward_y)
-    right_x_raw = -forward_y / jnp.maximum(right_norm, 1e-6)
-    right_y_raw = forward_x / jnp.maximum(right_norm, 1e-6)
-    right_x = jnp.where(right_norm > 1e-6, right_x_raw, 1.0)
-    right_y = jnp.where(right_norm > 1e-6, right_y_raw, 0.0)
-    right_z = jnp.zeros_like(right_x)
-
-    up_x = -forward_z * right_y
-    up_y = forward_z * right_x
-    up_z = forward_x * right_y - forward_y * right_x
-
-    roll = agent_states["roll"]
-    cos_roll = jnp.cos(roll)
-    sin_roll = jnp.sin(roll)
-    body_right_x = cos_roll * right_x - sin_roll * up_x
-    body_right_y = cos_roll * right_y - sin_roll * up_y
-    body_right_z = cos_roll * right_z - sin_roll * up_z
-    body_up_x = sin_roll * right_x + cos_roll * up_x
-    body_up_y = sin_roll * right_y + cos_roll * up_y
-    body_up_z = sin_roll * right_z + cos_roll * up_z
-
-    los_forward = dx * forward_x[None, :] + dy * forward_y[None, :] + dz * forward_z[None, :]
-    los_right = dx * body_right_x[None, :] + dy * body_right_y[None, :] + dz * body_right_z[None, :]
-    los_up = dx * body_up_x[None, :] + dy * body_up_y[None, :] + dz * body_up_z[None, :]
-    yaw_error = jnp.arctan2(los_right, los_forward)
-    pitch_error = jnp.arctan2(
-        los_up,
-        jnp.maximum(jnp.sqrt(jnp.maximum(0.0, los_forward**2 + los_right**2)), 1e-6),
-    )
+    """Small-N oracle using independent NumPy Euler rotation matrices."""
+    xyz = np.stack([np.asarray(agent_states[k]) for k in ("x", "y", "z")], axis=-1)
+    delta = xyz[:, None, :] - xyz[None, :, :]
+    rotations = []
+    for h, p, r in zip(
+        *(np.asarray(agent_states[k]) for k in ("heading", "pitch", "roll")), strict=True
+    ):
+        ch, sh, cp, sp, cr, sr = np.cos(h), np.sin(h), np.cos(p), np.sin(p), np.cos(r), np.sin(r)
+        yaw = np.array([[ch, -sh, 0], [sh, ch, 0], [0, 0, 1]])
+        pitch = np.array([[cp, 0, -sp], [0, 1, 0], [sp, 0, cp]])
+        bank = np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+        rotations.append(yaw @ pitch @ bank)
+    body = np.einsum("toi,oij->toj", delta, np.stack(rotations))
+    dist_sq = np.sum(delta**2, axis=-1)
+    bx, by, bz = (body[..., i] for i in range(3))
     return {
-        "dx": dx,
-        "dy": dy,
-        "dz": dz,
-        "dist_sq": dist_sq,
-        "distance": jnp.sqrt(jnp.maximum(dist_sq, 0.0)),
-        "body_x": los_forward,
-        "body_y": los_right,
-        "body_z": los_up,
-        "yaw_error": yaw_error,
-        "pitch_error": pitch_error,
+        name: jnp.asarray(value, dtype=jnp.float32)
+        for name, value in {
+            "dx": delta[..., 0],
+            "dy": delta[..., 1],
+            "dz": delta[..., 2],
+            "dist_sq": dist_sq,
+            "distance": np.sqrt(dist_sq),
+            "body_x": bx,
+            "body_y": by,
+            "body_z": bz,
+            "yaw_error": np.arctan2(by, bx),
+            "pitch_error": np.arctan2(bz, np.maximum(np.hypot(bx, by), 1e-6)),
+        }.items()
     }
 
 
-def make_env(**kwargs) -> AeroJAXWVR:
+def make_env(env_cls=AeroJAXWVR, **kwargs):
     """Create a small deterministic environment with test-friendly defaults."""
     defaults = dict(
         n_agents=2,
@@ -86,7 +61,7 @@ def make_env(**kwargs) -> AeroJAXWVR:
         divide_reward_by_team_size=False,
     )
     defaults.update(kwargs)
-    return AeroJAXWVR(**defaults)
+    return env_cls(**defaults)
 
 
 def _dense_wvr_tracks_to_file(env: AeroJAXWVR, tracked) -> tuple[jax.Array, jax.Array]:

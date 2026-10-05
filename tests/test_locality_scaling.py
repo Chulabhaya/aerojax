@@ -9,6 +9,7 @@ import pytest
 
 from aerojax import make_scenario
 from aerojax.locality import (
+    aircraft_body_basis,
     compose_local_slots,
     merge_nearest,
     merge_nearest_disjoint,
@@ -23,6 +24,21 @@ from tests.bvr_helpers import (
     make_bvr_state,
 )
 from tests.helpers import dense_pairwise_agent_geometry, make_env, make_state
+
+
+def test_body_basis_cardinal_axes_bank_sign_and_vertical_pitch():
+    heading = jnp.array([0.0, 0.0, jnp.pi / 2.0, 0.0])
+    pitch = jnp.array([0.0, 0.0, 0.0, jnp.pi / 2.0])
+    roll = jnp.array([0.0, jnp.pi / 2.0, 0.0, 0.0])
+    forward, left, up = aircraft_body_basis(heading, pitch, roll)
+    np.testing.assert_allclose(forward, [[1, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], atol=1e-6)
+    np.testing.assert_allclose(left, [[0, 1, 0], [0, 0, 1], [-1, 0, 0], [0, 1, 0]], atol=1e-6)
+    np.testing.assert_allclose(up, [[0, 0, 1], [0, -1, 0], [0, 0, 1], [-1, 0, 0]], atol=1e-6)
+    axes = jnp.stack([forward, left, up], axis=-1)
+    np.testing.assert_allclose(
+        jnp.swapaxes(axes, -1, -2) @ axes, jnp.broadcast_to(jnp.eye(3), (4, 3, 3)), atol=1e-6
+    )
+    np.testing.assert_allclose(jnp.linalg.det(axes), 1.0, atol=1e-6)
 
 
 def _teams(n: int) -> jax.Array:

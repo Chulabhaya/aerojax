@@ -39,7 +39,7 @@ class AeroJAXWVR(AeroJAXBase):
         if self.use_stochastic_comm:
             obs_keys = jax.random.split(key, self.n_agents)
         else:
-            obs_keys = jnp.broadcast_to(key, (self.n_agents, 2))
+            obs_keys = jnp.broadcast_to(key, (self.n_agents,) + key.shape)
         obs = self._build_local_observations(state, obs_keys)
         return obs, state
 
@@ -333,7 +333,7 @@ class AeroJAXWVR(AeroJAXBase):
         if self.use_stochastic_comm:
             obs_keys = jax.random.split(key, num_agents)
         else:
-            obs_keys = jnp.broadcast_to(key, (num_agents, 2))
+            obs_keys = jnp.broadcast_to(key, (num_agents,) + key.shape)
         obs = self._build_local_observations(next_states, obs_keys)
 
         dones = (1 - alive).astype(jnp.bool_)
@@ -391,8 +391,8 @@ class AeroJAXWVR(AeroJAXBase):
             in_damage_cone = (
                 jnp.abs(geometry["yaw_error"]) <= self.damage_cone_horizontal_angle / 2
             ) & (jnp.abs(geometry["pitch_error"]) <= self.damage_cone_vertical_angle / 2)
-            view_ratio = dist_sq / self.view_range_sq.T
-            damage_ratio = dist_sq / self.damage_range_sq.T
+            view_ratio = dist_sq / jnp.maximum(self.view_range_sq.T, 1e-12)
+            damage_ratio = dist_sq / jnp.maximum(self.damage_range_sq.T, 1e-12)
             if self.use_stochastic_obs:
                 pair_ids = observer_ids * n + ids[None, :]
                 random_threshold = jax.vmap(
@@ -406,8 +406,11 @@ class AeroJAXWVR(AeroJAXBase):
                 detected_gate = detected_gate | ((view_ratio <= 1.0) & in_damage_cone)
             else:
                 detected_gate = (view_ratio <= 1.0) & in_view_cone
+            detected_gate = detected_gate & (self.view_range_sq.T > 0)
             detected = pair_valid & ((dist_sq < self.very_close_cone_depth) | detected_gate)
-            locked = detected & (damage_ratio <= 1.0) & in_damage_cone
+            locked = (
+                detected & (self.damage_range_sq.T > 0) & (damage_ratio <= 1.0) & in_damage_cone
+            )
 
             detected_count = detected_count + jnp.sum(detected, axis=1).astype(jnp.float32)
             detected_by = detected_by.at[ids].add(

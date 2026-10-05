@@ -17,7 +17,6 @@ from tests.helpers import agent_feature_rows
 
 
 def test_bvr_ego_observation_reports_ammo_track_inbound_range_and_energy():
-    """Verify BVR ego features report ammo, tracks, inbound range, and energy."""
     env = make_bvr_env(max_inbound_missiles_in_obs=2, min_launch_track_quality=0.5)
     radar_track = jnp.array([[0.0, 0.0], [0.9, 0.0]], dtype=jnp.float32)
     bvr_overrides = {
@@ -61,7 +60,6 @@ def test_bvr_ego_observation_reports_ammo_track_inbound_range_and_energy():
 
 
 def test_inbound_missile_observation_uses_nearest_inbound_slots_and_masks_non_inbound():
-    """Verify inbound missile rows keep nearest inbound slots and mask non-inbound slots."""
     env = make_bvr_env(max_inbound_missiles_in_obs=2, missiles_per_agent=3)
     radar_track = jnp.array([[0.0, 0.0], [0.9, 0.0]], dtype=jnp.float32)
     bvr_overrides = {
@@ -97,7 +95,6 @@ def test_inbound_missile_observation_uses_nearest_inbound_slots_and_masks_non_in
 
 
 def test_observation_does_not_leak_untracked_enemy_aircraft_rows():
-    """Verify BVR observations do not leak untracked enemy aircraft rows."""
     env = make_bvr_env(max_agent_in_vec_obs=2, min_launch_track_quality=0.5)
     state = make_bvr_state(
         env,
@@ -122,7 +119,6 @@ def test_observation_does_not_leak_untracked_enemy_aircraft_rows():
 
 
 def test_fire_and_timeout_miss_penalties_are_charged_to_owner(key):
-    """Verify fire and timeout-miss penalties are charged to the missile owner."""
     env = make_bvr_env(
         reward_missile_fire=0.5,
         reward_missile_miss=0.7,
@@ -153,7 +149,6 @@ def test_fire_and_timeout_miss_penalties_are_charged_to_owner(key):
 
 
 def test_missile_hit_kills_target_and_sets_done_flag():
-    """Verify missile hits kill targets and set the per-agent done flag."""
     env = make_bvr_env(
         missile_kill_radius=0.5,
         reward_game_won=0.0,
@@ -190,7 +185,6 @@ def test_missile_hit_kills_target_and_sets_done_flag():
 
 
 def test_bvr_game_win_reward_is_paid_to_surviving_team_after_final_missile_kill():
-    """Verify final missile kills produce BVR game-win reward and termination."""
     env = make_bvr_env(
         missile_kill_radius=0.5,
         reward_game_won=10.0,
@@ -291,7 +285,6 @@ def test_bvr_missile_exhaustion_with_survivor_advantage_is_a_draw():
 
 
 def test_bvr_reset_clears_radar_tracks_missile_slots_and_ammo(key):
-    """Verify reset starts BVR episodes with empty radar tracks and full ammo."""
     env = make_bvr_env(missiles_per_agent=3)
 
     obs, state = env.reset(key)

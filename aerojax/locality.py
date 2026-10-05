@@ -13,6 +13,28 @@ import jax
 import jax.numpy as jnp
 
 
+def aircraft_body_basis(
+    heading: jax.Array, pitch: jax.Array, roll: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """World vectors for body forward, left and up, with positive roll a right bank.
+
+    Heading increases from +x toward +y; pitch raises the nose. At zero attitude
+    the axes are +x, +y, +z. This analytic rotation stays defined at vertical pitch.
+    """
+    ch, sh = jnp.cos(heading), jnp.sin(heading)
+    cp, sp = jnp.cos(pitch), jnp.sin(pitch)
+    cr, sr = jnp.cos(roll), jnp.sin(roll)
+    zero = jnp.zeros_like(heading)
+    forward = jnp.stack([cp * ch, cp * sh, sp], axis=-1)
+    left = jnp.stack([-sh, ch, zero], axis=-1)
+    up = jnp.stack([-sp * ch, -sp * sh, cp], axis=-1)
+    return (
+        forward,
+        cr[..., None] * left + sr[..., None] * up,
+        (-sr[..., None] * left + cr[..., None] * up),
+    )
+
+
 def stable_smallest_k_indices(values: jax.Array, k: int) -> jax.Array:
     """Return stable indices for the smallest ``k`` values on the last axis.
 
@@ -67,38 +89,12 @@ def observer_target_geometry(
     dz = tz - oz
     dist_sq = dx * dx + dy * dy + dz * dz
 
-    cos_pitch = jnp.cos(agent_states["pitch"])
-    sin_pitch = jnp.sin(agent_states["pitch"])
-    cos_heading = jnp.cos(agent_states["heading"])
-    sin_heading = jnp.sin(agent_states["heading"])
-    forward_x = cos_pitch * cos_heading
-    forward_y = cos_pitch * sin_heading
-    forward_z = sin_pitch
-
-    right_norm = jnp.sqrt(forward_x * forward_x + forward_y * forward_y)
-    right_x_raw = -forward_y / jnp.maximum(right_norm, 1e-6)
-    right_y_raw = forward_x / jnp.maximum(right_norm, 1e-6)
-    right_x = jnp.where(right_norm > 1e-6, right_x_raw, 1.0)
-    right_y = jnp.where(right_norm > 1e-6, right_y_raw, 0.0)
-    right_z = jnp.zeros_like(right_x)
-
-    up_x = -forward_z * right_y
-    up_y = forward_z * right_x
-    up_z = forward_x * right_y - forward_y * right_x
-
-    roll = agent_states["roll"]
-    cos_roll = jnp.cos(roll)
-    sin_roll = jnp.sin(roll)
-    body_right_x = cos_roll * right_x - sin_roll * up_x
-    body_right_y = cos_roll * right_y - sin_roll * up_y
-    body_right_z = cos_roll * right_z - sin_roll * up_z
-    body_up_x = sin_roll * right_x + cos_roll * up_x
-    body_up_y = sin_roll * right_y + cos_roll * up_y
-    body_up_z = sin_roll * right_z + cos_roll * up_z
-
-    body_x = dx * forward_x[:, None] + dy * forward_y[:, None] + dz * forward_z[:, None]
-    body_y = dx * body_right_x[:, None] + dy * body_right_y[:, None] + dz * body_right_z[:, None]
-    body_z = dx * body_up_x[:, None] + dy * body_up_y[:, None] + dz * body_up_z[:, None]
+    basis = aircraft_body_basis(
+        agent_states["heading"], agent_states["pitch"], agent_states["roll"]
+    )
+    body_x, body_y, body_z = (
+        dx * axis[:, 0, None] + dy * axis[:, 1, None] + dz * axis[:, 2, None] for axis in basis
+    )
     yaw_error = jnp.arctan2(body_y, body_x)
     pitch_error = jnp.arctan2(
         body_z,

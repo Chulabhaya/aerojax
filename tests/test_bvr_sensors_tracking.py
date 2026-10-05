@@ -17,7 +17,6 @@ from tests.helpers import agent_feature_rows
 
 
 def test_radar_track_builds_only_for_live_hostiles_in_forward_range():
-    """Verify radar tracks build only for live hostiles inside forward radar range."""
     env = make_bvr_env(
         n_agents=4,
         per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32),
@@ -45,7 +44,6 @@ def test_radar_track_builds_only_for_live_hostiles_in_forward_range():
 
 
 def test_radar_score_is_continuous_in_range_and_azimuth():
-    """Verify radar evidence weakens smoothly with range and off-boresight angle."""
     env = make_bvr_env(
         n_agents=4,
         per_agent_team=jnp.array([0, 1, 1, 1], dtype=jnp.int32),
@@ -68,7 +66,6 @@ def test_radar_score_is_continuous_in_range_and_azimuth():
 
 
 def test_radar_score_respects_independent_vertical_scan_limit():
-    """Verify the BVR radar has a real elevation gate, not just one broad cone."""
     env = make_bvr_env(
         n_agents=3,
         per_agent_team=jnp.array([0, 1, 1], dtype=jnp.int32),
@@ -90,7 +87,6 @@ def test_radar_score_respects_independent_vertical_scan_limit():
 
 
 def test_track_quality_builds_slowly_at_scan_edge_and_decays_when_lost():
-    """Verify weak edge evidence builds slowly while zero evidence decays tracks."""
     env = make_bvr_env(
         radar_range=100.0,
         radar_track_gain=2.0,
@@ -126,7 +122,6 @@ def test_track_quality_builds_slowly_at_scan_edge_and_decays_when_lost():
 
 
 def test_radar_track_decays_and_masks_dead_targets():
-    """Verify radar tracks decay and are masked for dead targets."""
     env = make_bvr_env(radar_track_gain=0.0, radar_track_decay=5.0)
     prev_track = jnp.array([[0.0, 0.8], [0.7, 0.0]], dtype=jnp.float32)
     state = make_bvr_state(
@@ -241,7 +236,6 @@ def test_explicit_target_choice_rejects_low_quality_or_out_of_range_tracks():
 
 
 def test_datalink_shares_allied_tracks_without_enemy_track_leakage():
-    """Verify datalink sharing does not leak enemy-owned track information."""
     env = make_bvr_env(
         n_agents=3,
         per_agent_team=jnp.array([0, 0, 1], dtype=jnp.int32),
@@ -285,7 +279,6 @@ def test_datalink_shares_allied_tracks_without_enemy_track_leakage():
 
 
 def test_bvr_radar_tracks_are_global_yaw_rotation_invariant():
-    """Verify BVR radar detection is invariant to a rigid yaw rotation."""
     env = make_bvr_env(
         radar_range=80.0,
         radar_track_gain=10.0,
@@ -321,7 +314,6 @@ def test_bvr_radar_tracks_are_global_yaw_rotation_invariant():
 
 
 def test_datalink_range_blocks_out_of_range_allied_tracks():
-    """Verify allies outside datalink range do not share their radar tracks."""
     env = make_bvr_env(
         n_agents=3,
         per_agent_team=jnp.array([0, 0, 1], dtype=jnp.int32),

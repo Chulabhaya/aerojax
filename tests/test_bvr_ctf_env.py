@@ -5,8 +5,8 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-from aerojax import AeroJAXBVRCaptureFlag, make_scenario
-from tests.bvr_helpers import make_bvr_state, radar_score_matrix
+from aerojax import AeroJAXBVRCaptureFlag
+from tests.bvr_helpers import make_bvr_state
 
 
 def make_ctf_env(**kwargs) -> AeroJAXBVRCaptureFlag:
@@ -58,7 +58,6 @@ def ctf_features(env: AeroJAXBVRCaptureFlag, obs):
 
 
 def test_reset_exposes_four_part_state_and_shared_role_observation_schema(key):
-    """Verify reset returns BVR state plus flag state and identical role obs shape."""
     env = make_ctf_env()
     obs, state = env.reset(key)
 
@@ -76,7 +75,6 @@ def test_reset_exposes_four_part_state_and_shared_role_observation_schema(key):
 
 
 def test_team0_flag_capture_terminates_with_attacker_win_reward(key):
-    """Verify an alive team-0 aircraft entering the flag zone wins immediately."""
     env = make_ctf_env(reward_ctf_win=3.0, reward_ctf_loss=4.0)
     flag = env.flag_zone_center
     state = make_ctf_state(
@@ -97,7 +95,6 @@ def test_team0_flag_capture_terminates_with_attacker_win_reward(key):
 
 
 def test_team0_elimination_terminates_with_defender_win_reward(key):
-    """Verify eliminating the last team-0 aircraft produces a defender CTF win."""
     env = make_ctf_env(reward_ctf_win=5.0, reward_ctf_loss=5.0, missile_kill_radius=0.5)
     overrides = {
         "missile_x": jnp.array([0.0, 0.0, 10.0, 0.0], dtype=jnp.float32),
@@ -127,7 +124,6 @@ def test_team0_elimination_terminates_with_defender_win_reward(key):
 
 
 def test_timeout_without_capture_terminates_with_defender_win_reward(key):
-    """Verify timeout is a defender win when team 0 has not captured the zone."""
     env = make_ctf_env(reward_ctf_win=2.0, reward_ctf_loss=2.0, max_episode_length=3)
     state = make_ctf_state(
         env,
@@ -203,7 +199,6 @@ def test_ctf_launch_cooldown_reopens_fire_mask(key):
 
 
 def test_team1_elimination_does_not_end_pure_capture_the_flag_game(key):
-    """Verify team-1 elimination alone is not terminal in pure CTF."""
     env = make_ctf_env(max_episode_length=20)
     state = make_ctf_state(
         env,
@@ -251,7 +246,6 @@ def test_same_step_attacker_death_prevents_capture(key):
 
 
 def test_flag_captured_reports_the_objective_rather_than_attrition(key):
-    """Verify the public capture predicate tracks the zone, not who is still alive."""
     env = make_ctf_env()
     flag = env.flag_zone_center
 
@@ -296,7 +290,6 @@ def test_flag_captured_reports_the_objective_rather_than_attrition(key):
 
 
 def test_ctf_observation_schema_matches_for_attackers_and_defenders(key):
-    """Verify attacker and defender observations share the same feature layout."""
     env = make_ctf_env(n_agents=4, per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32))
     obs, _ = env.reset(key)
 
@@ -304,60 +297,6 @@ def test_ctf_observation_schema_matches_for_attackers_and_defenders(key):
     role_features = jnp.stack([ctf_features(env, obs[i])[:2] for i in range(4)])
     expected_roles = jnp.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0]], dtype=jnp.float32)
     assert jnp.array_equal(role_features, expected_roles)
-
-
-def test_ctf_uses_continuous_bvr_radar_scoring():
-    """Verify CTF inherits the same continuous BVR radar evidence model."""
-    env = make_ctf_env(
-        n_agents=3,
-        per_agent_team=jnp.array([0, 1, 1], dtype=jnp.int32),
-        radar_range=100.0,
-    )
-    state = make_ctf_state(
-        env,
-        x=jnp.array([10.0, 20.0, 20.0]),
-        y=jnp.array([10.0, 10.0, 20.0]),
-        z=jnp.array([5.0, 5.0, 5.0]),
-        heading=jnp.array([0.0, 0.0, 0.0]),
-    )
-
-    score = radar_score_matrix(env, state[0])
-
-    assert score[1, 0] > score[2, 0]
-    assert score[2, 0] > 0.0
-
-
-def test_ctf_step_is_jittable_with_fixed_four_part_state(key):
-    """Verify the CTF step hot path is compatible with ``jax.jit``."""
-    env = make_ctf_env()
-    _, state = env.reset(key)
-    actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
-
-    obs, next_state, reward, dones, episode_done = jax.jit(env.step)(
-        state, actions, jax.random.PRNGKey(1)
-    )
-
-    assert obs.shape == (env.n_agents, env.obs_var_count)
-    assert len(next_state) == 4
-    assert reward.shape == (env.n_agents,)
-    assert dones.shape == (env.n_agents,)
-    assert episode_done.shape == ()
-
-
-def test_bvr_ctf_scenarios_construct_capture_flag_environment():
-    """Verify built-in CTF scenarios use the BVR CTF environment class."""
-    for name, expected_agents in {
-        "bvr_ctf_4_vs_4": 8,
-        "bvr_ctf_8_vs_8": 16,
-        "bvr_ctf_16_vs_16": 32,
-        "bvr_ctf_32_vs_32": 64,
-        "bvr_ctf_64_vs_64": 128,
-        "bvr_ctf_128_vs_128": 256,
-    }.items():
-        env = make_scenario(name)
-        assert isinstance(env, AeroJAXBVRCaptureFlag)
-        assert env.n_agents == expected_agents
-        assert env.action_dim == 5
 
 
 def test_ctf_capture_requires_scalable_quorum_and_hold_time():

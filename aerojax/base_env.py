@@ -10,6 +10,8 @@ Based on Gigastep: https://github.com/mlech26l/gigastep
 """
 
 from abc import ABC, abstractmethod
+from math import isfinite
+from numbers import Integral
 
 import jax
 import jax.numpy as jnp
@@ -40,6 +42,33 @@ def _aircraft_forward_vector(agent_states: dict) -> jax.Array:
     cos_heading = jnp.cos(agent_states["heading"])
     sin_heading = jnp.sin(agent_states["heading"])
     return jnp.stack([cos_pitch * cos_heading, cos_pitch * sin_heading, sin_pitch], axis=-1)
+
+
+def _update_live_aircraft(state: dict, updates: dict) -> dict:
+    """Keep all dynamic fields absorbing once an aircraft is dead."""
+    return {
+        **state,
+        **{
+            name: jnp.where(state["alive"] > 0, value, state[name])
+            for name, value in updates.items()
+        },
+    }
+
+
+def _limit_nose_angle(direction: jax.Array, nose: jax.Array, limit: float) -> jax.Array:
+    """Project a unit direction onto the nose cone, including the antipodal case."""
+    cosine = jnp.sum(direction * nose, axis=-1, keepdims=True)
+    sideways = direction - cosine * nose
+    reference = jnp.where(
+        jnp.abs(nose[..., 2:3]) < 0.9, jnp.array([0.0, 0.0, 1.0]), jnp.array([1.0, 0.0, 0.0])
+    )
+    sideways = jnp.where(
+        jnp.sum(sideways * sideways, axis=-1, keepdims=True) > 1e-12,
+        sideways,
+        jnp.cross(reference, nose),
+    )
+    boundary = jnp.cos(limit) * nose + jnp.sin(limit) * _normalize(sideways)
+    return jnp.where(cosine < jnp.cos(limit), boundary, direction)
 
 
 class AeroJAXBase(ABC):
@@ -105,7 +134,8 @@ class AeroJAXBase(ABC):
             damage_cone_depth: Weapon range in km. Defaults to 4.0.
             damage_cone_horizontal_angle: Weapon cone horizontal angle in radians. Defaults to 60°.
             damage_cone_vertical_angle: Weapon cone vertical angle in radians. Defaults to 30°.
-            damage_per_second: Damage rate per second. Defaults to 1.0.
+            damage_per_second: Damage coefficient multiplied by lock time above the
+                minimum, capped at max_tracking_time - min_tracking_time. Defaults to 1.0.
             min_tracking_time: Minimum lock-on time before damage in seconds. Defaults to 0.3.
             max_tracking_time: Time for maximum damage in seconds. Defaults to 1.0.
             communication_range: Allied communication range in km. Defaults to 8.
@@ -119,7 +149,7 @@ class AeroJAXBase(ABC):
             limit_z: Environment boundary in z dimension in km. Defaults to 15.
             n_agents: Total number of agents. Defaults to 10.
             maps: Map configuration ("empty", "all", or specific map name). Defaults to "empty".
-            per_agent_type: Array of agent type IDs. Defaults to all type 1.
+            per_agent_type: Array of agent type IDs. Defaults to all type 0.
             per_agent_thrust: Array of thrust multipliers. Defaults to all 1.0.
             per_agent_max_health: Array of max health values. Defaults to all 1.0.
             per_agent_range: Array of detection range multipliers. Defaults to all 1.0.
@@ -157,6 +187,10 @@ class AeroJAXBase(ABC):
             debug_reward: Include detailed reward breakdown in state. Defaults to False.
         """
         # Basic environment parameters.
+        if not isinstance(n_agents, Integral) or n_agents < 1:
+            raise ValueError("n_agents must be a positive integer")
+        if not all(isfinite(limit) and limit > 0 for limit in (limit_x, limit_y, limit_z)):
+            raise ValueError("map limits must be finite and positive")
         self.n_agents = n_agents
         self.local_aircraft_capacity = max(int(local_aircraft_capacity), 0)
         if max_agent_in_vec_obs is None:
@@ -170,8 +204,8 @@ class AeroJAXBase(ABC):
         self.interaction_tile_size = max(int(interaction_tile_size), 1)
         # AeroJAX tasks are episodic, not continual: every environment must have a
         # finite horizon so episodes always terminate for bootstrapping and returns.
-        if max_episode_length is None:
-            raise ValueError("max_episode_length must be a positive integer, not None.")
+        if not isinstance(max_episode_length, Integral) or max_episode_length < 1:
+            raise ValueError("max_episode_length must be a positive integer")
         self.max_episode_length = max_episode_length
         self.episode_ends_one_team_dead = episode_ends_one_team_dead
         self.debug_reward = debug_reward
@@ -182,19 +216,19 @@ class AeroJAXBase(ABC):
         self._per_agent_type = jnp.asarray(per_agent_type, dtype=jnp.int32)
         if per_agent_thrust is None:
             per_agent_thrust = jnp.ones(n_agents, dtype=jnp.float32)
-        self._per_agent_thrust = per_agent_thrust
+        self._per_agent_thrust = jnp.asarray(per_agent_thrust, dtype=jnp.float32)
         if per_agent_max_health is None:
             per_agent_max_health = jnp.ones(n_agents, dtype=jnp.float32)
-        self._per_agent_max_health = per_agent_max_health
+        self._per_agent_max_health = jnp.asarray(per_agent_max_health, dtype=jnp.float32)
         if per_agent_range is None:
             per_agent_range = jnp.ones(n_agents, dtype=jnp.float32)
-        self._per_agent_range = per_agent_range
+        self._per_agent_range = jnp.asarray(per_agent_range, dtype=jnp.float32)
         if per_agent_damage_range is None:
             per_agent_damage_range = jnp.ones(n_agents, dtype=jnp.float32)
-        self._per_agent_damage_range = per_agent_damage_range
+        self._per_agent_damage_range = jnp.asarray(per_agent_damage_range, dtype=jnp.float32)
         if per_agent_idle_reward is None:
             per_agent_idle_reward = jnp.zeros(n_agents, dtype=jnp.float32)
-        self._per_agent_idle_reward = per_agent_idle_reward
+        self._per_agent_idle_reward = jnp.asarray(per_agent_idle_reward, dtype=jnp.float32)
         if num_agent_types is None:
             # Type IDs are used as one-hot indices. Infer the number of classes for
             # direct base-class construction; ScenarioBuilder already remaps
@@ -259,6 +293,29 @@ class AeroJAXBase(ABC):
                 axis=0,
             )
         self._per_agent_team = jnp.asarray(per_agent_team, dtype=jnp.int32)
+        for name in (
+            "type",
+            "thrust",
+            "max_health",
+            "range",
+            "damage_range",
+            "idle_reward",
+            "team",
+        ):
+            value = getattr(self, f"_per_agent_{name}")
+            if value.shape != (n_agents,) or not bool(jnp.all(jnp.isfinite(value))):
+                raise ValueError(f"per_agent_{name} must contain {n_agents} finite values")
+        if not bool(jnp.all((self._per_agent_team == 0) | (self._per_agent_team == 1))):
+            raise ValueError("per_agent_team entries must be 0 or 1")
+        if not bool(
+            jnp.all((self._per_agent_type >= 0) & (self._per_agent_type < num_agent_types))
+        ):
+            raise ValueError("per_agent_type entries must index num_agent_types")
+        if not bool(jnp.all(self._per_agent_max_health > 0)):
+            raise ValueError("per_agent_max_health must be positive")
+        for name in ("thrust", "range", "damage_range"):
+            if not bool(jnp.all(getattr(self, f"_per_agent_{name}") >= 0)):
+                raise ValueError(f"per_agent_{name} must be nonnegative")
 
         # Count agents per team. These are Python ints because they are used for
         # shape construction outside JIT-compiled code.
@@ -280,8 +337,6 @@ class AeroJAXBase(ABC):
         self._agent_type_one_hot = jax.nn.one_hot(
             self._per_agent_type, num_classes=self._num_agent_types
         ).astype(jnp.float32)
-        self._world_up = jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32)
-        self._right_fallback = jnp.array([1.0, 0.0, 0.0], dtype=jnp.float32)
         self._down_vector = jnp.array([0.0, 0.0, -1.0], dtype=jnp.float32)
 
         # Time parameters.
@@ -343,9 +398,6 @@ class AeroJAXBase(ABC):
         )
 
         # Control response parameters.
-        self.max_roll_rate = jnp.deg2rad(180.0)  # rad/s - roll rate at full stick
-        self.max_g = 9.0  # Maximum positive G load factor
-        self.min_g = -1.0  # Minimum negative G load factor
         self.accel_rate = 9.0  # m/s^2 - maximum acceleration/deceleration
 
         # Arcade attitude + decoupled velocity parameters (learnable, future-proof).
@@ -353,17 +405,11 @@ class AeroJAXBase(ABC):
         # throttle -> thrust fraction. Orientation can change faster than velocity
         # direction, enabling "pointing" maneuvers (nose/attitude decoupled from flight path).
         self.roll_cmd_max = jnp.deg2rad(80.0)  # rad - max commanded bank angle
-        self.pitch_cmd_max = jnp.deg2rad(40.0)  # rad - max commanded pitch angle (nose)
         # Rate-command limits are calibrated for 10 Hz control.
         self.roll_rate_max = jnp.deg2rad(240.0)  # rad/s - max roll rate command (~240 deg/s)
         self.angle_of_attack_rate_max = jnp.deg2rad(
             120.0
         )  # rad/s - max angle_of_attack rate command (~120 deg/s)
-
-        # Smaller first-order time constants make responses snappier.
-        self.roll_time_constant = 0.30  # s
-        self.pitch_time_constant = 0.40  # s
-        self.speed_time_constant = 0.70  # s
 
         # Coordinated-turn heading response from bank angle.
         self.turn_gain = 4.0  # dimensionless
@@ -430,18 +476,21 @@ class AeroJAXBase(ABC):
         ``[-1, 1]`` and learners can distribute each block appropriately.
         """
         self.action_spec = action_spec
+        self._jit_vectorized = jit_vectorized
         self.action_dim = action_spec.size
         self.obs_var_count = observation_dim
-        self.action_space = Box(low=action_spec.low, high=action_spec.high)
+        self.action_space = Box(
+            low=action_spec.low,
+            high=action_spec.high,
+            is_categorical=action_spec.is_categorical_slot,
+        )
         self.observation_space = Box(
             low=-jnp.inf * jnp.ones(observation_dim, dtype=jnp.float32),
             high=jnp.inf * jnp.ones(observation_dim, dtype=jnp.float32),
         )
-        v_step = jax.vmap(self.step)
         v_reset = jax.vmap(self.reset)
-        self.v_step = jax.jit(v_step) if jit_vectorized else v_step
+        self._refresh_vectorized_step()
         self.v_reset = jax.jit(v_reset) if jit_vectorized else v_reset
-        self.jit_v_step = self.v_step if jit_vectorized else jax.jit(v_step)
         self.jit_v_reset = self.v_reset if jit_vectorized else jax.jit(v_reset)
         self.v_set_aux_reward_factor = jax.vmap(self.set_aux_reward_factor, in_axes=(0, None))
         self.v_get_observation = jax.vmap(self.get_observation, in_axes=observation_vmap_in_axes)
@@ -515,307 +564,121 @@ class AeroJAXBase(ABC):
         return jnp.sum(values * (self._per_agent_team == team).astype(values.dtype))
 
     def set_heuristic_model_team0(self, enabled: bool = True) -> None:
-        """Enable or disable heuristic physics model for team 0.
+        """Change team 0's model and refresh built-in compiled steps.
 
-        Args:
-            enabled: Whether to use heuristic physics. Defaults to True.
+        Set the model before compiling any external wrapper around ``step``.
         """
-        self.heuristic_model_team0 = enabled
+        if self.heuristic_model_team0 != enabled:
+            self.heuristic_model_team0 = enabled
+            self._refresh_vectorized_step()
 
     def set_heuristic_model_team1(self, enabled: bool = True) -> None:
-        """Enable or disable heuristic physics model for team 1.
+        """Change team 1's model; external compiled wrappers must be rebuilt."""
+        if self.heuristic_model_team1 != enabled:
+            self.heuristic_model_team1 = enabled
+            self._refresh_vectorized_step()
 
-        Args:
-            enabled: Whether to use heuristic physics. Defaults to True.
-        """
-        self.heuristic_model_team1 = enabled
+    def _refresh_vectorized_step(self) -> None:
+        """Static model flags are captured by JIT, so changing them needs a new trace."""
+        step = jax.vmap(self.step)
+        self.v_step = jax.jit(step) if self._jit_vectorized else step
+        self.jit_v_step = self.v_step if self._jit_vectorized else jax.jit(step)
 
     # Shared physics models.
 
     def _heuristic_step_agents(self, state: dict, action: jax.Array) -> dict:
-        """Step one scripted aircraft with high-level autopilot setpoints.
+        """Track [heading/π, normalized speed, normalized altitude] setpoints.
 
-        The heuristic model is used by rule-based opponents and debugging scripts. Its
-        action vector is ``[heading, speed, altitude]`` in ``[-1, 1]`` rather than raw
-        control-surface commands. Small controllers convert those setpoints into a
-        coordinated turn, flight-path-angle response, speed response, and derived load
-        factor. All blends use exponential ``1 - exp(-dt / tau)`` factors so the
-        behavior remains stable if the simulation timestep changes.
-
-        Args:
-            state: Single-agent aircraft state.
-            action: Setpoint action ``[heading, speed, altitude]`` in ``[-1, 1]``.
-
-        Returns:
-            Updated single-agent aircraft state with the same fixed keys.
+        Positions are km, velocities m/s, angles radians and dt seconds. The
+        autopilot directly commands heading/climb rates; inferred bank and load
+        factor describe those maneuvers rather than limiting them aerodynamically.
         """
+        dt, g = self.time_delta, self.g
+        action = jnp.clip(action, -1.0, 1.0)
+        heading_target = jnp.pi * action[..., 0]
+        speed_target = self.v_min + 0.5 * (action[..., 1] + 1.0) * (self.v_max - self.v_min)
+        altitude_target = 0.5 * (action[..., 2] + 1.0) * self.z_max
+        heading_rate = jnp.clip(1.2 * _wrap_pi(heading_target - state["heading"]), -0.8, 0.8)
+        heading = _wrap_pi(state["heading"] + dt * heading_rate)
 
-        # Environment parameters.
-
-        dt = self.time_delta  # s - timestep (should be 0.1s for 10 Hz)
-        g = self.g  # m/s² - gravitational acceleration
-        v_min = self.v_min  # m/s - minimum airspeed
-        v_max = self.v_max  # m/s - maximum airspeed
-        z_max = self.z_max  # km - maximum altitude
-
-        # Position in km.
-        x, y, z = state["x"], state["y"], state["z"]
-
-        # Velocity and orientation.
-        v = state["v"]  # m/s - speed magnitude
-        heading = state["heading"]  # rad - horizontal heading
-        flight_path_angle = state["flight_path_angle"]  # rad - climb angle
-        alive = state["alive"]  # 1.0 if alive, 0.0 if dead
-
-        # Previous throttle command smooths heuristic throttle transitions.
-        throttle_prev = state["thr_cmd"]
-
-        # Decode heuristic setpoints.
-
-        action_clipped = jnp.clip(action, -1.0, 1.0)
-
-        # Heading setpoint maps [-1, 1] to [-π, π] radians.
-        heading_setpoint = jnp.pi * action_clipped[..., 0]
-
-        # Speed setpoint maps [-1, 1] to [v_min, v_max] m/s.
-        speed_setpoint = v_min + 0.5 * (action_clipped[..., 1] + 1.0) * (v_max - v_min)
-
-        # Altitude setpoint maps [-1, 1] to [0, z_max] km.
-        altitude_setpoint = 0.5 * (action_clipped[..., 2] + 1.0) * z_max
-
-        heading_gain = jnp.asarray(1.2)  # 1/s - proportional gain
-        max_heading_rate = jnp.asarray(0.8)  # rad/s - maximum turn rate (~46°/s)
-
-        # Compute the shortest-path heading error wrapped to [-π, π].
-        heading_error = _wrap_pi(heading_setpoint - heading)
-
-        # Command heading rate with proportional control and saturation.
-        heading_rate_cmd = jnp.clip(
-            heading_gain * heading_error, -max_heading_rate, max_heading_rate
-        )
-
-        # Integrate heading rate.
-        heading_next = _wrap_pi(heading + dt * heading_rate_cmd)
-
-        altitude_gain = jnp.asarray(1.6)  # 1/s - proportional gain for altitude error
-        max_climb_rate_kms = jnp.asarray(0.08)  # km/s ≈ 80 m/s - maximum vertical speed
-        flight_path_time_constant = jnp.asarray(0.9)  # s - first-order lag time constant
-
-        # Stage 1 maps altitude error to desired climb rate.
-        # w = dz/dt is vertical velocity.
-        altitude_error = altitude_setpoint - z
-        climb_rate_desired_kms = jnp.clip(
-            altitude_gain * altitude_error, -max_climb_rate_kms, max_climb_rate_kms
-        )
-
-        # Apply kinematic constraint: climb rate cannot exceed what's achievable at current speed
-        # w = V·sin(γ), so γ_max determines w_max
-        # Use a safety factor (0.90) to keep within comfortable flight path angle limits
-        v_safe = jnp.maximum(v, 150.0)  # Minimum speed for flight path angle calculation
-        flight_path_angle_limit = 0.90 * self.flight_path_angle_max  # rad - conservative limit
-        max_achievable_climb_kms = (v_safe * jnp.sin(flight_path_angle_limit)) / 1000.0
-        climb_rate_desired_kms = jnp.clip(
-            climb_rate_desired_kms, -max_achievable_climb_kms, +max_achievable_climb_kms
-        )
-
-        # Stage 2 maps climb rate to desired flight-path angle.
-        # v_safe is total airspeed, so w = V sin(γ), not V tan(γ).
-        climb_rate_desired_ms = 1000.0 * climb_rate_desired_kms  # Convert km/s → m/s
-        flight_path_angle_desired = jnp.arcsin(jnp.clip(climb_rate_desired_ms / v_safe, -1.0, 1.0))
-
-        # Apply a first-order lag filter for smooth transitions.
-        # Using exponential blend: α = 1 - exp(-dt/τ) for proper time-constant behavior
-        flight_path_blend = 1.0 - jnp.exp(-dt / jnp.maximum(flight_path_time_constant, 1e-6))
-        flight_path_angle_next = jnp.clip(
-            flight_path_angle + flight_path_blend * (flight_path_angle_desired - flight_path_angle),
+        # Vertical speed is V sin(gamma), with a lagged response to altitude error.
+        speed_safe = jnp.maximum(state["v"], self.v_min)
+        climb_limit = jnp.minimum(80.0, speed_safe * jnp.sin(0.9 * self.flight_path_angle_max))
+        climb_target = jnp.clip(1600.0 * (altitude_target - state["z"]), -climb_limit, climb_limit)
+        gamma_target = jnp.arcsin(jnp.clip(climb_target / speed_safe, -1.0, 1.0))
+        gamma = jnp.clip(
+            state["flight_path_angle"]
+            + (1.0 - jnp.exp(-dt / 0.9)) * (gamma_target - state["flight_path_angle"]),
             self.flight_path_angle_min,
             self.flight_path_angle_max,
         )
-
-        # Compute flight-path-angle rate for load-factor inference.
-        flight_path_angle_rate = (flight_path_angle_next - flight_path_angle) / jnp.maximum(
-            dt, 1e-6
+        gamma_rate = (gamma - state["flight_path_angle"]) / jnp.maximum(dt, 1e-6)
+        speed = jnp.clip(
+            state["v"]
+            + (1.0 - jnp.exp(-dt)) * (speed_target - state["v"])
+            - g * jnp.sin(gamma) * dt,
+            self.v_min,
+            self.v_max,
         )
 
-        speed_time_constant = jnp.asarray(1.0)  # s - speed response time constant
-
-        # Exponential blend factor for smooth convergence.
-        speed_blend = 1.0 - jnp.exp(-dt / jnp.maximum(speed_time_constant, 1e-6))
-
-        # Clamp commanded speed to the valid range.
-        speed_setpoint = jnp.clip(speed_setpoint, v_min, v_max)
-
-        # Gravity component along the flight path.
-        # When climbing (sin(γ) > 0): lose speed (negative acceleration)
-        # When diving (sin(γ) < 0): gain speed (positive acceleration)
-        gravity_speed_change = -g * jnp.sin(flight_path_angle_next) * dt  # m/s
-
-        # Update speed with exponential tracking plus gravity.
-        v_next = jnp.clip(
-            v + speed_blend * (speed_setpoint - v) + gravity_speed_change, v_min, v_max
+        # Infer coordinated-turn lift; positive heading rate requires a left bank.
+        vertical_g = jnp.cos(gamma) + jnp.maximum(speed, 1.0) * gamma_rate / g
+        lateral_g = jnp.maximum(speed, 1.0) * jnp.cos(gamma) * heading_rate / g
+        load = jnp.clip(jnp.sqrt(vertical_g**2 + lateral_g**2), 0.1, 12.0)
+        roll = jnp.arctan2(-lateral_g, vertical_g)
+        aoa = jnp.clip(0.08 * (load - 1.0), self.angle_of_attack_min, self.angle_of_attack_max)
+        pitch = jnp.clip(gamma + aoa, self.pitch_angle_min, self.pitch_angle_max)
+        aoa = pitch - gamma
+        horizontal = speed * jnp.cos(gamma)
+        vx, vy, vz = (
+            horizontal * jnp.cos(heading),
+            horizontal * jnp.sin(heading),
+            speed * jnp.sin(gamma),
         )
 
-        # For coordinated turn with changing flight path angle:
-        # Vertical acceleration component: a_z = g·[cos(γ) + (V/g)·γ̇]
-        # Lateral acceleration component: a_y = (V·cos(γ)/g)·ψ̇
-        # Load factor: n = √(a_z² + a_y²) / g
-        # Bank angle: φ = arctan(a_y / a_z)
-
-        V_safe = jnp.maximum(v_next, 1.0)  # Avoid division by zero
-
-        # Vertical acceleration component in g units, excluding gravity.
-        accel_z_component = jnp.cos(flight_path_angle_next) + (V_safe / g) * flight_path_angle_rate
-
-        # Lateral acceleration component in g units from turn rate.
-        accel_y_component = (V_safe * jnp.cos(flight_path_angle_next) / g) * heading_rate_cmd
-
-        # Total load factor is the Pythagorean combination of vertical/lateral components.
-        load_factor = jnp.clip(jnp.sqrt(accel_z_component**2 + accel_y_component**2), 0.1, 12.0)
-
-        # Match the learned model's bank convention: positive heading rate has
-        # negative roll. The setpoint trajectory is unchanged; sensors and display
-        # controls consume this reported attitude in the shared body frame.
-        roll_angle = jnp.arctan2(-accel_y_component, accel_z_component)
-
-        aoa_gain = jnp.asarray(0.08)  # rad per g - empirical gain
-        angle_of_attack_next = jnp.clip(
-            aoa_gain * (load_factor - 1.0),
-            self.angle_of_attack_min,
-            self.angle_of_attack_max,
+        # Display controls share the learned model's [-1, 1] encoding.
+        throttle_target = 2.0 * (speed_target - self.v_min) / (self.v_max - self.v_min) - 1.0
+        throttle = state["thr_cmd"] + (1.0 - jnp.exp(-dt / 0.8)) * (
+            throttle_target - state["thr_cmd"]
         )
-
-        # Pitch angle equals flight-path angle plus angle of attack.
-        pitch_angle = jnp.clip(
-            flight_path_angle_next + angle_of_attack_next,
-            self.pitch_angle_min,
-            self.pitch_angle_max,
+        return _update_live_aircraft(
+            state,
+            {
+                "x": state["x"] + vx * dt * 0.001,
+                "y": state["y"] + vy * dt * 0.001,
+                "z": state["z"] + vz * dt * 0.001,
+                "v": speed,
+                "vx": vx,
+                "vy": vy,
+                "vz": vz,
+                "heading": heading,
+                "roll": roll,
+                "pitch": pitch,
+                "flight_path_angle": gamma,
+                "angle_of_attack": aoa,
+                "ail_cmd": jnp.clip(roll / jnp.deg2rad(60.0), -1.0, 1.0),
+                "ele_cmd": jnp.clip((load - 1.0) / 5.0, -1.0, 1.0),
+                "thr_cmd": jnp.clip(throttle, -1.0, 1.0),
+                "n": load,
+            },
         )
-
-        # Horizontal velocity component in m/s.
-        velocity_horizontal = v_next * jnp.cos(flight_path_angle_next)
-
-        # Velocity components in body axes, m/s.
-        vx_ms = velocity_horizontal * jnp.cos(heading_next)
-        vy_ms = velocity_horizontal * jnp.sin(heading_next)
-        vz_ms = v_next * jnp.sin(flight_path_angle_next)
-
-        # Convert velocity components to km/s for position integration.
-        vx_kms = 0.001 * vx_ms
-        vy_kms = 0.001 * vy_ms
-        vz_kms = 0.001 * vz_ms
-
-        # Integrate position in km.
-        x_next = x + dt * vx_kms
-        y_next = y + dt * vy_kms
-        z_next = z + dt * vz_kms
-
-        throttle_time_constant = 0.8  # s - throttle response time
-        throttle_blend = 1.0 - jnp.exp(-dt / throttle_time_constant)
-
-        # Map commanded speed to throttle position [0, 1].
-        throttle_target = jnp.clip(
-            (speed_setpoint - v_min) / jnp.maximum(v_max - v_min, 1e-6), 0.0, 1.0
-        )
-        # Smooth throttle transitions
-        throttle_cmd = jnp.clip(
-            throttle_prev + throttle_blend * (throttle_target - throttle_prev), 0.0, 1.0
-        )
-
-        # Map roll angle to aileron deflection [-1, 1].
-        # Reference: ±60° roll → full aileron deflection
-        aileron_cmd = jnp.clip(roll_angle / jnp.deg2rad(60.0), -1.0, 1.0)
-
-        # Map load factor to elevator deflection [-1, 1].
-        # Reference: n=6g → full pull (5g above 1g baseline)
-        elevator_cmd = jnp.clip((load_factor - 1.0) / 5.0, -1.0, 1.0)
-
-        x_next = alive * x_next + (1.0 - alive) * state["x"]
-        y_next = alive * y_next + (1.0 - alive) * state["y"]
-        z_next = alive * z_next + (1.0 - alive) * state["z"]
-        v_next = alive * v_next + (1.0 - alive) * state["v"]
-        heading_next = alive * heading_next + (1.0 - alive) * state["heading"]
-        roll_angle = alive * roll_angle + (1.0 - alive) * state["roll"]
-        flight_path_angle_next = (
-            alive * flight_path_angle_next + (1.0 - alive) * state["flight_path_angle"]
-        )
-        angle_of_attack_next = (
-            alive * angle_of_attack_next + (1.0 - alive) * state["angle_of_attack"]
-        )
-        throttle_cmd = alive * throttle_cmd + (1.0 - alive) * throttle_prev
-        # Every dynamic/display field is absorbing once an aircraft is dead.
-        pitch_angle = alive * pitch_angle + (1.0 - alive) * state["pitch"]
-        aileron_cmd = alive * aileron_cmd + (1.0 - alive) * state["ail_cmd"]
-        elevator_cmd = alive * elevator_cmd + (1.0 - alive) * state["ele_cmd"]
-        load_factor = alive * load_factor + (1.0 - alive) * state["n"]
-        # Freeze the velocity vector too, mirroring the learned model, so a dead
-        # aircraft's frozen position and reported velocity stay consistent.
-        vx_ms = alive * vx_ms + (1.0 - alive) * state["vx"]
-        vy_ms = alive * vy_ms + (1.0 - alive) * state["vy"]
-        vz_ms = alive * vz_ms + (1.0 - alive) * state["vz"]
-
-        # Return the updated fixed-key aircraft state.
-        return {
-            "x": x_next,
-            "y": y_next,
-            "z": z_next,
-            "v": v_next,
-            "vx": vx_ms,
-            "vy": vy_ms,
-            "vz": vz_ms,
-            "heading": heading_next,
-            "roll": roll_angle,
-            "pitch": pitch_angle,
-            "flight_path_angle": flight_path_angle_next,
-            "angle_of_attack": angle_of_attack_next,
-            "health": state["health"],
-            "alive": alive,
-            "type": state["type"],
-            "tracked_ids": state["tracked_ids"],
-            "tracked": state["tracked"],
-            "contact_ids": state["contact_ids"],
-            "contact_valid": state["contact_valid"],
-            "ail_cmd": aileron_cmd,
-            "ele_cmd": elevator_cmd,
-            "thr_cmd": throttle_cmd,
-            "n": load_factor,
-        }
 
     def _step_agents(self, state: dict, action: jax.Array, max_thrust: float) -> dict:
-        """Step one learned-control aircraft with arcade 3D flight dynamics.
+        """Integrate raw [aileron, elevator, throttle] controls in [-1, 1].
 
-        The learned model consumes raw controls ``[aileron, elevator, throttle]``.
-        Aileron commands bank rate, elevator commands angle-of-attack rate, and
-        throttle commands thrust fraction. The state keeps attitude and velocity
-        direction separate: the nose can lead the flight path for pointing maneuvers,
-        while velocity gradually aligns toward the nose through a bounded aerodynamic
-        coupling term. Speed evolves from thrust, parasitic drag, induced turn drag,
-        and climb/dive gravity energy exchange.
-
-        The model is simplified and uses static-shape array updates with masking for
-        inactive aircraft.
-
-        Args:
-            state: Single-agent aircraft state.
-            action: Raw-control action ``[aileron, elevator, throttle]`` in ``[-1, 1]``.
-            max_thrust: Per-agent thrust multiplier for heterogeneous aircraft.
-
-        Returns:
-            Updated single-agent aircraft state with the same fixed keys.
+        Aileron sets bank rate, elevator sets pitch-minus-flight-path-angle rate,
+        and throttle sets thrust fraction. Nose and velocity turn independently:
+        velocity follows the nose with a lag while gravity bends the flight path.
+        This is an arcade model, not an aerodynamic force balance.
         """
 
-        # State unpacking.
-
-        # Position in km.
         x, y, z = state["x"], state["y"], state["z"]
 
-        # Speed magnitude (m/s) and angles (rad)
         v = state["v"]
         heading = state["heading"]
         roll = state["roll"]
         pitch = state["pitch"]
-        alive = state["alive"]
 
-        # Velocity vector (m/s)
         vx, vy, vz = state["vx"], state["vy"], state["vz"]
 
         action_clipped = jnp.clip(action, -1.0, 1.0)
@@ -823,35 +686,26 @@ class AeroJAXBase(ABC):
         elevator_cmd = action_clipped[..., 1]  # Angle of attack rate command
         throttle_cmd = action_clipped[..., 2]  # Thrust command
 
-        # Aileron → Roll rate (rad/s)
         roll_rate_cmd = aileron_cmd * self.roll_rate_max
 
-        # Elevator → Angle of attack rate (rad/s)
-        # Scale by speed fraction for smoother low-speed handling
         speed_fraction = jnp.clip(
             (v - self.v_min) / jnp.maximum(self.v_max - self.v_min, 1e-6), 0.0, 1.0
         )
         aoa_rate_gain = 0.85 + 0.15 * speed_fraction  # Reduced authority at low speed
         aoa_rate_cmd = elevator_cmd * self.angle_of_attack_rate_max * aoa_rate_gain
 
-        # Throttle → Thrust fraction [0, 1]
         thrust_fraction = 0.5 * (throttle_cmd + 1.0)
 
         roll_next = _wrap_pi(roll + roll_rate_cmd * self.time_delta)
         roll_next = jnp.clip(roll_next, -self.roll_cmd_max, self.roll_cmd_max)
 
-        # Thrust acceleration (m/s²)
-        # Heterogeneous agents have different thrust capabilities via max_thrust multiplier
         max_thrust_acceleration = self.accel_rate * max_thrust
         thrust_acceleration = thrust_fraction * max_thrust_acceleration
 
         # Parasitic drag (m/s²)
-        # Always-on aerodynamic resistance, increases with speed above v_min
         parasitic_drag_acceleration = self.parasitic_drag * jnp.maximum(v - self.v_min, 0.0)
 
         # Induced drag from maneuvering (m/s²)
-        # High-G turns bleed energy proportional to load factor above 1g
-        # Load factor n = 1/cos(φ) for coordinated turns
         load_factor = jnp.clip(
             1.0 / jnp.maximum(jnp.cos(roll_next), 0.15), 0.1, 12.0
         )  # Prevent division by zero at 90° bank
@@ -859,10 +713,8 @@ class AeroJAXBase(ABC):
         induced_drag_acceleration = self.induced_drag_factor * g_excess
 
         # Gravity component along the flight path. (m/s²)
-        # Gain energy when diving (vel_dir_z < 0), lose energy when climbing (vel_dir_z > 0)
         velocity_vector = jnp.stack([vx, vy, vz], axis=-1)
         velocity_magnitude = jnp.linalg.norm(velocity_vector, axis=-1)
-        # Vertical component of unit velocity vector (sin of flight path angle)
         velocity_dir_z = jnp.where(
             velocity_magnitude > 1e-6,
             velocity_vector[..., 2] / velocity_magnitude,
@@ -870,7 +722,6 @@ class AeroJAXBase(ABC):
         )
         gravity_acceleration = -(self.gravity_energy_scale * self.g) * velocity_dir_z
 
-        # Total speed change
         total_acceleration = (
             thrust_acceleration
             - parasitic_drag_acceleration
@@ -879,17 +730,13 @@ class AeroJAXBase(ABC):
         )
         v_next = jnp.clip(v + total_acceleration * self.time_delta, self.v_min, self.v_max)
 
-        # Update heading from bank-induced turn rate.
-        # Arcade approximation: heading rate from bank angle (coordinated turn)
-        # For banked turn: ψ̇ = (g·tan(φ)) / V
+        # Positive roll banks right, so heading decreases in world XY.
         v_safe = jnp.maximum(v_next, 1.0)  # Avoid division by zero
         heading_rate = -self.turn_gain * self.g * jnp.tan(roll_next) / v_safe
         heading_rate = jnp.clip(heading_rate, -self.max_yaw_rate, self.max_yaw_rate)
         heading_next = _wrap_pi(heading + heading_rate * self.time_delta)
 
         # Recover current velocity direction.
-        velocity_magnitude = jnp.linalg.norm(velocity_vector, axis=-1)
-        # Fallback: if speed is near zero, use current attitude as initial direction
         cos_pitch_fallback = jnp.cos(pitch)
         sin_pitch_fallback = jnp.sin(pitch)
         cos_heading_next = jnp.cos(heading_next)
@@ -909,12 +756,10 @@ class AeroJAXBase(ABC):
         )
 
         # Bias velocity direction downward due to gravity.
-        # Adds a small downward component each timestep (simulates gravity's effect on trajectory)
         gravity_magnitude = self.gravity_dir_scale * self.g * self.time_delta / v_safe
         velocity_dir = _normalize(velocity_dir + gravity_magnitude[..., None] * self._down_vector)
 
         # Clamp flight-path angle before AoA dynamics.
-        # Clamp the vertical angle of velocity to prevent unrealistic climbs/dives
         velocity_horizontal_norm = jnp.linalg.norm(velocity_dir[..., :2], axis=-1)
         velocity_track = jnp.where(
             velocity_horizontal_norm > 1e-6,
@@ -928,7 +773,6 @@ class AeroJAXBase(ABC):
             self.flight_path_angle_max,
         )
 
-        # Reconstruct velocity direction with clamped flight path angle
         cos_gamma = jnp.cos(flight_path_angle_clamped)
         sin_gamma = jnp.sin(flight_path_angle_clamped)
         velocity_dir = jnp.stack(
@@ -940,25 +784,20 @@ class AeroJAXBase(ABC):
             axis=-1,
         )
 
-        # Integrate angle-of-attack dynamics.
-        # Elevator commands change angle of attack (nose pitch relative to flight path)
-        # This generates lift and normal acceleration for maneuvering
+        # AoA here is pitch minus flight-path angle; sideslip is separate.
 
-        # Current angle of attack: difference between nose pitch and flight path angle
         angle_of_attack_current = jnp.clip(
             _wrap_pi(pitch - flight_path_angle_clamped),
             self.angle_of_attack_min,
             self.angle_of_attack_max,
         )
 
-        # Integrate angle of attack rate command
         angle_of_attack_next = jnp.clip(
             angle_of_attack_current + aoa_rate_cmd * self.time_delta,
             self.angle_of_attack_min,
             self.angle_of_attack_max,
         )
 
-        # Reconstruct nose pitch from flight path angle + angle of attack
         pitch_next = jnp.clip(
             flight_path_angle_clamped + angle_of_attack_next,
             self.pitch_angle_min,
@@ -980,34 +819,10 @@ class AeroJAXBase(ABC):
         )
 
         # Align velocity toward the nose direction.
-        # Velocity gradually aligns with nose direction (simulates aerodynamic forces)
-        # Uses exponential blend for smooth, dt-consistent behavior
         alignment_blend = 1.0 - jnp.exp(-self.align_rate * self.time_delta)
         velocity_dir = _normalize(velocity_dir + alignment_blend * (forward_vector - velocity_dir))
 
-        # Clamp excessive nose/velocity misalignment.
-        # Limit the angle between nose and velocity to max_nose_vel_angle
-        # Uses spherical linear interpolation (SLERP) only when needed
-
-        dot_product = jnp.clip(jnp.sum(forward_vector * velocity_dir, axis=-1), -1.0, 1.0)
-        misalignment_angle = jnp.arccos(dot_product)
-        max_allowed_angle = self.max_nose_vel_angle
-
-        needs_clamping = misalignment_angle > max_allowed_angle
-
-        # SLERP calculation (only applied if needed)
-        misalignment_safe = jnp.maximum(misalignment_angle, 1e-6)  # Avoid singularity at 0
-        sin_misalignment = jnp.sin(misalignment_safe)
-
-        # Interpolation weights for SLERP
-        fraction = max_allowed_angle / misalignment_safe  # Ratio of allowed/actual angle
-        weight_nose = jnp.sin((1.0 - fraction) * misalignment_safe) / (sin_misalignment + 1e-8)
-        weight_velocity = jnp.sin(fraction * misalignment_safe) / (sin_misalignment + 1e-8)
-        velocity_dir_clamped = _normalize(
-            weight_nose[..., None] * forward_vector + weight_velocity[..., None] * velocity_dir
-        )
-
-        velocity_dir = jnp.where(needs_clamping[..., None], velocity_dir_clamped, velocity_dir)
+        velocity_dir = _limit_nose_angle(velocity_dir, forward_vector, self.max_nose_vel_angle)
 
         velocity_horizontal_norm2 = jnp.linalg.norm(velocity_dir[..., :2], axis=-1)
         velocity_track2 = jnp.where(
@@ -1033,7 +848,6 @@ class AeroJAXBase(ABC):
             axis=-1,
         )
 
-        # Update pitch to reflect final flight path angle + angle of attack
         pitch_next = jnp.clip(
             flight_path_angle_clamped2 + angle_of_attack_next,
             self.pitch_angle_min,
@@ -1042,8 +856,6 @@ class AeroJAXBase(ABC):
         pitch_next = jnp.clip(pitch_next, -jnp.deg2rad(89.5), jnp.deg2rad(89.5))
 
         # Couple nose heading softly toward velocity track.
-        # Softly pull nose heading toward velocity track to reduce drift at 10 Hz
-        # Still allows pointing maneuvers, just prevents excessive divergence
         heading_track_blend = 1.0 - jnp.exp(-self.hdg_track_rate * self.time_delta)
         heading_next = jnp.where(
             velocity_horizontal_norm2 > 1e-6,
@@ -1064,29 +876,8 @@ class AeroJAXBase(ABC):
             axis=-1,
         )
 
-        dot_product_final = jnp.clip(
-            jnp.sum(forward_vector_final * velocity_dir, axis=-1), -1.0, 1.0
-        )
-        misalignment_angle_final = jnp.arccos(dot_product_final)
-        needs_clamping_final = misalignment_angle_final > max_allowed_angle
-
-        misalignment_safe_final = jnp.maximum(misalignment_angle_final, 1e-6)
-        sin_misalignment_final = jnp.sin(misalignment_safe_final)
-
-        fraction_final = max_allowed_angle / misalignment_safe_final
-        weight_nose_final = jnp.sin((1.0 - fraction_final) * misalignment_safe_final) / (
-            sin_misalignment_final + 1e-8
-        )
-        weight_velocity_final = jnp.sin(fraction_final * misalignment_safe_final) / (
-            sin_misalignment_final + 1e-8
-        )
-        velocity_dir_clamped_final = _normalize(
-            weight_nose_final[..., None] * forward_vector_final
-            + weight_velocity_final[..., None] * velocity_dir
-        )
-
-        velocity_dir = jnp.where(
-            needs_clamping_final[..., None], velocity_dir_clamped_final, velocity_dir
+        velocity_dir = _limit_nose_angle(
+            velocity_dir, forward_vector_final, self.max_nose_vel_angle
         )
 
         velocity_vector_next = v_next[..., None] * velocity_dir
@@ -1103,56 +894,29 @@ class AeroJAXBase(ABC):
         )
         angle_of_attack_next = _wrap_pi(pitch_next - flight_path_angle_next)
 
-        # Load factor for observations and logging (from coordinated turn model)
         load_factor_next = load_factor
 
-        x_next = alive * x_next + (1.0 - alive) * x
-        y_next = alive * y_next + (1.0 - alive) * y
-        z_next = alive * z_next + (1.0 - alive) * z
-        v_next = alive * v_next + (1.0 - alive) * v
-        heading_next = alive * heading_next + (1.0 - alive) * heading
-        roll_next = alive * roll_next + (1.0 - alive) * roll
-        pitch_next = alive * pitch_next + (1.0 - alive) * pitch
-        flight_path_angle_next = (
-            alive * flight_path_angle_next + (1.0 - alive) * state["flight_path_angle"]
+        return _update_live_aircraft(
+            state,
+            {
+                "x": x_next,
+                "y": y_next,
+                "z": z_next,
+                "v": v_next,
+                "vx": vx_next,
+                "vy": vy_next,
+                "vz": vz_next,
+                "heading": heading_next,
+                "roll": roll_next,
+                "pitch": pitch_next,
+                "flight_path_angle": flight_path_angle_next,
+                "angle_of_attack": angle_of_attack_next,
+                "ail_cmd": aileron_cmd,
+                "ele_cmd": elevator_cmd,
+                "thr_cmd": throttle_cmd,
+                "n": load_factor_next,
+            },
         )
-        angle_of_attack_next = (
-            alive * angle_of_attack_next + (1.0 - alive) * state["angle_of_attack"]
-        )
-        vx_next = alive * vx_next + (1.0 - alive) * vx
-        vy_next = alive * vy_next + (1.0 - alive) * vy
-        vz_next = alive * vz_next + (1.0 - alive) * vz
-        load_factor_next = alive * load_factor_next + (1.0 - alive) * state["n"]
-        aileron_cmd = alive * aileron_cmd + (1.0 - alive) * state["ail_cmd"]
-        elevator_cmd = alive * elevator_cmd + (1.0 - alive) * state["ele_cmd"]
-        throttle_cmd = alive * throttle_cmd + (1.0 - alive) * state["thr_cmd"]
-
-        # Return the updated fixed-key aircraft state.
-        return {
-            "x": x_next,
-            "y": y_next,
-            "z": z_next,
-            "v": v_next,
-            "vx": vx_next,
-            "vy": vy_next,
-            "vz": vz_next,
-            "heading": heading_next,
-            "roll": roll_next,
-            "pitch": pitch_next,
-            "flight_path_angle": flight_path_angle_next,
-            "angle_of_attack": angle_of_attack_next,
-            "health": state["health"],
-            "alive": alive,
-            "type": state["type"],
-            "tracked_ids": state["tracked_ids"],
-            "tracked": state["tracked"],
-            "contact_ids": state["contact_ids"],
-            "contact_valid": state["contact_valid"],
-            "ail_cmd": aileron_cmd,
-            "ele_cmd": elevator_cmd,
-            "thr_cmd": throttle_cmd,
-            "n": load_factor_next,
-        }
 
     def _step_physics_model(
         self,
@@ -1422,7 +1186,9 @@ class AeroJAXBase(ABC):
 
             boxes = self._maps["boxes"][map_idx]
             obstacle_collision = (
-                (x[:, None] > boxes[None, :, 0] - safety_margin)
+                (boxes[None, :, 2] > boxes[None, :, 0])
+                & (boxes[None, :, 3] > boxes[None, :, 1])
+                & (x[:, None] > boxes[None, :, 0] - safety_margin)
                 & (x[:, None] < boxes[None, :, 2] + safety_margin)
                 & (y[:, None] > boxes[None, :, 1] - safety_margin)
                 & (y[:, None] < boxes[None, :, 3] + safety_margin)
@@ -1486,7 +1252,7 @@ class AeroJAXBase(ABC):
         vy = vxy * jnp.sin(heading)
         vz = speed * jnp.sin(flight_path_angle)
         thr_cmd = (self.parasitic_drag * jnp.maximum(speed - self.v_min, 0.0)) / (
-            self.accel_rate * self._per_agent_thrust
+            jnp.maximum(self.accel_rate * self._per_agent_thrust, 1e-6)
         )
         thr_cmd = 2.0 * jnp.clip(thr_cmd, 0.0, 1.0) - 1.0
 

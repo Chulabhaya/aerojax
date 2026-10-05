@@ -33,7 +33,6 @@ def test_fire_rejects_thresholds_that_change_the_binary_category_meaning(thresho
 
 
 def test_launch_requires_fire_alive_target_track_and_ammo(key):
-    """Verify launches require fire input, a live shooter/target, radar track, and ammo."""
     env = make_bvr_env(missiles_per_agent=1)
     _, state = env.reset(key)
     agent_state, _, bvr_state = set_head_on_state(state)
@@ -74,7 +73,6 @@ def test_launch_requires_fire_alive_target_track_and_ammo(key):
 
 
 def test_multiple_launches_use_each_owners_slots_in_order(key):
-    """Verify each shooter consumes its missile slots in deterministic order."""
     env = make_bvr_env(missiles_per_agent=2, missile_launch_cooldown=0.0)
     _, state = env.reset(key)
     agent_state, _, bvr_state = set_head_on_state(state)
@@ -99,7 +97,6 @@ def test_multiple_launches_use_each_owners_slots_in_order(key):
 
 
 def test_launch_initializes_position_target_age_fuel_and_nose_boost(key):
-    """Verify launch state initializes position, target, age, fuel, and nose boost."""
     env = make_bvr_env(missiles_per_agent=1, missile_launch_boost=250.0)
     _, state = env.reset(key)
     agent_state, _, bvr_state = set_head_on_state(state)
@@ -131,7 +128,6 @@ def test_launch_initializes_position_target_age_fuel_and_nose_boost(key):
 
 
 def test_inactive_missile_slots_are_not_moved_or_consumed():
-    """Verify inactive missile slots remain stationary and unconsumed."""
     env = make_bvr_env()
     state = make_bvr_state(env, x=[10.0, 30.0], y=[10.0, 10.0], z=[5.0, 5.0])
     agent_state, _, bvr_state = state
@@ -151,15 +147,24 @@ def test_inactive_missile_slots_are_not_moved_or_consumed():
     assert jnp.all(miss_by_owner == 0.0)
 
 
-def test_proximity_hit_deactivates_missile_and_reports_target_hit():
-    """Verify proximity hits deactivate missiles and report target kills."""
-    env = make_bvr_env(missile_kill_radius=0.2)
-    env.time_delta = 0.0
-    state = make_bvr_state(env, x=[10.0, 20.0], y=[10.0, 10.0], z=[5.0, 5.0])
+@pytest.mark.parametrize("crossing", ["static", "missile", "target"])
+def test_proximity_hit_deactivates_missile_and_reports_target_hit(crossing):
+    env = make_bvr_env(
+        missile_kill_radius=0.2,
+        missile_max_speed=10000.0,
+        missile_drag_k=0.0,
+        missile_guidance_gain=0.0,
+        missile_motor_accel=0.0,
+    )
+    env.time_delta = 0.0 if crossing == "static" else 0.1
+    env.g = 0.0
+    target_x = 19.6 if crossing == "target" else 20.0
+    state = make_bvr_state(env, x=[10.0, target_x], y=[10.0, 10.0], z=[5.0, 5.0])
     agent_state, _, bvr_state = state
     bvr_state = {
         **bvr_state,
-        "missile_x": bvr_state["missile_x"].at[0].set(20.0),
+        "missile_x": bvr_state["missile_x"].at[0].set(19.6 if crossing == "missile" else 20.0),
+        "missile_vx": bvr_state["missile_vx"].at[0].set(8000.0 if crossing == "missile" else 0.0),
         "missile_y": bvr_state["missile_y"].at[0].set(10.0),
         "missile_z": bvr_state["missile_z"].at[0].set(5.0),
         "missile_alive": bvr_state["missile_alive"].at[0].set(True),
@@ -167,7 +172,13 @@ def test_proximity_hit_deactivates_missile_and_reports_target_hit():
         "missile_target": bvr_state["missile_target"].at[0].set(1),
     }
 
-    stepped_state, hit_by_agent, miss_by_owner = env._step_missiles(bvr_state, agent_state)
+    previous_agents = {
+        **agent_state,
+        "x": agent_state["x"].at[1].set(20.4 if crossing == "target" else target_x),
+    }
+    stepped_state, hit_by_agent, miss_by_owner = env._step_missiles(
+        bvr_state, agent_state, previous_agents
+    )
 
     assert bool(hit_by_agent[1])
     assert not bool(stepped_state["missile_alive"][0])
@@ -207,7 +218,6 @@ def test_timeout_counts_as_miss_but_dead_target_does_not():
 
 
 def test_missiles_only_hit_their_assigned_target_not_nearby_friendly_aircraft():
-    """Verify missile proximity checks cannot kill non-target friendly aircraft."""
     env = make_bvr_env(
         n_agents=3,
         per_agent_team=jnp.array([0, 0, 1], dtype=jnp.int32),
@@ -240,7 +250,6 @@ def test_missiles_only_hit_their_assigned_target_not_nearby_friendly_aircraft():
 
 
 def test_out_of_bounds_missile_deactivates_and_charges_owner_miss():
-    """Verify boundary exits deactivate missiles and count as misses."""
     env = make_bvr_env(missile_max_flight_time=100.0)
     state = make_bvr_state(env, x=[10.0, 30.0], y=[10.0, 10.0], z=[5.0, 5.0])
     agent_state, _, bvr_state = state

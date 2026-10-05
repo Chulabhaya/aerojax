@@ -82,26 +82,20 @@ jobs:
       fail-fast: false
       matrix:
         test_file:
-          - tests/test_environment_split.py
           - tests/test_scenarios.py
+          - tests/test_environment_api.py
           - tests/test_physics.py
-          - tests/test_physics_oracle.py
-          - tests/test_heuristic_physics_behavior.py
           - tests/test_behavioral_oracles.py
-          - tests/test_wvr_core_env.py
           - tests/test_wvr_combat_geometry.py
           - tests/test_wvr_sensors_rewards.py
-          - tests/test_bvr_env.py
           - tests/test_bvr_sensors_tracking.py
           - tests/test_bvr_observations_rewards.py
-          - tests/test_bvr_jit_invariants.py
           - tests/test_bvr_missile_lifecycle.py
           - tests/test_bvr_missile_physics.py
           - tests/test_bvr_ctf_env.py
           - tests/test_native_policy_match.py
           - tests/test_reference_heuristic_behavior.py
           - tests/test_waypoint_env.py
-          - tests/test_joint_observation_equivalence.py
           - tests/test_locality_scaling.py
           - tests/test_reward_scaling.py
 

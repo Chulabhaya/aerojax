@@ -34,6 +34,10 @@ def flip_start_pos(map: dict[str, Array]) -> dict[str, Array]:
         map["start_heading_team_b"],
         map["start_heading_team_a"],
     )
+    map["start_height_team_a"], map["start_height_team_b"] = (
+        map["start_height_team_b"],
+        map["start_height_team_a"],
+    )
     return map
 
 
