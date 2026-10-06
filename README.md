@@ -110,7 +110,7 @@ Combat idle biases and optional collision/disabled-aircraft/missile costs use th
 
 ## Reference policies and custom scenarios
 
-Reference policies use their team's observations and action masks. WVR brackets then pursues; BVR approaches, turns partly away to maintain tracks, retreats at close range and defends against inbound missiles. CTF attackers follow the flag while defenders hold a screen. Policies include local teammate separation and boundary avoidance.
+Reference policies use their team's observations and action masks. WVR brackets then pursues; BVR approaches, turns partly away to maintain tracks, and retreats from close contacts and inbound missiles. CTF attackers follow the flag while defenders hold a screen. Policies include local teammate separation and boundary avoidance.
 
 Expose one learner team with the reference opponent controlled internally:
 

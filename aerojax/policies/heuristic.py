@@ -240,12 +240,11 @@ class _ReferenceHeuristic:
         inbound, missile_range, bearing = self._nearest_inbound(obs)
         launch_range = jnp.sqrt(getattr(self.env, "missile_launch_max_range_sq", 0.0))
         defend = inbound & (missile_range < 0.60 * jnp.maximum(launch_range, 1.0))
-        rows = jnp.arange(obs.shape[0])
-        side = jnp.where((rows % 2) == 0, 1.0, -1.0)
-        notch = _wrap_pi(bearing + side * 0.5 * jnp.pi)
+        # Missiles keep tracking sideways turns; retreat stretches their limited range.
+        escape_heading = _wrap_pi(bearing + jnp.pi)
         defensive_altitude = jnp.clip(ego_z - 1.5, 1.5, 0.80 * self.env.limits[2])
         return (
-            jnp.where(defend, notch, heading),
+            jnp.where(defend, escape_heading, heading),
             jnp.where(defend, jnp.minimum(self.env.v_max * 0.94, 450.0), speed),
             jnp.where(defend, defensive_altitude, altitude),
         )

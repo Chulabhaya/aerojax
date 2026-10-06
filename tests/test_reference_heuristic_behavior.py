@@ -9,6 +9,7 @@ import pytest
 
 from aerojax import AeroJAXBVR, AeroJAXBVRCaptureFlag, AeroJAXWVR, make_scenario
 from aerojax.policies import BVRHeuristicPolicy, CTFHeuristicPolicy, WVRHeuristicPolicy
+from tests.bvr_helpers import make_bvr_env, make_bvr_state
 
 
 def _teams() -> jax.Array:
@@ -284,8 +285,65 @@ def test_bvr_reference_policy_uses_local_inbound_missile_cue():
         jax.random.PRNGKey(20),
     )
     heading, speed = _decode_flight(env, action)
-    np.testing.assert_allclose(heading[0], 0.5 * np.pi, atol=3e-3)
+    np.testing.assert_allclose(heading[0], -np.pi, atol=3e-3)
     np.testing.assert_allclose(speed[0], min(env.v_max * 0.94, 450.0), atol=3e-3)
+
+
+@pytest.mark.parametrize(("distance", "survives"), [(3.0, False), (40.0, True)])
+def test_bvr_reference_missile_escape_depends_on_launch_range(distance, survives):
+    """Retreat defeats a long-range shot but remains vulnerable inside its lethal range."""
+    env = make_bvr_env(
+        limit_x=200.0,
+        limit_y=200.0,
+        missiles_per_agent=1,
+        heuristic_model_team0=True,
+        heuristic_model_team1=True,
+    )
+    policy = BVRHeuristicPolicy(env, team_id=1)
+    aircraft, map_state, missiles = make_bvr_state(
+        env, x=[40.0, 100.0], y=[100.0, 100.0], z=[7.5, 7.5], heading=[0.0, jnp.pi]
+    )
+    missiles = {
+        **missiles,
+        "missile_x": missiles["missile_x"].at[0].set(100.0 - distance),
+        "missile_y": missiles["missile_y"].at[0].set(100.0),
+        "missile_z": missiles["missile_z"].at[0].set(7.5),
+        "missile_vx": missiles["missile_vx"].at[0].set(600.0),
+        "missile_alive": missiles["missile_alive"].at[0].set(True),
+        "missile_spent": jnp.ones_like(missiles["missile_spent"]),
+        "missile_target": missiles["missile_target"].at[0].set(1),
+        "missile_fuel": missiles["missile_fuel"].at[0].set(env.missile_burn_time),
+    }
+
+    def step(state):
+        obs = env._build_observations(state)[1:2]
+        action, _ = policy.act(
+            (),
+            (),
+            obs,
+            env.action_availability(state)[1:2],
+            jnp.zeros(1, dtype=bool),
+            state[1]["episode_length"],
+            jax.random.key(0),
+        )
+        # The shooter stays level without firing; only the existing missile threatens the defender.
+        actions = (
+            jnp.zeros((2, env.action_dim))
+            .at[0, 1]
+            .set(2.0 * (300.0 - env.v_min) / (env.v_max - env.v_min) - 1.0)
+            .at[1]
+            .set(action[0])
+        )
+        return env.step(state, actions, jax.random.key(0))[1]
+
+    def in_flight(state):
+        return jnp.any(state[2]["missile_alive"]) & (state[1]["episode_length"] < 700)
+
+    final = jax.jit(lambda state: jax.lax.while_loop(in_flight, step, state))(
+        (aircraft, map_state, missiles)
+    )
+    assert bool(final[0]["alive"][1]) == survives
+    assert not bool(jnp.any(final[2]["missile_alive"]))
 
 
 def test_ctf_reference_policy_has_distinct_attacker_and_defender_roles():
