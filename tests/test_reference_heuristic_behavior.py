@@ -9,6 +9,7 @@ import pytest
 
 from aerojax import AeroJAXBVR, AeroJAXBVRCaptureFlag, AeroJAXWVR, make_scenario
 from aerojax.policies import BVRHeuristicPolicy, CTFHeuristicPolicy, WVRHeuristicPolicy
+from tests.bvr_helpers import make_bvr_env, make_bvr_state
 
 
 def _teams() -> jax.Array:
@@ -72,7 +73,7 @@ def test_wvr_reference_policy_brackets_visible_distant_target():
 
     action, _ = jax.jit(policy.act)(
         (),
-        (),
+        policy.initial_state((), obs, jax.random.PRNGKey(0)),
         obs,
         mask,
         jnp.zeros((2,), dtype=jnp.bool_),
@@ -81,7 +82,7 @@ def test_wvr_reference_policy_brackets_visible_distant_target():
     )
     heading, speed = _decode_flight(env, action)
     np.testing.assert_allclose(heading, [np.deg2rad(25.0), 0.0], atol=3e-3)
-    np.testing.assert_allclose(speed, 290.0, atol=3e-3)
+    np.testing.assert_allclose(speed, [440.0, 340.0], atol=3e-3)
 
 
 def test_bvr_reference_policy_commit_crank_and_fire_discipline():
@@ -113,7 +114,7 @@ def test_bvr_reference_policy_commit_crank_and_fire_discipline():
     np.testing.assert_allclose(far_speed[0], 335.0, atol=3e-3)
     assert far_action[0, env.action_spec.slot("fire")] == 0.0
 
-    launch = _neutral_observation(env, target_range=40.0)
+    launch = _neutral_observation(env, target_range=17.0)
     launch_action, _ = policy.act(
         (),
         (),
@@ -129,7 +130,7 @@ def test_bvr_reference_policy_commit_crank_and_fire_discipline():
     assert launch_action[0, env.action_spec.slot("fire")] == 1.0
 
 
-def test_bvr_reference_policy_never_fires_through_closed_action_mask():
+def test_bvr_reference_policy_requires_open_mask_and_seeker_visibility():
     env = AeroJAXBVR(
         n_agents=2,
         per_agent_team=_teams(),
@@ -140,7 +141,7 @@ def test_bvr_reference_policy_never_fires_through_closed_action_mask():
         use_stochastic_comm=False,
     )
     policy = BVRHeuristicPolicy(env, team_id=0)
-    obs = _neutral_observation(env, target_range=30.0)
+    obs = _neutral_observation(env, target_range=15.0)
     mask = jnp.ones((1, env.action_dim), dtype=jnp.bool_)
     mask = mask.at[:, env.action_spec.slot("fire")].set(False)
 
@@ -149,6 +150,27 @@ def test_bvr_reference_policy_never_fires_through_closed_action_mask():
         (),
         obs,
         mask,
+        jnp.zeros((1,), dtype=jnp.bool_),
+        jnp.int32(0),
+        jax.random.PRNGKey(3),
+    )
+    assert action[0, env.action_spec.slot("fire")] == 0.0
+    permitted, _ = policy.act(
+        (),
+        (),
+        obs,
+        jnp.ones_like(mask),
+        jnp.zeros((1,), dtype=jnp.bool_),
+        jnp.int32(0),
+        jax.random.PRNGKey(3),
+    )
+    assert permitted[0, env.action_spec.slot("fire")] == 1.0
+    behind = _neutral_observation(env, target_range=-5.0)
+    action, _ = policy.act(
+        (),
+        (),
+        behind,
+        jnp.ones_like(mask),
         jnp.zeros((1,), dtype=jnp.bool_),
         jnp.int32(0),
         jax.random.PRNGKey(3),
@@ -284,8 +306,65 @@ def test_bvr_reference_policy_uses_local_inbound_missile_cue():
         jax.random.PRNGKey(20),
     )
     heading, speed = _decode_flight(env, action)
-    np.testing.assert_allclose(heading[0], 0.5 * np.pi, atol=3e-3)
+    np.testing.assert_allclose(heading[0], -np.pi, atol=3e-3)
     np.testing.assert_allclose(speed[0], min(env.v_max * 0.94, 450.0), atol=3e-3)
+
+
+@pytest.mark.parametrize(("distance", "survives"), [(3.0, False), (40.0, True)])
+def test_bvr_reference_missile_escape_depends_on_launch_range(distance, survives):
+    """Retreat defeats a long-range shot but remains vulnerable inside its lethal range."""
+    env = make_bvr_env(
+        limit_x=200.0,
+        limit_y=200.0,
+        missiles_per_agent=1,
+        heuristic_model_team0=True,
+        heuristic_model_team1=True,
+    )
+    policy = BVRHeuristicPolicy(env, team_id=1)
+    aircraft, map_state, missiles = make_bvr_state(
+        env, x=[40.0, 100.0], y=[100.0, 100.0], z=[7.5, 7.5], heading=[0.0, jnp.pi]
+    )
+    missiles = {
+        **missiles,
+        "missile_x": missiles["missile_x"].at[0].set(100.0 - distance),
+        "missile_y": missiles["missile_y"].at[0].set(100.0),
+        "missile_z": missiles["missile_z"].at[0].set(7.5),
+        "missile_vx": missiles["missile_vx"].at[0].set(600.0),
+        "missile_alive": missiles["missile_alive"].at[0].set(True),
+        "missile_spent": jnp.ones_like(missiles["missile_spent"]),
+        "missile_target": missiles["missile_target"].at[0].set(1),
+        "missile_fuel": missiles["missile_fuel"].at[0].set(env.missile_burn_time),
+    }
+
+    def step(state):
+        obs = env._build_observations(state)[1:2]
+        action, _ = policy.act(
+            (),
+            (),
+            obs,
+            env.action_availability(state)[1:2],
+            jnp.zeros(1, dtype=bool),
+            state[1]["episode_length"],
+            jax.random.key(0),
+        )
+        # The shooter stays level without firing; only the existing missile threatens the defender.
+        actions = (
+            jnp.zeros((2, env.action_dim))
+            .at[0, 1]
+            .set(2.0 * (300.0 - env.v_min) / (env.v_max - env.v_min) - 1.0)
+            .at[1]
+            .set(action[0])
+        )
+        return env.step(state, actions, jax.random.key(0))[1]
+
+    def in_flight(state):
+        return jnp.any(state[2]["missile_alive"]) & (state[1]["episode_length"] < 700)
+
+    final = jax.jit(lambda state: jax.lax.while_loop(in_flight, step, state))(
+        (aircraft, map_state, missiles)
+    )
+    assert bool(final[0]["alive"][1]) == survives
+    assert not bool(jnp.any(final[2]["missile_alive"]))
 
 
 def test_ctf_reference_policy_has_distinct_attacker_and_defender_roles():
@@ -326,9 +405,87 @@ def test_ctf_reference_policy_has_distinct_attacker_and_defender_roles():
     _, speed1 = _decode_flight(env, action1)
     # The attacker role commands high speed, while generic boundary avoidance may
     # slightly reduce it for aircraft spawned inside the edge-avoidance band.
-    assert np.all((speed0 > 350.0) & (speed0 <= 360.0 + 3e-3))
+    assert np.all((speed0 > 430.0) & (speed0 <= 440.0 + 3e-3))
     np.testing.assert_allclose(speed1, np.full((2,), 255.0), atol=3e-3)
     assert float(np.mean(speed0) - np.mean(speed1)) > 90.0
+
+
+def test_wvr_reference_retains_observed_target_through_reordering_and_brief_sensor_loss():
+    env = AeroJAXWVR(
+        n_agents=3, per_agent_team=jnp.array([0, 1, 1]), maps="empty", limit_x=100.0, limit_y=100.0
+    )
+    policy = WVRHeuristicPolicy(env, team_id=0)
+    obs = _neutral_observation(env, target_range=0.0)
+    width = policy._row_width
+    obs = obs.at[0, width + 3].set(0.2).at[0, width + 5].set(0.5)
+    mask = jnp.ones((1, env.action_dim), dtype=bool)
+    done = jnp.zeros(1, dtype=bool)
+    key = jax.random.key(0)
+    act = jax.jit(policy.act)
+    state = policy.initial_state((), obs, key)
+    _, state = act((), state, obs, mask, done, jnp.int32(0), key)
+
+    # The tracked northbound contact moves to row 2; a new, closer contact is behind us.
+    reordered = obs.at[0, 2 * width : 3 * width].set(obs[0, width : 2 * width])
+    reordered = reordered.at[0, 2 * width + 3].set(0.2003)
+    reordered = reordered.at[0, width + 2].set(-0.03).at[0, width + 3].set(0.0)
+    action, state = act((), state, reordered, mask, done, jnp.int32(1), key)
+    assert _decode_flight(env, action)[0][0] > np.pi / 2
+    hidden = reordered.at[0, width : 3 * width].set(0.0)
+    action, state = act((), state, hidden, mask, done, jnp.int32(2), key)
+    assert _decode_flight(env, action)[0][0] > np.pi / 2
+
+    for step in range(3, 43):
+        action, state = act((), state, hidden, mask, done, jnp.int32(step), key)
+    assert _decode_flight(env, action)[0][0] < np.pi / 2
+    assert state.age[0] == policy.contact_memory_time
+
+
+def test_ctf_defender_steers_and_fires_at_the_flag_incursion():
+    env = AeroJAXBVRCaptureFlag(
+        n_agents=3, per_agent_team=jnp.array([0, 0, 1]), maps="empty", limit_x=100.0, limit_y=100.0
+    )
+    policy = CTFHeuristicPolicy(env, team_id=1)
+    obs = _neutral_observation(env, target_range=9.0)
+    width = policy._row_width
+    obs = obs.at[0, 2 * width : 3 * width].set(obs[0, width : 2 * width])
+    obs = obs.at[0, 2 * width + 2].set(0.12).at[0, 2 * width + 3].set(0.10)
+    # Flag center (45, 50), with the second contact inside its outer corner.
+    obs = obs.at[0, policy._ctf_start + 2].set(0.15)
+    action, _ = jax.jit(policy.act)(
+        (),
+        (),
+        obs,
+        jnp.ones((1, env.action_dim), dtype=bool),
+        jnp.zeros(1, dtype=bool),
+        jnp.int32(0),
+        jax.random.key(0),
+    )
+    assert action[0, env.action_spec.slot("target")] == 1.0
+    assert action[0, env.action_spec.slot("fire")] == 1.0
+    assert _decode_flight(env, action)[0][0] > 0.2
+
+
+def test_ctf_attacker_finishes_safe_capture_but_evades_an_immediate_threat():
+    env = AeroJAXBVRCaptureFlag(
+        n_agents=2, per_agent_team=_teams(), maps="empty", limit_x=100.0, limit_y=100.0
+    )
+    policy = CTFHeuristicPolicy(env, team_id=0)
+    obs = _neutral_observation(env, target_range=50.0)
+    obs = obs.at[0, policy._ctf_start + 6].set(1.0).at[0, policy._ctf_start + 9].set(0.5)
+    inbound = policy._ctf_start - env.obs_var_inbound_missile_count
+    obs = obs.at[0, inbound].set(1.0).at[0, inbound + 1].set(0.1)
+    act = jax.jit(policy.act)
+    args = (
+        jnp.ones((1, env.action_dim), dtype=bool),
+        jnp.zeros(1, dtype=bool),
+        jnp.int32(0),
+        jax.random.key(0),
+    )
+    safe, _ = act((), (), obs, *args)
+    imminent, _ = act((), (), obs.at[0, inbound + 1].set(0.004), *args)
+    np.testing.assert_allclose(_decode_flight(env, safe)[0], 0.0, atol=3e-3)
+    np.testing.assert_allclose(np.abs(_decode_flight(env, imminent)[0]), np.pi, atol=3e-3)
 
 
 @pytest.mark.parametrize("capacity", [0, 4])

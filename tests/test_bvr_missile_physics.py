@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -85,7 +86,7 @@ def test_guidance_turn_acceleration_is_capped():
         missile_max_lateral_g=5.0,
         missile_max_speed=2000.0,
     )
-    state = make_bvr_state(env, x=[10.0, 10.0], y=[10.0, 90.0], z=[10.0, 10.0])
+    state = make_bvr_state(env, x=[10.0, 90.0], y=[10.0, 90.0], z=[10.0, 10.0])
     agent_state, _, bvr_state = state
     bvr_state = {
         **bvr_state,
@@ -111,6 +112,59 @@ def test_guidance_turn_acceleration_is_capped():
     assert stepped_state["missile_vy"][0] > 0.0
     # Steering is perpendicular to initial velocity; it must not add axial thrust.
     np.testing.assert_allclose(stepped_state["missile_vx"][0], 800.0, atol=1e-5)
+
+
+@pytest.mark.parametrize("offset", [(0.0, 20.0, 0.0), (0.0, 0.0, 10.0), (-20.0, 5.0, 0.0)])
+def test_seeker_coasts_when_blind_and_reacquires_only_before_timeout(offset):
+    env = make_bvr_env(
+        missile_motor_accel=0.0,
+        missile_drag_k=0.0,
+        missile_seeker_loss_time=0.25,
+    )
+    aircraft, _, missiles = make_bvr_state(env, x=[40.0, 60.0], y=[40.0, 45.0], z=[5.0, 5.0])
+    missiles = {
+        **missiles,
+        "missile_x": missiles["missile_x"].at[0].set(40.0),
+        "missile_y": missiles["missile_y"].at[0].set(40.0),
+        "missile_z": missiles["missile_z"].at[0].set(5.0),
+        "missile_vx": missiles["missile_vx"].at[0].set(600.0),
+        "missile_alive": missiles["missile_alive"].at[0].set(True),
+        "missile_target": missiles["missile_target"].at[0].set(1),
+    }
+    step = jax.jit(env._step_missiles)
+    visible, _, _ = step(missiles, aircraft)
+    assert visible["missile_vy"][0] > 0.0
+
+    blind_aircraft = {
+        **aircraft,
+        "x": aircraft["x"].at[1].set(40.0 + offset[0]),
+        "y": aircraft["y"].at[1].set(40.0 + offset[1]),
+        "z": aircraft["z"].at[1].set(5.0 + offset[2]),
+        "vy": aircraft["vy"].at[1].set(400.0),
+    }
+    blind, hits, misses = step(missiles, blind_aircraft)
+    np.testing.assert_allclose(
+        [blind["missile_vx"][0], blind["missile_vy"][0], blind["missile_vz"][0]],
+        [600.0, 0.0, -env.g * env.time_delta],
+        atol=1e-5,
+    )
+    assert blind["missile_alive"][0]
+    assert not jnp.any(hits)
+    assert not jnp.any(misses)
+    recovered, _, _ = step(blind, aircraft)
+    assert recovered["missile_vy"][0] > 0.0
+    assert recovered["missile_seeker_lost_time"][0] == 0.0
+
+    # Three 0.1 s blind steps exhaust a 0.25 s budget; visibility cannot restore guidance.
+    expired, _, _ = step(blind, blind_aircraft)
+    expired, _, _ = step(expired, blind_aircraft)
+    assert expired["missile_seeker_lost_time"][0] == env.missile_seeker_loss_time
+    lost, _, _ = step(expired, aircraft)
+    assert lost["missile_alive"][0]
+    np.testing.assert_allclose(lost["missile_vy"][0], 0.0, atol=1e-6)
+    np.testing.assert_allclose(
+        lost["missile_vz"][0], expired["missile_vz"][0] - env.g * env.time_delta, atol=1e-5
+    )
 
 
 def test_lofted_high_altitude_shot_flies_farther_in_controlled_coast():

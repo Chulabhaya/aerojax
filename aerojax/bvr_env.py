@@ -44,6 +44,8 @@ class AeroJAXBVR(AeroJAXBase):
         missile_density_scale_km: float = 7.5,
         missile_guidance_gain: float = 4.5,
         missile_max_lateral_g: float = 25.0,
+        missile_seeker_half_angle: float = math.radians(60.0),
+        missile_seeker_loss_time: float = 1.0,
         missile_kill_radius: float = 0.20,
         missile_launch_max_range: float = 70.0,
         missile_ceiling_z: float = 25.0,
@@ -87,6 +89,7 @@ class AeroJAXBVR(AeroJAXBase):
             "missile_max_flight_time": missile_max_flight_time,
             "missile_density_scale_km": missile_density_scale_km,
             "missile_ceiling_z": missile_ceiling_z,
+            "missile_seeker_loss_time": missile_seeker_loss_time,
         }.items():
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
@@ -96,6 +99,8 @@ class AeroJAXBVR(AeroJAXBase):
             raise ValueError("radar cone angles must be finite")
         if not 0.0 <= min_launch_track_quality <= 1.0:
             raise ValueError("min_launch_track_quality must be in [0, 1]")
+        if not 0.0 < missile_seeker_half_angle <= math.pi:
+            raise ValueError("missile_seeker_half_angle must be in (0, pi]")
 
         self.radar_range = radar_range
         self.radar_range_sq = jnp.square(radar_range)
@@ -143,6 +148,8 @@ class AeroJAXBVR(AeroJAXBase):
         self.missile_density_scale_km = missile_density_scale_km
         self.missile_guidance_gain = missile_guidance_gain
         self.missile_max_lateral_accel = missile_max_lateral_g * self.g
+        self.missile_seeker_cos_half_angle = math.cos(missile_seeker_half_angle)
+        self.missile_seeker_loss_time = missile_seeker_loss_time
         self.missile_kill_radius = missile_kill_radius
         self.missile_launch_max_range_sq = jnp.square(missile_launch_max_range)
         # Missile ceiling must be at least the aircraft ceiling.
@@ -210,6 +217,7 @@ class AeroJAXBVR(AeroJAXBase):
             "missile_target": jnp.zeros((self.n_missiles,), dtype=jnp.int32),
             "missile_age": zeros_m,
             "missile_fuel": zeros_m,
+            "missile_seeker_lost_time": zeros_m,
             "missile_launch_cooldown_steps": jnp.zeros((self.n_agents,), dtype=jnp.int32),
         }
 
@@ -446,6 +454,9 @@ class AeroJAXBVR(AeroJAXBase):
         next_state["missile_fuel"] = jnp.where(
             launch_slot, self.missile_burn_time, bvr_state["missile_fuel"]
         )
+        next_state["missile_seeker_lost_time"] = jnp.where(
+            launch_slot, 0.0, bvr_state["missile_seeker_lost_time"]
+        )
         launch_count_by_agent = jnp.sum(
             launch_slot.reshape(self.n_agents, self.missiles_per_agent), axis=1
         ).astype(jnp.float32)
@@ -459,9 +470,7 @@ class AeroJAXBVR(AeroJAXBase):
     def _step_missiles(
         self, bvr_state: dict, agent_states: dict, previous_agent_states: dict | None = None
     ) -> tuple[dict, jax.Array, jax.Array]:
-        """Integrate motor, drag, gravity and capped guidance toward the assigned target; use a
-        swept proximity fuse.
-        """
+        """Integrate seeker-gated guidance, motor, drag and gravity with a swept fuse."""
         mx = bvr_state["missile_x"]
         my = bvr_state["missile_y"]
         mz = bvr_state["missile_z"]
@@ -471,7 +480,7 @@ class AeroJAXBVR(AeroJAXBase):
         active = bvr_state["missile_alive"]
         target = bvr_state["missile_target"]
 
-        # Guidance uses the target state from this step.
+        target_alive = agent_states["alive"][target] == 1
         tx = agent_states["x"][target]
         ty = agent_states["y"][target]
         tz = agent_states["z"][target]
@@ -492,6 +501,19 @@ class AeroJAXBVR(AeroJAXBase):
         vel_x = mvx / speed
         vel_y = mvy / speed
         vel_z = mvz / speed
+
+        # The point-mass missile looks along its velocity. Blind flight is unguided;
+        # the same target can be reacquired until the continuous loss timer expires.
+        lost_time = bvr_state["missile_seeker_lost_time"]
+        tracking = (
+            active
+            & target_alive
+            & (lost_time < self.missile_seeker_loss_time)
+            & (dir_x * vel_x + dir_y * vel_y + dir_z * vel_z >= self.missile_seeker_cos_half_angle)
+        )
+        lost_time_next = jnp.where(
+            tracking, 0.0, jnp.minimum(lost_time + self.time_delta, self.missile_seeker_loss_time)
+        )
 
         # PN turns with line-of-sight rotation (positions converted to metres).
         # A small perpendicular acquisition term steers off-axis/low-closing-speed shots.
@@ -525,7 +547,7 @@ class AeroJAXBVR(AeroJAXBase):
         guide = pn_accel + acquisition_accel
         guide_norm = jnp.linalg.norm(guide, axis=-1) + 1e-8
         guide_scale = jnp.minimum(1.0, self.missile_max_lateral_accel / guide_norm)
-        guide = guide * guide_scale[..., None]
+        guide = jnp.where(tracking[:, None], guide * guide_scale[..., None], 0.0)
         guide_x, guide_y, guide_z = guide[:, 0], guide[:, 1], guide[:, 2]
 
         # Motor burn adds thrust along current velocity; after burnout the missile coasts.
@@ -558,7 +580,6 @@ class AeroJAXBVR(AeroJAXBase):
         age_next = bvr_state["missile_age"] + self.time_delta
         fuel_next = jnp.maximum(bvr_state["missile_fuel"] - self.time_delta, 0.0)
 
-        target_alive = agent_states["alive"][target] == 1
         # Closest point on the relative-motion segment catches crossings between endpoints.
         r0x = tx_prev - mx
         r0y = ty_prev - my
@@ -604,6 +625,7 @@ class AeroJAXBVR(AeroJAXBase):
         next_state["missile_alive"] = alive_next
         next_state["missile_age"] = jnp.where(active, age_next, bvr_state["missile_age"])
         next_state["missile_fuel"] = jnp.where(active, fuel_next, bvr_state["missile_fuel"])
+        next_state["missile_seeker_lost_time"] = jnp.where(active, lost_time_next, lost_time)
 
         hit_by_agent = (
             jnp.zeros((self.n_agents,), dtype=jnp.int32).at[target].add(hit.astype(jnp.int32)) > 0

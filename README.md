@@ -64,7 +64,7 @@ BVR/CTF append two categorical actions to the flight controls: **target** is ran
 
 `env.action_availability(state)` returns a per-slot mask. The target slot is available if any rank is launchable; fire also requires ammunition and an expired cooldown. The chosen rank is checked at launch. The environment does not assign targets across teammates.
 
-Missiles inherit shooter velocity plus a nose-direction boost. Their point-mass flight includes motor burn, altitude-dependent drag, gravity, capped proportional-navigation guidance and a swept proximity fuse. Guidance follows the assigned target's true state; there is no separate seeker simulation. Each aircraft has four shots and a 2.5 s launch cooldown by default.
+Missiles inherit shooter velocity plus a nose-direction boost. Flight includes motor burn, altitude-dependent drag, gravity, capped proportional navigation and a swept proximity fuse. The seeker measures its assigned target inside a 60° cone half-angle around missile velocity. Outside it, the missile flies unguided and can reacquire the same target for 1 s; longer continuous loss permanently disables guidance. Configure these with `missile_seeker_half_angle` (radians) and `missile_seeker_loss_time` (seconds). This is a point-mass approximation without radar filtering or countermeasures. Each aircraft has four shots and a 2.5 s launch cooldown by default.
 
 WVR/BVR award an elimination win only if the winner retains a survivor. Timeout, simultaneous elimination and BVR missile exhaustion with survivors on both teams are draws. BVR waits until no missile remains in flight before ending for exhaustion.
 
@@ -110,7 +110,7 @@ Combat idle biases and optional collision/disabled-aircraft/missile costs use th
 
 ## Reference policies and custom scenarios
 
-Reference policies use their team's observations and action masks. WVR brackets then pursues; BVR approaches, turns partly away to maintain tracks, retreats at close range and defends against inbound missiles. CTF attackers follow the flag while defenders hold a screen. Policies include local teammate separation and boundary avoidance.
+Reference policies use their team's observations and action masks. WVR brackets and pursues, remembers observed target motion for 4 s through sensor loss, and matches speed nearby. BVR maintains radar tracks, saves ammunition for close shots within the missile seeker's cone, and retreats from close threats. CTF attackers approach in separate capture lanes; defenders prioritize flag incursions and retain a reserve. Policies include teammate separation and boundary avoidance.
 
 Expose one learner team with the reference opponent controlled internally:
 
