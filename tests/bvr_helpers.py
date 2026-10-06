@@ -7,26 +7,12 @@ import jax.numpy as jnp
 import numpy as np
 
 from aerojax import AeroJAXBVR
-from tests.helpers import dense_pairwise_agent_geometry
+from tests.helpers import dense_pairwise_agent_geometry, make_env, make_state
 
 
 def make_bvr_env(**kwargs) -> AeroJAXBVR:
     """Create a deterministic small BVR environment with test-friendly defaults."""
     defaults = dict(
-        n_agents=2,
-        per_agent_team=jnp.array([0, 1], dtype=jnp.int32),
-        maps="empty",
-        use_stochastic_obs=False,
-        use_stochastic_comm=False,
-        reward_game_won=0.0,
-        reward_defeat_one_opponent=0.0,
-        reward_detection=0.0,
-        reward_damage=0.0,
-        reward_idle=0.0,
-        reward_agent_disabled=0.0,
-        reward_collision_agent=0.0,
-        reward_collision_obstacle=0.0,
-        divide_reward_by_team_size=False,
         collision_range=0.05,
         missiles_per_agent=2,
         radar_range=100.0,
@@ -34,7 +20,7 @@ def make_bvr_env(**kwargs) -> AeroJAXBVR:
         episode_ends_one_team_dead=False,
     )
     defaults.update(kwargs)
-    return AeroJAXBVR(**defaults)
+    return make_env(AeroJAXBVR, **defaults)
 
 
 def dense_radar_to_file(env: AeroJAXBVR, radar_track) -> tuple[jnp.ndarray, jnp.ndarray]:
@@ -115,40 +101,20 @@ def make_bvr_state(
     episode_length: int = 0,
 ):
     """Build a valid BVR state tuple with hand-checkable aircraft/missile values."""
-    x = jnp.asarray(x, dtype=jnp.float32)
-    y = jnp.asarray(y, dtype=jnp.float32)
-    z = jnp.asarray(z, dtype=jnp.float32)
-    n = x.shape[0]
-
-    if speed is None:
-        speed = jnp.full((n,), 300.0, dtype=jnp.float32)
-    else:
-        speed = jnp.asarray(speed, dtype=jnp.float32)
-    if heading is None:
-        heading = jnp.zeros((n,), dtype=jnp.float32)
-    else:
-        heading = jnp.asarray(heading, dtype=jnp.float32)
-    if flight_path_angle is None:
-        flight_path_angle = jnp.zeros((n,), dtype=jnp.float32)
-    else:
-        flight_path_angle = jnp.asarray(flight_path_angle, dtype=jnp.float32)
-    if angle_of_attack is None:
-        angle_of_attack = jnp.zeros((n,), dtype=jnp.float32)
-    else:
-        angle_of_attack = jnp.asarray(angle_of_attack, dtype=jnp.float32)
-    if pitch is None:
-        pitch = flight_path_angle + angle_of_attack
-    else:
-        pitch = jnp.asarray(pitch, dtype=jnp.float32)
-    if health is None:
-        health = jnp.ones((n,), dtype=jnp.float32)
-    else:
-        health = jnp.asarray(health, dtype=jnp.float32)
-    if alive is None:
-        alive = jnp.ones((n,), dtype=jnp.float32)
-    else:
-        alive = jnp.asarray(alive, dtype=jnp.float32)
-
+    agent_state, map_state = make_state(
+        env,
+        x=x,
+        y=y,
+        z=z,
+        heading=heading,
+        pitch=pitch,
+        flight_path_angle=flight_path_angle,
+        angle_of_attack=angle_of_attack,
+        speed=speed,
+        health=health,
+        alive=alive,
+        episode_length=episode_length,
+    )
     bvr_state = env._empty_bvr_state()
     if radar_track is not None:
         ids, quality = dense_radar_to_file(env, radar_track)
@@ -156,42 +122,14 @@ def make_bvr_state(
             **bvr_state,
             "radar_track_ids": ids,
             "radar_track": quality,
+            "radar_fresh": ids >= 0,
         }
     if bvr_overrides is not None:
         bvr_state = {**bvr_state, **bvr_overrides}
+        if "radar_track_ids" in bvr_overrides and "radar_fresh" not in bvr_overrides:
+            bvr_state = {**bvr_state, "radar_fresh": bvr_state["radar_track_ids"] >= 0}
 
-    vxy = speed * jnp.cos(flight_path_angle)
-    contact_width = max(env.local_aircraft_capacity, 1)
-    agent_state = {
-        "x": x,
-        "y": y,
-        "z": z,
-        "v": speed,
-        "vx": vxy * jnp.cos(heading),
-        "vy": vxy * jnp.sin(heading),
-        "vz": speed * jnp.sin(flight_path_angle),
-        "heading": heading,
-        "roll": jnp.zeros((n,), dtype=jnp.float32),
-        "pitch": pitch,
-        "flight_path_angle": flight_path_angle,
-        "angle_of_attack": angle_of_attack,
-        "ail_cmd": jnp.zeros((n,), dtype=jnp.float32),
-        "ele_cmd": jnp.zeros((n,), dtype=jnp.float32),
-        "thr_cmd": jnp.zeros((n,), dtype=jnp.float32),
-        "n": jnp.ones((n,), dtype=jnp.float32),
-        "health": health,
-        "alive": alive,
-        "type": env._per_agent_type,
-        "tracked_ids": bvr_state["radar_track_ids"],
-        "tracked": bvr_state["radar_track"],
-        "contact_ids": jnp.full((n, contact_width), -1, dtype=jnp.int32),
-        "contact_valid": jnp.zeros((n, contact_width), dtype=jnp.bool_),
-    }
-    map_state = {
-        "map_idx": jnp.int32(0),
-        "aux_rewards_factor": jnp.float32(1.0),
-        "episode_length": jnp.int32(episode_length),
-    }
+    bvr_state = env._update_fused_contacts(agent_state, bvr_state)
     return agent_state, map_state, bvr_state
 
 
@@ -225,8 +163,18 @@ def set_head_on_state(state):
     quality = jnp.zeros_like(bvr_state["radar_track"])
     ids = ids.at[0, 0].set(1).at[1, 0].set(0)
     quality = quality.at[0, 0].set(1.0).at[1, 0].set(1.0)
-    bvr_state = {**bvr_state, "radar_track_ids": ids, "radar_track": quality}
-    agent_state = {**agent_state, "tracked_ids": ids, "tracked": quality}
+    fused_ids = jnp.full_like(bvr_state["fused_contact_ids"], -1)
+    fused_valid = jnp.zeros_like(bvr_state["fused_contact_valid"])
+    fused_ids = fused_ids.at[0, 0].set(1).at[1, 0].set(0)
+    fused_valid = fused_valid.at[0, 0].set(True).at[1, 0].set(True)
+    bvr_state = {
+        **bvr_state,
+        "radar_track_ids": ids,
+        "radar_track": quality,
+        "radar_fresh": ids >= 0,
+        "fused_contact_ids": fused_ids,
+        "fused_contact_valid": fused_valid,
+    }
     return agent_state, map_state, bvr_state
 
 

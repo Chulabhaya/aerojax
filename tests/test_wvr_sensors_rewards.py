@@ -10,7 +10,6 @@ from tests.helpers import agent_feature_rows, make_env, make_state, wvr_track_qu
 
 
 def test_forward_cone_detection_populates_enemy_observation():
-    """Verify forward-cone detection populates enemy observations."""
     env = make_env(
         cone_depth=5.0,
         cone_horizontal_angle=jnp.pi / 4,
@@ -42,7 +41,6 @@ def test_forward_cone_detection_populates_enemy_observation():
 
 
 def test_enemy_behind_view_cone_is_not_detected_without_ally_comm():
-    """Verify enemies behind the view cone remain hidden without ally comms."""
     env = make_env(
         cone_depth=5.0,
         cone_horizontal_angle=jnp.pi / 4,
@@ -68,7 +66,6 @@ def test_enemy_behind_view_cone_is_not_detected_without_ally_comm():
 
 
 def test_deterministic_comm_does_not_leak_enemy_observer_detections():
-    """Verify deterministic comms do not leak enemy observer detections."""
     env = make_env(
         n_agents=3,
         per_agent_team=jnp.array([0, 0, 1], dtype=jnp.int32),
@@ -99,7 +96,6 @@ def test_deterministic_comm_does_not_leak_enemy_observer_detections():
 
 
 def test_damage_reduces_health_when_lock_is_in_weapon_cone():
-    """Verify WVR lock-on damage reduces health inside the weapon cone."""
     env = make_env(
         cone_depth=5.0,
         cone_horizontal_angle=jnp.pi,
@@ -131,7 +127,6 @@ def test_damage_reduces_health_when_lock_is_in_weapon_cone():
 
 
 def test_collision_kills_overlapping_agents_and_applies_collision_penalty():
-    """Verify overlapping agents die and receive collision penalties."""
     env = make_env(
         collision_range=1.0,
         collision_altitude=1.0,
@@ -150,7 +145,6 @@ def test_collision_kills_overlapping_agents_and_applies_collision_penalty():
 
 
 def test_out_of_bounds_penalty_uses_pre_step_alive_status():
-    """Verify out-of-bounds penalties use pre-step alive status."""
     env = make_env(
         reward_collision_obstacle=6.0,
         divide_reward_by_team_size=True,
@@ -170,7 +164,6 @@ def test_out_of_bounds_penalty_uses_pre_step_alive_status():
 
 
 def test_wvr_game_win_reward_and_episode_done_after_final_kill():
-    """Verify eliminating the last WVR opponent pays win reward and ends episode."""
     env = make_env(
         cone_depth=6.0,
         cone_horizontal_angle=jnp.deg2rad(90.0),
@@ -209,7 +202,6 @@ def test_wvr_game_win_reward_and_episode_done_after_final_kill():
 
 
 def test_wvr_healing_is_capped_at_agent_max_health_without_combat_damage():
-    """Verify passive healing cannot exceed each agent's configured max health."""
     env = make_env(
         cone_depth=0.01,
         damage_cone_depth=0.01,
@@ -235,7 +227,6 @@ def test_wvr_healing_is_capped_at_agent_max_health_without_combat_damage():
 
 
 def test_wvr_max_episode_length_sets_episode_done_on_limit():
-    """Verify WVR episodes terminate exactly when the configured time limit is reached."""
     env = make_env(max_episode_length=1, collision_range=0.05)
     state = make_state(
         env,
@@ -254,8 +245,7 @@ def test_wvr_max_episode_length_sets_episode_done_on_limit():
     assert bool(episode_done)
 
 
-def test_wvr_sparse_safety_event_is_common_payoff_and_dead_agents_are_inert():
-    """One teammate's discrete failure is shared only by agents active at decision time."""
+def test_wvr_sparse_safety_event_is_shared_with_dead_teammates():
     env = make_env(
         n_agents=5,
         per_agent_team=jnp.array([0, 0, 0, 1, 1], dtype=jnp.int32),
@@ -279,9 +269,4 @@ def test_wvr_sparse_safety_event_is_common_payoff_and_dead_agents_are_inert():
         state, jnp.zeros((5, 3), dtype=jnp.float32), jax.random.PRNGKey(31)
     )
 
-    # One team-0 obstacle event / initial team size 3 -> -2 for active teammates.
-    assert reward[0] == -2.0
-    assert reward[1] == -2.0
-    assert reward[2] == 0.0
-    assert reward[3] == 0.0
-    assert reward[4] == 0.0
+    np.testing.assert_array_equal(reward, [-2.0, -2.0, -2.0, 0.0, 0.0])

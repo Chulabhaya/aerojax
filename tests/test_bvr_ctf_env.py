@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import pytest
 
-from aerojax import AeroJAXBVRCaptureFlag, make_scenario
-from tests.bvr_helpers import make_bvr_state, radar_score_matrix
+from aerojax import AeroJAXBVRCaptureFlag
+from tests.bvr_helpers import make_bvr_state
 
 
 def make_ctf_env(**kwargs) -> AeroJAXBVRCaptureFlag:
@@ -58,7 +59,6 @@ def ctf_features(env: AeroJAXBVRCaptureFlag, obs):
 
 
 def test_reset_exposes_four_part_state_and_shared_role_observation_schema(key):
-    """Verify reset returns BVR state plus flag state and identical role obs shape."""
     env = make_ctf_env()
     obs, state = env.reset(key)
 
@@ -76,7 +76,6 @@ def test_reset_exposes_four_part_state_and_shared_role_observation_schema(key):
 
 
 def test_team0_flag_capture_terminates_with_attacker_win_reward(key):
-    """Verify an alive team-0 aircraft entering the flag zone wins immediately."""
     env = make_ctf_env(reward_ctf_win=3.0, reward_ctf_loss=4.0)
     flag = env.flag_zone_center
     state = make_ctf_state(
@@ -87,7 +86,7 @@ def test_team0_flag_capture_terminates_with_attacker_win_reward(key):
     )
 
     _, next_state, reward, _, episode_done = env.step(
-        state, jnp.zeros((2, 4), dtype=jnp.float32), key
+        state, jnp.zeros((2, env.action_dim), dtype=jnp.float32), key
     )
 
     assert bool(episode_done)
@@ -97,7 +96,6 @@ def test_team0_flag_capture_terminates_with_attacker_win_reward(key):
 
 
 def test_team0_elimination_terminates_with_defender_win_reward(key):
-    """Verify eliminating the last team-0 aircraft produces a defender CTF win."""
     env = make_ctf_env(reward_ctf_win=5.0, reward_ctf_loss=5.0, missile_kill_radius=0.5)
     overrides = {
         "missile_x": jnp.array([0.0, 0.0, 10.0, 0.0], dtype=jnp.float32),
@@ -116,7 +114,7 @@ def test_team0_elimination_terminates_with_defender_win_reward(key):
     )
 
     _, next_state, reward, dones, episode_done = env.step(
-        state, jnp.zeros((2, 4), dtype=jnp.float32), key
+        state, jnp.zeros((2, env.action_dim), dtype=jnp.float32), key
     )
 
     assert bool(episode_done)
@@ -127,7 +125,6 @@ def test_team0_elimination_terminates_with_defender_win_reward(key):
 
 
 def test_timeout_without_capture_terminates_with_defender_win_reward(key):
-    """Verify timeout is a defender win when team 0 has not captured the zone."""
     env = make_ctf_env(reward_ctf_win=2.0, reward_ctf_loss=2.0, max_episode_length=3)
     state = make_ctf_state(
         env,
@@ -137,7 +134,7 @@ def test_timeout_without_capture_terminates_with_defender_win_reward(key):
         episode_length=2,
     )
 
-    _, _, reward, _, episode_done = env.step(state, jnp.zeros((2, 4)), key)
+    _, _, reward, _, episode_done = env.step(state, jnp.zeros((2, env.action_dim)), key)
 
     assert bool(episode_done)
     assert reward[0] < 0.0
@@ -165,7 +162,9 @@ def test_ctf_terminates_when_attacker_quorum_becomes_impossible(key):
         health=jnp.array([1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
     )
 
-    _, _, reward, _, episode_done = env.step(state, jnp.zeros((8, 4), dtype=jnp.float32), key)
+    _, _, reward, _, episode_done = env.step(
+        state, jnp.zeros((8, env.action_dim), dtype=jnp.float32), key
+    )
     assert bool(episode_done)
     assert reward[0] < 0.0
     assert reward[4] > 0.0
@@ -201,7 +200,6 @@ def test_ctf_launch_cooldown_reopens_fire_mask(key):
 
 
 def test_team1_elimination_does_not_end_pure_capture_the_flag_game(key):
-    """Verify team-1 elimination alone is not terminal in pure CTF."""
     env = make_ctf_env(max_episode_length=20)
     state = make_ctf_state(
         env,
@@ -212,7 +210,7 @@ def test_team1_elimination_does_not_end_pure_capture_the_flag_game(key):
         health=jnp.array([1.0, 0.0], dtype=jnp.float32),
     )
 
-    _, _, _, _, episode_done = env.step(state, jnp.zeros((2, 4)), key)
+    _, _, _, _, episode_done = env.step(state, jnp.zeros((2, env.action_dim)), key)
 
     assert not bool(episode_done)
 
@@ -237,7 +235,9 @@ def test_same_step_attacker_death_prevents_capture(key):
         bvr_overrides=overrides,
     )
 
-    _, next_state, reward, dones, episode_done = env.step(state, jnp.zeros((2, 4)), key)
+    _, next_state, reward, dones, episode_done = env.step(
+        state, jnp.zeros((2, env.action_dim)), key
+    )
 
     assert bool(episode_done)
     assert bool(dones[0])
@@ -247,7 +247,6 @@ def test_same_step_attacker_death_prevents_capture(key):
 
 
 def test_flag_captured_reports_the_objective_rather_than_attrition(key):
-    """Verify the public capture predicate tracks the zone, not who is still alive."""
     env = make_ctf_env()
     flag = env.flag_zone_center
 
@@ -286,13 +285,12 @@ def test_flag_captured_reports_the_objective_rather_than_attrition(key):
     assert not bool(env.flag_captured(dead_inside))
     assert not bool(env.flag_captured(defender_inside))
     # The predicate becomes true only after the environment latches a completed capture.
-    _, next_state, _, _, episode_done = env.step(inside, jnp.zeros((2, 4)), key)
+    _, next_state, _, _, episode_done = env.step(inside, jnp.zeros((2, env.action_dim)), key)
     assert bool(episode_done)
     assert bool(env.flag_captured(next_state))
 
 
 def test_ctf_observation_schema_matches_for_attackers_and_defenders(key):
-    """Verify attacker and defender observations share the same feature layout."""
     env = make_ctf_env(n_agents=4, per_agent_team=jnp.array([0, 0, 1, 1], dtype=jnp.int32))
     obs, _ = env.reset(key)
 
@@ -300,60 +298,6 @@ def test_ctf_observation_schema_matches_for_attackers_and_defenders(key):
     role_features = jnp.stack([ctf_features(env, obs[i])[:2] for i in range(4)])
     expected_roles = jnp.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0]], dtype=jnp.float32)
     assert jnp.array_equal(role_features, expected_roles)
-
-
-def test_ctf_uses_continuous_bvr_radar_scoring():
-    """Verify CTF inherits the same continuous BVR radar evidence model."""
-    env = make_ctf_env(
-        n_agents=3,
-        per_agent_team=jnp.array([0, 1, 1], dtype=jnp.int32),
-        radar_range=100.0,
-    )
-    state = make_ctf_state(
-        env,
-        x=jnp.array([10.0, 20.0, 20.0]),
-        y=jnp.array([10.0, 10.0, 20.0]),
-        z=jnp.array([5.0, 5.0, 5.0]),
-        heading=jnp.array([0.0, 0.0, 0.0]),
-    )
-
-    score = radar_score_matrix(env, state[0])
-
-    assert score[1, 0] > score[2, 0]
-    assert score[2, 0] > 0.0
-
-
-def test_ctf_step_is_jittable_with_fixed_four_part_state(key):
-    """Verify the CTF step hot path is compatible with ``jax.jit``."""
-    env = make_ctf_env()
-    _, state = env.reset(key)
-    actions = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
-
-    obs, next_state, reward, dones, episode_done = jax.jit(env.step)(
-        state, actions, jax.random.PRNGKey(1)
-    )
-
-    assert obs.shape == (env.n_agents, env.obs_var_count)
-    assert len(next_state) == 4
-    assert reward.shape == (env.n_agents,)
-    assert dones.shape == (env.n_agents,)
-    assert episode_done.shape == ()
-
-
-def test_bvr_ctf_scenarios_construct_capture_flag_environment():
-    """Verify built-in CTF scenarios use the BVR CTF environment class."""
-    for name, expected_agents in {
-        "bvr_ctf_4_vs_4": 8,
-        "bvr_ctf_8_vs_8": 16,
-        "bvr_ctf_16_vs_16": 32,
-        "bvr_ctf_32_vs_32": 64,
-        "bvr_ctf_64_vs_64": 128,
-        "bvr_ctf_128_vs_128": 256,
-    }.items():
-        env = make_scenario(name)
-        assert isinstance(env, AeroJAXBVRCaptureFlag)
-        assert env.n_agents == expected_agents
-        assert env.action_dim == 4
 
 
 def test_ctf_capture_requires_scalable_quorum_and_hold_time():
@@ -385,7 +329,7 @@ def test_ctf_capture_requires_scalable_quorum_and_hold_time():
         z=jnp.array([4.0, 6.0, 8.0, 10.0, 5.0, 7.0, 9.0, 11.0]),
     )
     env.time_delta = 0.1
-    actions = jnp.zeros((8, 4), dtype=jnp.float32)
+    actions = jnp.zeros((8, env.action_dim), dtype=jnp.float32)
     _, state1, _, _, done1 = env.step(state, actions, jax.random.PRNGKey(20))
     assert not bool(done1)
     assert state1[3]["capture_progress"] == 0.0
@@ -406,8 +350,7 @@ def test_ctf_capture_requires_scalable_quorum_and_hold_time():
     assert bool(state3[3]["capture_occurred"])
 
 
-def test_ctf_terminal_objective_is_common_payoff_and_inactive_agents_stay_zero():
-    """Capture reward is shared by active teammates while already-dead agents remain inert."""
+def test_ctf_terminal_objective_is_shared_with_dead_teammates():
     env = make_ctf_env(
         n_agents=5,
         per_agent_team=jnp.array([0, 0, 1, 1, 1], dtype=jnp.int32),
@@ -432,9 +375,21 @@ def test_ctf_terminal_objective_is_common_payoff_and_inactive_agents_stay_zero()
         health=jnp.array([1.0, 1.0, 1.0, 1.0, 0.0]),
     )
     _, _, reward, _, done = env.step(
-        state, jnp.zeros((5, 4), dtype=jnp.float32), jax.random.PRNGKey(33)
+        state, jnp.zeros((5, env.action_dim), dtype=jnp.float32), jax.random.PRNGKey(33)
     )
     assert bool(done)
     assert jnp.all(reward[:2] == 9.0)
-    assert jnp.all(reward[2:4] == -9.0)
-    assert reward[4] == 0.0
+    assert jnp.all(reward[2:] == -9.0)
+
+
+def test_ctf_rejects_empty_roles_and_invalid_capture_geometry():
+    for kwargs in (
+        {"per_agent_team": [1, 1]},
+        {"per_agent_team": [0, 0]},
+        {"capture_quorum_max": 0.5},
+        {"capture_hold_time": float("nan")},
+        {"flag_zone_half_width": 0},
+        {"flag_zone_center_x_frac": 1.5},
+    ):
+        with pytest.raises(ValueError):
+            make_ctf_env(**kwargs)

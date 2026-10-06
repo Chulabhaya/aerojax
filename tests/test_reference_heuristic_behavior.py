@@ -5,6 +5,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from aerojax import AeroJAXBVR, AeroJAXBVRCaptureFlag, AeroJAXWVR, make_scenario
 from aerojax.policies import BVRHeuristicPolicy, CTFHeuristicPolicy, WVRHeuristicPolicy
@@ -56,8 +57,9 @@ def _decode_flight(env, action: jax.Array):
 
 def test_wvr_reference_policy_brackets_visible_distant_target():
     env = AeroJAXWVR(
-        n_agents=2,
-        per_agent_team=_teams(),
+        n_agents=4,
+        per_agent_team=jnp.array([0, 0, 1, 1]),
+        per_agent_damage_range=jnp.array([1, 20, 1, 1]),
         maps="empty",
         limit_x=100.0,
         limit_y=100.0,
@@ -65,21 +67,21 @@ def test_wvr_reference_policy_brackets_visible_distant_target():
         use_stochastic_comm=False,
     )
     policy = WVRHeuristicPolicy(env, team_id=0)
-    obs = _neutral_observation(env, target_range=40.0)
-    mask = jnp.ones((1, env.action_dim), dtype=jnp.bool_)
+    obs = jnp.broadcast_to(_neutral_observation(env, target_range=40.0), (2, env.obs_var_count))
+    mask = jnp.ones((2, env.action_dim), dtype=jnp.bool_)
 
     action, _ = jax.jit(policy.act)(
         (),
         (),
         obs,
         mask,
-        jnp.zeros((1,), dtype=jnp.bool_),
+        jnp.zeros((2,), dtype=jnp.bool_),
         jnp.int32(0),
         jax.random.PRNGKey(0),
     )
     heading, speed = _decode_flight(env, action)
-    np.testing.assert_allclose(heading[0], np.deg2rad(25.0), atol=3e-3)
-    np.testing.assert_allclose(speed[0], 290.0, atol=3e-3)
+    np.testing.assert_allclose(heading, [np.deg2rad(25.0), 0.0], atol=3e-3)
+    np.testing.assert_allclose(speed, 290.0, atol=3e-3)
 
 
 def test_bvr_reference_policy_commit_crank_and_fire_discipline():
@@ -109,7 +111,7 @@ def test_bvr_reference_policy_commit_crank_and_fire_discipline():
     far_heading, far_speed = _decode_flight(env, far_action)
     np.testing.assert_allclose(far_heading[0], 0.0, atol=3e-3)
     np.testing.assert_allclose(far_speed[0], 335.0, atol=3e-3)
-    assert far_action[0, 3] == 0.0
+    assert far_action[0, env.action_spec.slot("fire")] == 0.0
 
     launch = _neutral_observation(env, target_range=40.0)
     launch_action, _ = policy.act(
@@ -124,7 +126,7 @@ def test_bvr_reference_policy_commit_crank_and_fire_discipline():
     launch_heading, launch_speed = _decode_flight(env, launch_action)
     np.testing.assert_allclose(launch_heading[0], np.deg2rad(38.0), atol=3e-3)
     np.testing.assert_allclose(launch_speed[0], 360.0, atol=3e-3)
-    assert launch_action[0, 3] == 1.0
+    assert launch_action[0, env.action_spec.slot("fire")] == 1.0
 
 
 def test_bvr_reference_policy_never_fires_through_closed_action_mask():
@@ -151,7 +153,7 @@ def test_bvr_reference_policy_never_fires_through_closed_action_mask():
         jnp.int32(0),
         jax.random.PRNGKey(3),
     )
-    assert action[0, 3] == 0.0
+    assert action[0, env.action_spec.slot("fire")] == 0.0
 
 
 def test_local_teammate_deconfliction_is_observation_bounded():
@@ -244,7 +246,7 @@ def test_bvr_128v128_reference_policy_jits_with_fixed_local_width():
     jax.block_until_ready(action)
 
     assert env.max_agent_in_vec_obs == 9
-    assert action.shape == (128, 4)
+    assert action.shape == (128, env.action_dim)
     assert np.isfinite(np.asarray(action)).all()
 
 
@@ -327,3 +329,31 @@ def test_ctf_reference_policy_has_distinct_attacker_and_defender_roles():
     assert np.all((speed0 > 350.0) & (speed0 <= 360.0 + 3e-3))
     np.testing.assert_allclose(speed1, np.full((2,), 255.0), atol=3e-3)
     assert float(np.mean(speed0) - np.mean(speed1)) > 90.0
+
+
+@pytest.mark.parametrize("capacity", [0, 4])
+def test_bvr_reference_policy_selects_only_launchable_contact_ranks(capacity):
+    env = AeroJAXBVR(
+        n_agents=8,
+        per_agent_team=[0, 0, 0, 0, 1, 1, 1, 1],
+        local_aircraft_capacity=capacity,
+    )
+    policy = BVRHeuristicPolicy(env, 0)
+    obs = jnp.broadcast_to(_neutral_observation(env, target_range=30), (4, env.obs_var_count))
+    if capacity == 0:
+        obs = obs.at[:, env.obs_var_shared_count + env.obs_var_ego_count :].set(0)
+    width = 8 + env._num_agent_types
+    for row in range(1, env.max_agent_in_vec_obs):
+        obs = obs.at[:, row * width].set(1)
+        obs = obs.at[:, row * width + 1].set(0)
+        obs = obs.at[:, row * width + 2].set((30 + row) / env.limits[0])
+    mask = jnp.ones((4, env.action_dim), dtype=jnp.bool_)
+    action, _ = jax.jit(policy.act)(
+        (), (), obs, mask, jnp.zeros(4, dtype=bool), jnp.int32(0), jax.random.key(7)
+    )
+    choices = np.asarray(action[:, env.action_spec.slot("target")])
+    assert np.isfinite(action).all()
+    if capacity:
+        assert np.all(choices < env.target_choice_capacity)
+    else:
+        assert np.all(action[:, env.action_spec.slot("fire")] == 0)

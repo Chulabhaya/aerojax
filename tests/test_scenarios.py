@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import jax.numpy as jnp
+import pytest
 
 from aerojax import (
     AeroJAXBVR,
@@ -13,6 +14,7 @@ from aerojax import (
     list_scenarios,
     make_scenario,
 )
+from aerojax.builtin_maps import BUILTIN_MAP_NAMES
 
 EXPECTED_SCENARIOS = [
     *[f"wvr_{size}_vs_{size}" for size in (8, 16, 32, 64, 128)],
@@ -23,31 +25,12 @@ EXPECTED_SCENARIOS = [
 
 
 def test_builtin_scenario_registry_is_explicit_and_unique():
-    """Verify the built-in registry contains only task-explicit scenarios."""
     scenarios = list_scenarios()
     assert scenarios == EXPECTED_SCENARIOS
     assert len(scenarios) == len(set(scenarios))
 
 
-def test_representative_builtin_scenarios_construct_expected_env_classes():
-    """Verify representative built-in scenarios construct the requested env class."""
-    expected_types = {
-        "wvr_16_vs_16": AeroJAXWVR,
-        "bvr_16_vs_16": AeroJAXBVR,
-        "bvr_ctf_16_vs_16": AeroJAXBVRCaptureFlag,
-        "waypoint_16_agent": AeroJAXWaypoint,
-    }
-
-    for name, env_cls in expected_types.items():
-        env = make_scenario(name)
-        assert isinstance(env, env_cls)
-        assert env.n_agents == env._per_agent_team.shape[0]
-        assert env.obs_var_count == env.observation_space.shape[0]
-        assert env.n_agents_team0 + env.n_agents_team1 == env.n_agents
-
-
 def test_scenario_builder_remaps_arbitrary_type_ids_to_dense_one_hot_indices():
-    """Verify arbitrary type IDs remap to dense one-hot indices."""
     builder = ScenarioBuilder()
     builder.add(team=0, type=7)
     builder.add(team=0, type=42)
@@ -59,7 +42,6 @@ def test_scenario_builder_remaps_arbitrary_type_ids_to_dense_one_hot_indices():
 
 
 def test_scenario_builder_can_select_waypoint_environment():
-    """Verify custom builders can explicitly select the waypoint environment."""
     builder = ScenarioBuilder()
     builder.set_environment("waypoint")
     builder.add_type(0, "default")
@@ -67,34 +49,6 @@ def test_scenario_builder_can_select_waypoint_environment():
 
     assert isinstance(env, AeroJAXWaypoint)
     assert env.n_agents == 1
-
-
-def test_bvr_four_vs_four_uses_density_matched_arena():
-    """The 4v4 BVR diagnostics preserve density and expose the full local roster."""
-    for name in ("bvr_4_vs_4", "bvr_ctf_4_vs_4"):
-        env = make_scenario(name)
-        assert env.n_agents == 8
-        assert env.n_agents_team0 == 4
-        assert env.n_agents_team1 == 4
-        assert env.limits[:2] == (70, 70)
-        assert env.max_episode_length == 10_000
-        assert env.local_aircraft_capacity == 8
-        assert env.max_agent_in_vec_obs == 8
-
-
-def test_builtin_scenarios_use_one_bounded_local_aircraft_schema():
-    """Built-ins keep ego plus at most eight other aircraft rows."""
-    cases = [
-        *[(f"wvr_{size}_vs_{size}", 2 * size) for size in (8, 16, 32, 64, 128)],
-        *[(f"bvr_{size}_vs_{size}", 2 * size) for size in (4, 8, 16, 32, 64, 128)],
-        *[(f"bvr_ctf_{size}_vs_{size}", 2 * size) for size in (4, 8, 16, 32, 64, 128)],
-        *[(f"waypoint_{size}_agent", size) for size in (8, 16, 32, 64, 128)],
-    ]
-    for name, expected_agents in cases:
-        env = make_scenario(name)
-        assert env.n_agents == expected_agents
-        assert env.local_aircraft_capacity == 8
-        assert env.max_agent_in_vec_obs == min(expected_agents, 9)
 
 
 def test_builtin_reward_defaults_are_sparse_and_event_driven():
@@ -113,3 +67,66 @@ def test_builtin_reward_defaults_are_sparse_and_event_driven():
     assert ctf.reward_missile_fire == 0
     assert ctf.reward_missile_miss == 0
     assert waypoint.reward_step == 0
+
+
+def test_builtin_scenario_arena_and_horizon_ladders_are_canonical():
+    """Freeze the audited arena/horizon ladder for every built-in task family."""
+    wvr_waypoint = {
+        8: (30, 10_000),
+        16: (40, 12_000),
+        32: (50, 15_000),
+        64: (70, 18_000),
+        128: (100, 20_000),
+    }
+    bvr = {
+        4: (100, 10_000),
+        8: (100, 10_000),
+        16: (120, 12_000),
+        32: (165, 15_000),
+        64: (230, 18_000),
+        128: (330, 20_000),
+    }
+
+    families = (
+        ("wvr", AeroJAXWVR, wvr_waypoint),
+        ("waypoint", AeroJAXWaypoint, wvr_waypoint),
+        ("bvr", AeroJAXBVR, bvr),
+        ("bvr_ctf", AeroJAXBVRCaptureFlag, bvr),
+    )
+    for family, env_cls, specs in families:
+        for size, (arena, horizon) in specs.items():
+            single_team = family == "waypoint"
+            name = f"waypoint_{size}_agent" if single_team else f"{family}_{size}_vs_{size}"
+            env = make_scenario(name)
+            assert isinstance(env, env_cls)
+            assert tuple(env.limits[:2]) == (arena, arena)
+            assert env.max_episode_length == horizon
+            assert env.n_agents == (size if single_team else 2 * size)
+            assert env.divide_reward_by_team_size
+            assert env.local_aircraft_capacity == 8
+            assert env.max_agent_in_vec_obs == min(env.n_agents, 9)
+            if family == "bvr_ctf":
+                assert 1 <= env.capture_quorum <= env.capture_quorum_max == 8
+            if single_team:
+                assert (env.reward_hit_waypoint, env.reward_team_failure, env.reward_step) == (
+                    10,
+                    5,
+                    0,
+                )
+
+
+def test_builder_accepts_all_registered_maps_and_rejects_invalid_rosters():
+    builder = ScenarioBuilder()
+    builder.add_type(0, "default")
+    builder.add_type(1, "default")
+    for name in BUILTIN_MAP_NAMES:
+        builder.set_map(name)
+        assert builder.make()._maps_names == name
+    with pytest.raises(ValueError, match="Unknown map"):
+        builder.set_map("missing")
+    for team, type_id in ((0.5, 1), (0, 1.5)):
+        with pytest.raises(ValueError):
+            builder.add(team=team, type=type_id)
+    for count in (-1, 1.5):
+        with pytest.raises(ValueError, match="team counts"):
+            ScenarioBuilder.from_config({"team_0": {"default": count}})

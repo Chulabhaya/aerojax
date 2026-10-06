@@ -1,9 +1,4 @@
-"""JAX-native policy composition for standalone AeroJAX matches.
-
-The low-level environments remain policy-agnostic and accept actions for every aircraft.
-This module optionally composes policies around them for standalone evaluation, scripted
-opponents, self-play, or integration into arbitrary MARL frameworks.
-"""
+"""JAX team-policy composition for matches and internally controlled opponents."""
 
 from __future__ import annotations
 
@@ -63,6 +58,7 @@ def _team_size(env: Any, team_id: int) -> int:
 
 
 def _set_team_control_mode(env: Any, team_id: int, mode: AircraftControlMode) -> None:
+    mode = AircraftControlMode(mode)
     use_setpoint = mode == AircraftControlMode.SETPOINT
     if team_id == 0:
         env.set_heuristic_model_team0(use_setpoint)
@@ -73,10 +69,7 @@ def _set_team_control_mode(env: Any, team_id: int, mode: AircraftControlMode) ->
 
 
 class PolicyMatch:
-    """Compose two policies into a JAX-native AeroJAX match.
-
-    Policy parameters and recurrent state are explicit runtime PyTrees.
-    """
+    """Compose two team policies, with parameters and recurrent state as runtime PyTrees."""
 
     def __init__(self, env: Any, team0_policy: TeamPolicy, team1_policy: TeamPolicy):
         if env.n_agents_team0 <= 0 or env.n_agents_team1 <= 0:
@@ -243,13 +236,7 @@ class PolicyMatch:
 
 
 class OpponentEnv:
-    """Expose one team to an external learner while AeroJAX owns the opponent.
-
-    The five-return AeroJAX API is preserved, but observation/action/reward/done arrays
-    contain only ``learner_team``. The complete all-agent observation is retained in
-    :class:`OpponentState` so CTDE adapters may build centralized critic inputs without
-    exposing privileged information to decentralized actors.
-    """
+    """Expose learner-team arrays; retain full observations in state for centralized critics."""
 
     def __init__(
         self,
@@ -265,6 +252,8 @@ class OpponentEnv:
             raise ValueError("opponent_policy.team_id must be the non-learning team")
         if _team_size(env, opponent_team) <= 0:
             raise ValueError("The requested opponent team is empty.")
+        if _team_size(env, learner_team) <= 0:
+            raise ValueError("The requested learner team is empty.")
 
         self.env = env
         self.opponent_policy = opponent_policy

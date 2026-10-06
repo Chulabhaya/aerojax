@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from numbers import Integral
 from typing import Any
 
 import jax.numpy as jnp
 
+from aerojax.builtin_maps import BUILTIN_MAP_NAMES
 from aerojax.bvr_ctf_env import AeroJAXBVRCaptureFlag
 from aerojax.bvr_env import AeroJAXBVR
 from aerojax.waypoint_env import AeroJAXWaypoint
@@ -37,7 +39,7 @@ class ScenarioBuilder:
         self._kwargs: dict[str, Any] = {}
 
     def add_kwarg(self, k: str, v: Any) -> None:
-        """Add a constructor keyword argument that scenario defaults may override."""
+        """Set a constructor default; ``make(...)`` arguments override it."""
         self._kwargs[k] = v
 
     def set_environment(self, environment: str) -> None:
@@ -48,7 +50,7 @@ class ScenarioBuilder:
 
     def set_map(self, map: str, map_size: tuple[float, float] | None = None) -> None:
         """Set the map family and optional x/y size in km."""
-        if map not in ("all", "empty", "two_rooms1", "four_rooms", "center_block"):
+        if map != "all" and map not in BUILTIN_MAP_NAMES:
             raise ValueError(f"Unknown map {map}")
         self._map = map
         self._map_size = map_size
@@ -71,6 +73,10 @@ class ScenarioBuilder:
         thrust: float = 1.0,
     ) -> None:
         """Add one aircraft to the scenario."""
+        if not isinstance(team, Integral) or team not in (0, 1):
+            raise ValueError("team must be 0 or 1")
+        if not isinstance(type, Integral):
+            raise ValueError("type must be an integer")
         self._per_agent_team.append(team)
         self._per_agent_type.append(type)
         self._per_agent_max_health.append(max_health)
@@ -126,27 +132,20 @@ class ScenarioBuilder:
         """Create a builder from a built-in or user-provided scenario config."""
         builder = cls()
         builder.set_environment(config.get("environment", "wvr"))
-        for agent_type, count in config.get("team_0", {}).items():
-            for _ in range(count):
-                builder.add_type(0, agent_type)
-        for agent_type, count in config.get("team_1", {}).items():
-            for _ in range(count):
-                builder.add_type(1, agent_type)
+        for team in (0, 1):
+            for agent_type, count in config.get(f"team_{team}", {}).items():
+                if not isinstance(count, Integral) or count < 0:
+                    raise ValueError("team counts must be nonnegative integers")
+                for _ in range(count):
+                    builder.add_type(team, agent_type)
         builder.set_map(config.get("map", "empty"), config.get("map_size"))
         for k, v in config.get("kwargs", {}).items():
             builder.add_kwarg(k, v)
         return builder
 
 
-def _team(count: int) -> dict[str, int]:
-    """Return a compact homogeneous default-team config."""
-    return {"default": count}
-
-
-# Canonical research scales use an approximately geometric ladder so experiments can
-# probe population growth without changing encounter density solely as a side effect
-# of team size. BVR/CTF also expose a 4v4 diagnostic scale; its ~70 km arena preserves
-# approximately the same aircraft density as the 8v8 100 km baseline.
+# Per-team size -> (square arena in km, episode horizon in steps).
+# BVR 4v4 and 8v8 share 100 km so 4v4 is not dominated by opening salvos.
 _WVR_SCALE_SPECS: dict[int, tuple[int, int]] = {
     8: (30, 10_000),
     16: (40, 12_000),
@@ -155,33 +154,25 @@ _WVR_SCALE_SPECS: dict[int, tuple[int, int]] = {
     128: (100, 20_000),
 }
 _BVR_SCALE_SPECS: dict[int, tuple[int, int]] = {
-    4: (70, 10_000),
+    4: (100, 10_000),
     8: (100, 10_000),
     16: (120, 12_000),
     32: (165, 15_000),
     64: (230, 18_000),
     128: (330, 20_000),
 }
-_WAYPOINT_SCALE_SPECS: dict[int, tuple[int, int]] = {
-    8: (30, 10_000),
-    16: (40, 12_000),
-    32: (50, 15_000),
-    64: (70, 18_000),
-    128: (100, 20_000),
-}
 
 
 def _combat_scenarios(
-    prefix: str,
     environment: str,
     scale_specs: dict[int, tuple[int, int]],
 ) -> dict[str, dict[str, Any]]:
     """Build the canonical symmetric combat ladder for one task family."""
     return {
-        f"{prefix}_{team_size}_vs_{team_size}": {
+        f"{environment}_{team_size}_vs_{team_size}": {
             "environment": environment,
-            "team_0": _team(team_size),
-            "team_1": _team(team_size),
+            "team_0": {"default": team_size},
+            "team_1": {"default": team_size},
             "map": "empty",
             "map_size": (map_size, map_size),
             "kwargs": {"max_episode_length": horizon},
@@ -195,7 +186,7 @@ def _waypoint_scenarios() -> dict[str, dict[str, Any]]:
     return {
         f"waypoint_{team_size}_agent": {
             "environment": "waypoint",
-            "team_0": _team(team_size),
+            "team_0": {"default": team_size},
             "team_1": {},
             "map": "empty",
             "map_size": (map_size, map_size),
@@ -204,14 +195,14 @@ def _waypoint_scenarios() -> dict[str, dict[str, Any]]:
                 "reward_hit_waypoint": 10.0,
             },
         }
-        for team_size, (map_size, horizon) in _WAYPOINT_SCALE_SPECS.items()
+        for team_size, (map_size, horizon) in _WVR_SCALE_SPECS.items()
     }
 
 
 _BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
-    **_combat_scenarios("wvr", "wvr", _WVR_SCALE_SPECS),
-    **_combat_scenarios("bvr", "bvr", _BVR_SCALE_SPECS),
-    **_combat_scenarios("bvr_ctf", "bvr_ctf", _BVR_SCALE_SPECS),
+    **_combat_scenarios("wvr", _WVR_SCALE_SPECS),
+    **_combat_scenarios("bvr", _BVR_SCALE_SPECS),
+    **_combat_scenarios("bvr_ctf", _BVR_SCALE_SPECS),
     **_waypoint_scenarios(),
 }
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from aerojax import AeroJAXBVR, AeroJAXBVRCaptureFlag, AeroJAXWVR
 from aerojax.match import PolicyMatch, make_heuristic_match, with_heuristic_opponent
@@ -91,11 +92,11 @@ def test_opponent_env_exposes_only_learner_team_and_keeps_full_observation():
     observation, state = jax.jit(learner_env.reset)(jax.random.PRNGKey(4))
     assert observation.shape == (2, env.observation_space.shape[0])
     assert state.observation.shape == (4, env.observation_space.shape[0])
-    assert learner_env.action_availability(state).shape == (2, 4)
+    assert learner_env.action_availability(state).shape == (2, env.action_dim)
     assert not env.heuristic_model_team0
     assert env.heuristic_model_team1
 
-    action = jnp.zeros((2, 4), dtype=jnp.float32)
+    action = jnp.zeros((2, env.action_dim), dtype=jnp.float32)
     observation, state, reward, dones, episode_done = jax.jit(learner_env.step)(
         state, action, jax.random.PRNGKey(5)
     )
@@ -149,6 +150,16 @@ def test_ctf_heuristic_match_supports_both_native_roles():
     state = jax.jit(match.reset)(jax.random.PRNGKey(8))
     _, transition = jax.jit(match.step)(state, jax.random.PRNGKey(9))
 
-    assert transition.action.shape == (4, 4)
-    assert set(np.unique(np.asarray(transition.action[:, 3])).tolist()).issubset({0.0, 1.0})
+    assert transition.action.shape == (4, env.action_dim)
+    fire_values = np.unique(np.asarray(transition.action[:, env.action_spec.slot("fire")])).tolist()
+    assert set(fire_values).issubset({0.0, 1.0})
     assert np.isfinite(np.asarray(transition.action)).all()
+
+
+def test_opponent_view_rejects_empty_learner_and_unknown_control_mode():
+    with pytest.raises(ValueError, match="learner team is empty"):
+        with_heuristic_opponent(_wvr(per_agent_team=jnp.ones(4)), learner_team=0)
+    from aerojax.match import _set_team_control_mode
+
+    with pytest.raises(ValueError):
+        _set_team_control_mode(_wvr(), 0, "unknown")

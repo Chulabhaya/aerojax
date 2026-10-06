@@ -1,9 +1,4 @@
-"""Observation-limited reference heuristics shipped with AeroJAX.
-
-The canonical scripted opponents use each controlled team's AeroJAX observation,
-public action-availability mask, and static team-local row/role metadata. They never
-read hidden opponent state or other dynamic information unavailable to the team.
-"""
+"""Reference policies using only team observations, action masks and static task metadata."""
 
 from __future__ import annotations
 
@@ -12,7 +7,7 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 
-from aerojax.locality import stable_smallest_k_indices
+from aerojax.locality import aircraft_body_basis, stable_smallest_k_indices
 from aerojax.policies.base import AircraftControlMode
 
 
@@ -33,7 +28,7 @@ class _ObservationContext(NamedTuple):
     roll: jax.Array
     alive: jax.Array
     forward: jax.Array
-    right: jax.Array
+    left: jax.Array
     up: jax.Array
     world_dx: jax.Array
     world_dy: jax.Array
@@ -91,31 +86,11 @@ class _ReferenceHeuristic:
         roll = roll_norm * (env.roll_max - env.roll_min) + env.roll_min
         return ego_x, ego_y, ego_z, heading, speed, fpa, pitch, roll, alive
 
-    @staticmethod
-    def _basis_from_attitude(
-        heading: jax.Array, pitch: jax.Array, roll: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Return body-frame basis vectors in world coordinates."""
-        cp, sp = jnp.cos(pitch), jnp.sin(pitch)
-        ch, sh = jnp.cos(heading), jnp.sin(heading)
-        cr, sr = jnp.cos(roll), jnp.sin(roll)
-
-        forward = jnp.stack([cp * ch, cp * sh, sp], axis=1)
-        world_up = jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32)
-        right0 = jnp.cross(world_up, forward)
-        norm = jnp.linalg.norm(right0, axis=1, keepdims=True)
-        fallback = jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0], dtype=jnp.float32), forward.shape)
-        right0 = jnp.where(norm > 1e-6, right0 / jnp.maximum(norm, 1e-6), fallback)
-        up0 = jnp.cross(forward, right0)
-        right = cr[:, None] * right0 - sr[:, None] * up0
-        up = sr[:, None] * right0 + cr[:, None] * up0
-        return forward, right, up
-
     def _decode_observation(self, obs: jax.Array) -> _ObservationContext:
         """Decode ego state and bounded local contacts once for the policy hot path."""
         env = self.env
         ego_x, ego_y, ego_z, heading, speed, fpa, pitch, roll, alive = self._ego(obs)
-        forward, right, up = self._basis_from_attitude(heading, pitch, roll)
+        forward, left, up = aircraft_body_basis(heading, pitch, roll)
 
         starts = jnp.arange(1, env.max_agent_in_vec_obs) * self._row_width
         seen = obs[:, starts] > 0.5
@@ -124,9 +99,9 @@ class _ReferenceHeuristic:
         rel_y = obs[:, starts + 3] * env.limits[1]
         rel_z = obs[:, starts + 4] * env.limits[2]
 
-        world_dx = rel_x * forward[:, :1] + rel_y * right[:, :1] + rel_z * up[:, :1]
-        world_dy = rel_x * forward[:, 1:2] + rel_y * right[:, 1:2] + rel_z * up[:, 1:2]
-        world_dz = rel_x * forward[:, 2:3] + rel_y * right[:, 2:3] + rel_z * up[:, 2:3]
+        world_dx = rel_x * forward[:, :1] + rel_y * left[:, :1] + rel_z * up[:, :1]
+        world_dy = rel_x * forward[:, 1:2] + rel_y * left[:, 1:2] + rel_z * up[:, 1:2]
+        world_dz = rel_x * forward[:, 2:3] + rel_y * left[:, 2:3] + rel_z * up[:, 2:3]
         return _ObservationContext(
             ego_x,
             ego_y,
@@ -138,7 +113,7 @@ class _ReferenceHeuristic:
             roll,
             alive,
             forward,
-            right,
+            left,
             up,
             world_dx,
             world_dy,
@@ -147,29 +122,26 @@ class _ReferenceHeuristic:
             teammate,
         )
 
-    @staticmethod
     def _enemy_data(
+        self,
         context: _ObservationContext,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         """Return only hostile contacts from an already-decoded local observation."""
-        hostile = context.seen & (~context.teammate)
+        # BVR may display extra hostiles as backfill; only leading target rows are selectable.
+        width = getattr(self.env, "target_choice_capacity", context.seen.shape[1])
+        hostile = context.seen[:, :width] & (~context.teammate[:, :width])
         return (
             context.ego_x,
             context.ego_y,
             context.ego_z,
-            context.ego_x[:, None] + context.world_dx,
-            context.ego_y[:, None] + context.world_dy,
-            context.ego_z[:, None] + context.world_dz,
+            context.ego_x[:, None] + context.world_dx[:, :width],
+            context.ego_y[:, None] + context.world_dy[:, :width],
+            context.ego_z[:, None] + context.world_dz[:, :width],
             hostile.astype(jnp.float32),
         )
 
     def _local_deconfliction_bias(self, context: _ObservationContext) -> jax.Array:
-        """Compute bounded teammate separation using only locally observed contacts.
-
-        This is deliberately O(N*K), where K is the fixed contact capacity. It avoids
-        the old all-own-team scan and therefore neither leaks hidden teammate state nor
-        grows quadratically with team population.
-        """
+        """Separate nearby observed teammates vertically in O(aircraft * contact_capacity) work."""
         dxy = jnp.sqrt(context.world_dx * context.world_dx + context.world_dy * context.world_dy)
         proximity = jnp.clip(1.0 - dxy / jnp.maximum(self.deconflict_radius_km, 1e-6), 0.0, 1.0)
 
@@ -204,8 +176,8 @@ class _ReferenceHeuristic:
         enemy_y: jax.Array,
         enemy_z: jax.Array,
         enemy_mask: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        """Spread shooters over at most their four nearest visible hostiles."""
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Spread shooters over visible hostiles and return the chosen target rank."""
         n = ego_x.shape[0]
         if enemy_x.shape[1] == 0:
             return (
@@ -214,6 +186,7 @@ class _ReferenceHeuristic:
                 ego_z,
                 jnp.full((n,), jnp.inf, dtype=jnp.float32),
                 jnp.zeros((n,), dtype=jnp.bool_),
+                jnp.zeros((n,), dtype=jnp.int32),
             )
         dx = enemy_x - ego_x[:, None]
         dy = enemy_y - ego_y[:, None]
@@ -226,13 +199,15 @@ class _ReferenceHeuristic:
         count = jnp.sum(valid, axis=1).astype(jnp.int32)
         rows = jnp.arange(n)
         task_width = jnp.minimum(jnp.maximum(count, 1), width)
-        idx = order[rows, jnp.mod(rows, task_width)]
+        target_choice = jnp.mod(rows, task_width).astype(jnp.int32)
+        idx = order[rows, target_choice]
         return (
             enemy_x[rows, idx],
             enemy_y[rows, idx],
             enemy_z[rows, idx],
             jnp.sqrt(masked[rows, idx]),
             count > 0,
+            target_choice,
         )
 
     def _nearest_inbound(self, obs: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -338,7 +313,7 @@ class _ReferenceHeuristic:
         heading = context.heading
         speed = context.speed
         fpa = context.fpa
-        target_x, target_y, target_z, target_range, has_target = assigned
+        target_x, target_y, target_z, target_range, has_target, target_choice = assigned
         tx, ty, tz = target_x - ego_x, target_y - ego_y, target_z - ego_z
 
         horizontal = speed * jnp.cos(fpa)
@@ -357,21 +332,30 @@ class _ReferenceHeuristic:
         rows = jnp.arange(obs.shape[0])
         phase = (rows * self.fire_stagger) % self.fire_interval
         cadence = ((step - phase) % self.fire_interval) == 0
+        target_slot = self.env.action_spec.slot("target")
         fire_slot = self.env.action_spec.slot("fire")
         want_fire = has_target & in_envelope & cadence & action_mask[:, fire_slot]
         fire = jnp.where(want_fire, 1.0, 0.0).astype(jnp.float32)
-        return jnp.concatenate([flight, fire[:, None]], axis=1)
+        action = jnp.zeros((flight.shape[0], self.action_dim), dtype=jnp.float32)
+        action = action.at[:, self.env.action_spec.slots("flight_controls")].set(flight)
+        action = action.at[:, target_slot].set(target_choice.astype(jnp.float32))
+        return action.at[:, fire_slot].set(fire)
 
 
 class WVRHeuristicPolicy(_ReferenceHeuristic):
     """Observation-limited bracket-and-pursuit WVR reference policy."""
+
+    def __init__(self, env: Any, team_id: int):
+        super().__init__(env, team_id)
+        indices = env._team0_indices if team_id == 0 else env._team1_indices
+        self._weapon_range_km = jnp.sqrt(env.damage_range_sq[0, indices])
 
     def act(self, params, policy_state, observation, action_mask, done, step, key):
         del params, action_mask, done, step, key
         context = self._decode_observation(observation)
         enemy_data = self._enemy_data(context)
         ego_x, ego_y, ego_z, *_ = enemy_data
-        tx, ty, tz, target_range, has_enemy = self._assigned_enemy(*enemy_data)
+        tx, ty, tz, target_range, has_enemy, _ = self._assigned_enemy(*enemy_data)
         lim_x, lim_y, z_max = self.env.limits
         tx = jnp.where(has_enemy, tx, 0.5 * lim_x)
         ty = jnp.where(has_enemy, ty, 0.5 * lim_y)
@@ -382,7 +366,7 @@ class WVRHeuristicPolicy(_ReferenceHeuristic):
         side = jnp.where((rows % 2) == 0, 1.0, -1.0)
         los = _wrap_pi(jnp.arctan2(ty - ego_y, tx - ego_x))
         bracket_weight = jnp.clip(
-            (target_range - 0.75 * jnp.sqrt(self.env.damage_range_sq[0, 0])) / 5.0,
+            (target_range - 0.75 * self._weapon_range_km) / 5.0,
             0.0,
             1.0,
         )
@@ -410,7 +394,7 @@ class BVRHeuristicPolicy(_ReferenceHeuristic):
         enemy_data = self._enemy_data(context)
         ego_x, ego_y, ego_z, *_ = enemy_data
         assigned = self._assigned_enemy(*enemy_data)
-        tx, ty, tz, target_range, has_enemy = assigned
+        tx, ty, tz, target_range, has_enemy, _ = assigned
         lim_x, lim_y, z_max = self.env.limits
         tx = jnp.where(has_enemy, tx, 0.5 * lim_x)
         ty = jnp.where(has_enemy, ty, 0.5 * lim_y)
@@ -467,9 +451,9 @@ class CTFHeuristicPolicy(BVRHeuristicPolicy):
         bx = ctf[:, 2] * self.env.limits[0]
         by = ctf[:, 3] * self.env.limits[1]
         bz = ctf[:, 4] * self.env.limits[2]
-        dx = bx * context.forward[:, 0] + by * context.right[:, 0] + bz * context.up[:, 0]
-        dy = bx * context.forward[:, 1] + by * context.right[:, 1] + bz * context.up[:, 1]
-        dz = bx * context.forward[:, 2] + by * context.right[:, 2] + bz * context.up[:, 2]
+        dx = bx * context.forward[:, 0] + by * context.left[:, 0] + bz * context.up[:, 0]
+        dy = bx * context.forward[:, 1] + by * context.left[:, 1] + bz * context.up[:, 1]
+        dz = bx * context.forward[:, 2] + by * context.left[:, 2] + bz * context.up[:, 2]
         return context.ego_x + dx, context.ego_y + dy, context.ego_z + dz
 
     def _attacker(self, policy_state, observation, action_mask, step):
