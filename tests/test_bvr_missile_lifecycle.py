@@ -100,6 +100,12 @@ def test_launch_initializes_position_target_age_fuel_and_nose_boost(key):
     env = make_bvr_env(missiles_per_agent=1, missile_launch_boost=250.0)
     _, state = env.reset(key)
     agent_state, _, bvr_state = set_head_on_state(state)
+    bvr_state = {
+        **bvr_state,
+        "missile_seeker_lost_time": jnp.full_like(
+            bvr_state["missile_seeker_lost_time"], env.missile_seeker_loss_time
+        ),
+    }
     pitch = jnp.deg2rad(30.0)
     agent_state = {
         **agent_state,
@@ -124,6 +130,7 @@ def test_launch_initializes_position_target_age_fuel_and_nose_boost(key):
     assert int(launched_state["missile_target"][0]) == 1
     assert launched_state["missile_age"][0] == 0.0
     assert launched_state["missile_fuel"][0] == env.missile_burn_time
+    assert launched_state["missile_seeker_lost_time"][0] == 0.0
     assert launched_state["missile_vz"][0] > 100.0  # Upward pitch creates lofting energy.
 
 
@@ -145,6 +152,9 @@ def test_inactive_missile_slots_are_not_moved_or_consumed():
     assert not bool(stepped_state["missile_spent"][0])
     assert not bool(jnp.any(hit_by_agent))
     assert jnp.all(miss_by_owner == 0.0)
+    np.testing.assert_array_equal(
+        stepped_state["missile_seeker_lost_time"], bvr_state["missile_seeker_lost_time"]
+    )
 
 
 @pytest.mark.parametrize("crossing", ["static", "missile", "target"])
@@ -349,6 +359,11 @@ def test_invalid_missile_parameters_fail_before_simulation():
         {"missile_launch_max_range": -1},
         {"missile_motor_accel": float("nan")},
         {"min_launch_track_quality": 1.5},
+        {"missile_seeker_half_angle": 0.0},
+        {"missile_seeker_half_angle": float("nan")},
+        {"missile_seeker_half_angle": float("inf")},
+        {"missile_seeker_loss_time": 0.0},
+        {"missile_seeker_loss_time": float("nan")},
     ):
         with pytest.raises(ValueError):
             make_bvr_env(**kwargs)
