@@ -139,7 +139,7 @@ class AeroJAXBase(ABC):
         0, max_tracking_time - min_tracking_time)``. Range/thrust arrays are multipliers.
         Team IDs are 0/1; type IDs index ``num_agent_types`` one-hot classes.
 
-        Rewards are shared among teammates alive before the transition. Team events
+        Rewards are shared by the whole team roster, including dead aircraft. Team events
         use initial roster sizes when ``divide_reward_by_team_size`` is enabled.
         ``debug_reward`` stores each scaled contribution, whose sum equals the reward.
         Local capacities bound information; tiling bounds memory while scanning all agents.
@@ -427,8 +427,8 @@ class AeroJAXBase(ABC):
         team_size = self.n_agents_team0 if team == 0 else self.n_agents_team1
         return 1.0 / max(team_size, 1)
 
-    def _elimination_reward(self, alive_team0, alive_team1, eligible) -> jax.Array:
-        """Reward surviving winners only when both teams had an initial roster."""
+    def _elimination_reward(self, alive_team0, alive_team1) -> jax.Array:
+        """Award elimination wins only when both teams had an initial roster."""
         if self.n_agents_team0 == 0 or self.n_agents_team1 == 0:
             return jnp.zeros(self.n_agents, dtype=jnp.float32)
         team0_won = (alive_team1 == 0) & (alive_team0 > 0)
@@ -436,7 +436,7 @@ class AeroJAXBase(ABC):
         terminal = self.reward_game_won * (
             team0_won.astype(jnp.float32) - team1_won.astype(jnp.float32)
         )
-        return self._share_team_scalars(terminal, -terminal, eligible)
+        return self._share_team_scalars(terminal, -terminal)
 
     def _normalized_attrition_values(
         self, team0_losses: jax.Array | float, team1_losses: jax.Array | float
@@ -448,23 +448,22 @@ class AeroJAXBase(ABC):
         return team0_value, -team0_value
 
     def _share_team_scalars(
-        self, team0_value: jax.Array | float, team1_value: jax.Array | float, eligible: jax.Array
+        self, team0_value: jax.Array | float, team1_value: jax.Array | float
     ) -> jax.Array:
-        """Share each team value with aircraft alive before the transition, including new deaths."""
+        """Broadcast each team's value to its full initial roster throughout the episode."""
         team_value = jnp.where(self._per_agent_team == 0, team0_value, team1_value)
-        return team_value.astype(jnp.float32) * eligible.astype(jnp.float32)
+        return team_value.astype(jnp.float32)
 
     def _team_sum(self, values: jax.Array, team: int) -> jax.Array:
         """Sum a per-agent event quantity over one team."""
         return jnp.sum(values * (self._per_agent_team == team).astype(values.dtype))
 
-    def _team_event_reward(self, events: jax.Array, eligible: jax.Array) -> jax.Array:
-        """Share event counts, normalized by initial team size, among active teammates."""
+    def _team_event_reward(self, events: jax.Array) -> jax.Array:
+        """Share event counts, optionally normalized by initial team size."""
         events = events.astype(jnp.float32)
         return self._share_team_scalars(
             self._team_sum(events, 0) * self._team_event_scale(0),
             self._team_sum(events, 1) * self._team_event_scale(1),
-            eligible,
         )
 
     def _empty_reward_terms(self) -> dict:
@@ -479,28 +478,24 @@ class AeroJAXBase(ABC):
                 self._team_sum(losses, 0), self._team_sum(losses, 1)
             )
             terms["reward_defeat_one_opponent"] = (
-                self.reward_defeat_one_opponent * self._share_team_scalars(team0, team1, alive_pre)
+                self.reward_defeat_one_opponent * self._share_team_scalars(team0, team1)
             )
-        terms["reward_idle"] = self._team_event_reward(
-            self._per_agent_idle_reward * alive_pre, alive_pre
-        )
+        terms["reward_idle"] = self._team_event_reward(self._per_agent_idle_reward * alive_pre)
         if self.reward_idle > 0:
             idle = -self.reward_idle * 0.01 * self.time_delta
-            terms["reward_idle"] += self._share_team_scalars(idle, idle, alive_pre)
+            terms["reward_idle"] += self._share_team_scalars(idle, idle)
         if self.reward_collision_agent > 0:
             terms["reward_collision_agent"] = (
-                -self.reward_collision_agent
-                * self._team_event_reward(events["collided"], alive_pre)
+                -self.reward_collision_agent * self._team_event_reward(events["collided"])
             )
         if self.reward_collision_obstacle > 0:
             obstacle_events = (events["out_of_bounds"] + events["hit_box"]) * alive_pre
             terms["reward_collision_obstacle"] = (
-                -self.reward_collision_obstacle
-                * self._team_event_reward(obstacle_events, alive_pre)
+                -self.reward_collision_obstacle * self._team_event_reward(obstacle_events)
             )
         if self.reward_agent_disabled > 0:
             terms["reward_agent_disabled"] = -self.reward_agent_disabled * self._team_event_reward(
-                losses, alive_pre
+                losses
             )
         return terms
 

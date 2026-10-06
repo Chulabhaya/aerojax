@@ -102,7 +102,7 @@ All physical targets are scanned in `interaction_tile_size=32` blocks. Tiling bo
 
 ## Rewards
 
-Combat rewards are shared among teammates alive **before** the action. Newly destroyed aircraft receive that transition's reward; aircraft already dead receive zero. With `divide_reward_by_team_size=True`, attrition is the difference between fractions of each initial roster lost, including asymmetric teams.
+Each team's full initial roster receives the same reward until the episode ends, including dead aircraft. Death disables physical participation; it does not end the team return. With `divide_reward_by_team_size=True`, attrition is the difference between fractions of each initial roster lost, including asymmetric teams.
 
 Defaults are sparse: WVR/BVR use attrition coefficient 2 and terminal rewards ±5; CTF uses attrition coefficient 1 and objective rewards ±10; Waypoint uses +10 per team checkpoint and −5 for any aircraft loss. Dense shaping and optional safety/missile costs default to zero. These magnitudes do not grow with population size.
 

@@ -3,8 +3,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from aerojax import make_scenario
-from aerojax.wvr_env import AeroJAXWVR
+from aerojax import AeroJAXBVR, AeroJAXWVR, make_scenario
+from tests.helpers import make_env
 
 
 @pytest.mark.parametrize("team_size", [4, 128])
@@ -39,7 +39,7 @@ def test_asymmetric_attrition_is_zero_sum_and_normalized_by_losing_roster() -> N
 
 
 @pytest.mark.parametrize("scenario", ["wvr_8_vs_8", "bvr_8_vs_8", "bvr_ctf_8_vs_8"])
-def test_idle_biases_are_team_shared_scaled_and_absorbing(scenario):
+def test_idle_biases_are_team_shared_after_death_and_scaled(scenario):
     env = make_scenario(
         scenario,
         use_stochastic_obs=False,
@@ -63,7 +63,6 @@ def test_idle_biases_are_team_shared_scaled_and_absorbing(scenario):
         state, jnp.zeros((16, env.action_dim)), jax.random.key(4)
     )
     expected = np.array([1.6992] * 8 + [4.9992] * 8)
-    expected[1] = 0
     assert bool(dead[0]) and bool(dead[1])
     np.testing.assert_allclose(reward, expected, atol=2e-6)
     np.testing.assert_allclose(state[0]["reward_idle"], expected, atol=2e-6)
@@ -71,4 +70,42 @@ def test_idle_biases_are_team_shared_scaled_and_absorbing(scenario):
         sum(value for name, value in state[0].items() if name.startswith("reward_")),
         reward,
         atol=2e-6,
+    )
+
+
+@pytest.mark.parametrize("env_cls", [AeroJAXWVR, AeroJAXBVR])
+def test_early_death_keeps_later_team_return_without_physical_participation(env_cls):
+    env = make_env(
+        env_cls,
+        n_agents=3,
+        per_agent_team=jnp.array([0, 0, 1]),
+        reward_defeat_one_opponent=1,
+        reward_game_won=5,
+        divide_reward_by_team_size=True,
+        debug_reward=True,
+    )
+    _, state = env.reset(jax.random.key(10))
+    aircraft = {
+        **state[0],
+        "x": jnp.array([-1.0, 10.0, 15.0]),
+        "y": jnp.array([5.0, 10.0, 15.0]),
+        "z": jnp.full(3, 5.0),
+    }
+    state = (aircraft, *state[1:])
+    actions = jnp.zeros((3, env.action_dim)).at[0, :3].set(1)
+    step = jax.jit(env.step)
+    _, state, early_reward, dead, done = step(state, actions, jax.random.key(11))
+    assert bool(dead[0]) and not bool(done)
+    np.testing.assert_array_equal(early_reward, [-0.5, -0.5, 0.5])
+
+    frozen = state[0]
+    state = ({**frozen, "x": frozen["x"].at[2].set(-1)}, *state[1:])
+    _, state, final_reward, dead, done = step(state, actions, jax.random.key(12))
+    assert bool(done) and bool(dead[0]) and bool(dead[2])
+    np.testing.assert_array_equal(final_reward, [6.0, 6.0, -6.0])
+    for name in ("x", "y", "z", "v", "heading", "pitch", "roll", "health", "alive"):
+        np.testing.assert_array_equal(state[0][name][0], frozen[name][0])
+    np.testing.assert_array_equal(
+        sum(value for name, value in state[0].items() if name.startswith("reward_")),
+        final_reward,
     )

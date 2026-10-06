@@ -350,8 +350,7 @@ def test_ctf_capture_requires_scalable_quorum_and_hold_time():
     assert bool(state3[3]["capture_occurred"])
 
 
-def test_ctf_terminal_objective_is_common_payoff_and_inactive_agents_stay_zero():
-    """Capture reward is shared by active teammates while already-dead agents remain inert."""
+def test_ctf_terminal_objective_is_shared_with_dead_teammates():
     env = make_ctf_env(
         n_agents=5,
         per_agent_team=jnp.array([0, 0, 1, 1, 1], dtype=jnp.int32),
@@ -380,8 +379,7 @@ def test_ctf_terminal_objective_is_common_payoff_and_inactive_agents_stay_zero()
     )
     assert bool(done)
     assert jnp.all(reward[:2] == 9.0)
-    assert jnp.all(reward[2:4] == -9.0)
-    assert reward[4] == 0.0
+    assert jnp.all(reward[2:] == -9.0)
 
 
 def test_ctf_rejects_empty_roles_and_invalid_capture_geometry():

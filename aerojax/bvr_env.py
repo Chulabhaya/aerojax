@@ -672,11 +672,11 @@ class AeroJAXBVR(AeroJAXBase):
         terms = super()._combat_reward_terms(alive_pre, alive, events)
         if self.reward_missile_fire > 0:
             terms["reward_missile_fire"] = -self.reward_missile_fire * self._team_event_reward(
-                events["launches"], alive_pre
+                events["launches"]
             )
         if self.reward_missile_miss > 0:
             terms["reward_missile_miss"] = -self.reward_missile_miss * self._team_event_reward(
-                events["misses"], alive_pre
+                events["misses"]
             )
         return terms
 
@@ -708,7 +708,7 @@ class AeroJAXBVR(AeroJAXBase):
         time_limit_reached = map_state["episode_length"] >= self.max_episode_length
 
         terms = {name: map_state["aux_rewards_factor"] * value for name, value in terms.items()}
-        terms["reward_game_won"] = self._elimination_reward(alive_team0, alive_team1, alive_pre)
+        terms["reward_game_won"] = self._elimination_reward(alive_team0, alive_team1)
         reward, agent_states = self._finish_rewards(agent_states, terms)
 
         next_states = (agent_states, map_state, bvr_state)

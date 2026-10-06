@@ -136,7 +136,7 @@ def test_heuristic_heading_controller_takes_shortest_path_across_pi_wrap() -> No
 
 
 @pytest.mark.parametrize("heuristic", [False, True])
-def test_dead_aircraft_freezes_all_dynamic_fields_and_receives_no_reward(heuristic):
+def test_dead_aircraft_freezes_all_dynamic_fields(heuristic):
     env = make_env(heuristic_model_team0=heuristic, heuristic_model_team1=heuristic)
     state, map_state = make_state(
         env, x=[5.0, 10.0], y=[5.0, 10.0], z=[5.0, 5.0], alive=[0.0, 1.0], health=[0.0, 1.0]
@@ -148,10 +148,9 @@ def test_dead_aircraft_freezes_all_dynamic_fields_and_receives_no_reward(heurist
         "thr_cmd": jnp.array([-0.15, 0.0]),
         "n": jnp.array([1.45, 1.0]),
     }
-    _, next_state, reward, *_ = env.step((state, map_state), jnp.ones((2, 3)), jax.random.key(2))
+    _, next_state, *_ = env.step((state, map_state), jnp.ones((2, 3)), jax.random.key(2))
     for name in state.keys() - {"contact_ids", "contact_valid", "tracked_ids", "tracked"}:
         np.testing.assert_array_equal(next_state[0][name][0], state[name][0])
-    assert reward[0] == 0.0
 
 
 @pytest.mark.parametrize("heuristic", [False, True])

@@ -245,8 +245,7 @@ def test_wvr_max_episode_length_sets_episode_done_on_limit():
     assert bool(episode_done)
 
 
-def test_wvr_sparse_safety_event_is_common_payoff_and_dead_agents_are_inert():
-    """One teammate's discrete failure is shared only by agents active at decision time."""
+def test_wvr_sparse_safety_event_is_shared_with_dead_teammates():
     env = make_env(
         n_agents=5,
         per_agent_team=jnp.array([0, 0, 0, 1, 1], dtype=jnp.int32),
@@ -270,9 +269,4 @@ def test_wvr_sparse_safety_event_is_common_payoff_and_dead_agents_are_inert():
         state, jnp.zeros((5, 3), dtype=jnp.float32), jax.random.PRNGKey(31)
     )
 
-    # One team-0 obstacle event / initial team size 3 -> -2 for active teammates.
-    assert reward[0] == -2.0
-    assert reward[1] == -2.0
-    assert reward[2] == 0.0
-    assert reward[3] == 0.0
-    assert reward[4] == 0.0
+    np.testing.assert_array_equal(reward, [-2.0, -2.0, -2.0, 0.0, 0.0])

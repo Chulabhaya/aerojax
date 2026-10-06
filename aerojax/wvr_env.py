@@ -47,8 +47,7 @@ class AeroJAXWVR(AeroJAXBase):
         # Pre-process actions.
         actions = self.action_spec.sanitize(actions)
 
-        # Step through agent physics models. Keep the pre-transition alive mask so
-        # agents that were already inactive remain reward-inert.
+        # Preserve the pre-step alive mask for loss counts and event eligibility.
         agent_states, map_state = states
         alive_pre = agent_states["alive"]
         agent_states = self._step_agent_models(agent_states, actions)
@@ -125,18 +124,16 @@ class AeroJAXWVR(AeroJAXBase):
                 0.5 * enemies_detected_count - 0.2 * detected_by_count
             ) * self.time_delta
             terms["reward_detection"] = self.reward_detection * self._team_event_reward(
-                detection_raw, alive_pre
+                detection_raw
             )
         if self.reward_damage > 0:
             damage_raw = (
                 damage_dealt_to_enemies - 0.5 * damage_received_per_agent
             ) * self.time_delta
-            terms["reward_damage"] = self.reward_damage * self._team_event_reward(
-                damage_raw, alive_pre
-            )
+            terms["reward_damage"] = self.reward_damage * self._team_event_reward(damage_raw)
 
         terms = {name: map_state["aux_rewards_factor"] * value for name, value in terms.items()}
-        terms["reward_game_won"] = self._elimination_reward(alive_team0, alive_team1, alive_pre)
+        terms["reward_game_won"] = self._elimination_reward(alive_team0, alive_team1)
         agent_states = {
             **agent_states,
             "health": health,

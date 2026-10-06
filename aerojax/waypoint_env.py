@@ -185,22 +185,20 @@ class AeroJAXWaypoint(AeroJAXBase):
 
         terms = self._empty_reward_terms()
         terms["reward_hit_waypoint"] = self._share_team_scalars(
-            self.reward_hit_waypoint * checkpoint_complete.astype(jnp.float32), 0.0, alive_pre
+            self.reward_hit_waypoint * checkpoint_complete.astype(jnp.float32), 0.0
         )
-        terms["reward_step"] = self._share_team_scalars(self.reward_step, 0.0, alive_pre)
+        terms["reward_step"] = self._share_team_scalars(self.reward_step, 0.0)
         terms["reward_team_failure"] = self._share_team_scalars(
-            -self.reward_team_failure * any_new_death.astype(jnp.float32), 0.0, alive_pre
+            -self.reward_team_failure * any_new_death.astype(jnp.float32), 0.0
         )
         if self.reward_collision_agent > 0:
             terms["reward_collision_agent"] = (
-                -self.reward_collision_agent
-                * self._team_event_reward(safety["collided"], alive_pre)
+                -self.reward_collision_agent * self._team_event_reward(safety["collided"])
             )
         if self.reward_collision_obstacle > 0:
             obstacle_events = (safety["out_of_bounds"] + safety["hit_box"]) * alive_pre
             terms["reward_collision_obstacle"] = (
-                -self.reward_collision_obstacle
-                * self._team_event_reward(obstacle_events, alive_pre)
+                -self.reward_collision_obstacle * self._team_event_reward(obstacle_events)
             )
 
         map_state = {

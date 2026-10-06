@@ -268,7 +268,7 @@ class AeroJAXBVRCaptureFlag(AeroJAXBVR):
         team1_terminal = self.reward_ctf_win * defender_win.astype(
             jnp.float32
         ) - self.reward_ctf_loss * flag_captured.astype(jnp.float32)
-        terminal_reward = self._share_team_scalars(team0_terminal, team1_terminal, alive_pre)
+        terminal_reward = self._share_team_scalars(team0_terminal, team1_terminal)
         terms = {name: map_state["aux_rewards_factor"] * value for name, value in terms.items()}
         terms["reward_game_won"] = terminal_reward
         reward, agent_states = self._finish_rewards(agent_states, terms)

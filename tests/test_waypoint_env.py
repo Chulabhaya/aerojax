@@ -174,8 +174,7 @@ def test_cooperative_waypoint_requires_every_aircraft_before_shared_reward():
     assert not bool(jnp.any(state2[2]["reached"]))
 
 
-def test_waypoint_team_failure_is_shared_only_by_agents_active_at_decision_time():
-    """A loss transition is shared, while already-dead agents stay reward-inert."""
+def test_waypoint_team_failure_is_shared_with_dead_teammates():
     env = make_waypoint_env(
         n_agents=3,
         per_agent_team=jnp.array([0, 0, 0], dtype=jnp.int32),
@@ -195,9 +194,7 @@ def test_waypoint_team_failure_is_shared_only_by_agents_active_at_decision_time(
     _, _, reward, _, done = env.step(
         state, jnp.zeros((3, 3), dtype=jnp.float32), jax.random.PRNGKey(12)
     )
-    assert reward[0] == -5.0
-    assert reward[1] == -5.0
-    assert reward[2] == 0.0
+    assert jnp.all(reward == -5.0)
     assert bool(done)
 
 
