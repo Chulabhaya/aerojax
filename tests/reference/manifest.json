@@ -1,0 +1,12 @@
+{
+  "source_archive": "mars_submission(5).zip",
+  "paper_tag": "v1.0.0",
+  "paper_commit": "ac90f65e5ae9ddada1c85a17472a077c50744425",
+  "sha256": {
+    "aerojax/aerojax_env.py": "ea53a23a29a0188d049386944ab17012d2a72c5748ca9929804d2bc0db31b6c7",
+    "aerojax/builtin_maps.py": "1abd523dc3d9ec8fdec61ce4ab1d0c7917c91003a1b971f22f512902338b308b",
+    "aerojax/jax_utils.py": "1e1532f0863aa80ef7c999bf7642b424afd360527893e211077b6853f12cf0ee",
+    "aerojax/scenarios.py": "723e7e30796298d5d4f751b91d533c81ed99d5fdbfa81d183c24204283392d14",
+    "Mava/mava/wrappers/aerojax.py": "a60e3005f79f991e3b54710c1a17532ec91bec03b4d443612e51c87e83a94dcb"
+  }
+}

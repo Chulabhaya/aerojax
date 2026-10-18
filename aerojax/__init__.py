@@ -1,39 +1,19 @@
-"""JAX aerial MARL tasks: visual combat, missile combat, capture-the-flag and waypoints."""
+"""The original NeurIPS 2026 MARS-paper aerial combat benchmark."""
 
-from .action_spec import ActionBlock, ActionSpec
-from .bvr_ctf_env import AeroJAXBVRCaptureFlag
-from .bvr_env import AeroJAXBVR
-from .match import OpponentEnv, PolicyMatch, make_heuristic_match, with_heuristic_opponent
-from .policies import (
-    AircraftControlMode,
-    BVRHeuristicPolicy,
-    CTFHeuristicPolicy,
-    TeamPolicy,
-    WVRHeuristicPolicy,
-    make_heuristic_policy,
-)
+from .aerojax_env import AeroJAX
+from .benchmark import make_paper_scenario
+from .match import OpponentState, ScriptedOpponent, with_heuristic_opponent
+from .policies import PaperHeuristic
 from .scenarios import ScenarioBuilder, list_scenarios, make_scenario
-from .waypoint_env import AeroJAXWaypoint
-from .wvr_env import AeroJAXWVR
 
 __all__ = [
-    "ActionBlock",
-    "ActionSpec",
-    "AeroJAXBVR",
-    "AeroJAXBVRCaptureFlag",
-    "AeroJAXWVR",
-    "AeroJAXWaypoint",
-    "AircraftControlMode",
-    "BVRHeuristicPolicy",
-    "CTFHeuristicPolicy",
-    "OpponentEnv",
-    "PolicyMatch",
+    "AeroJAX",
+    "OpponentState",
+    "PaperHeuristic",
     "ScenarioBuilder",
-    "TeamPolicy",
-    "WVRHeuristicPolicy",
+    "ScriptedOpponent",
     "list_scenarios",
-    "make_heuristic_match",
-    "make_heuristic_policy",
     "make_scenario",
+    "make_paper_scenario",
     "with_heuristic_opponent",
 ]

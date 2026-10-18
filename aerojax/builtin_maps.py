@@ -1,23 +1,47 @@
-"""Obstacle columns and mirrored team spawn regions, authored in map coordinates."""
+"""Built-in map definitions and utilities for AeroJAX environment.
+
+This module defines the obstacle layouts, spawn positions, and initial headings
+for various tactical scenarios in the AeroJAX environment.
+"""
 
 import jax.numpy as jnp
 from jax import Array
 
-_REFERENCE_CEILING_KM = 15.0
+# ============================================================================ #
+# --- Helper Functions --- #
+# ============================================================================ #
 
 
 def flip_start_pos(map: dict[str, Array]) -> dict[str, Array]:
-    """Swap both teams' spawn boxes, altitude bands and headings."""
+    """Swap the starting positions and headings of both teams.
+
+    Args:
+        map: Dictionary containing map configuration including start positions
+            and headings for both teams.
+
+    Returns:
+        New map dictionary with team positions and headings swapped.
+    """
     map = map.copy()
-    for field in ("start_pos", "start_heading", "start_height"):
-        a, b = f"{field}_team_a", f"{field}_team_b"
-        map[a], map[b] = map[b], map[a]
+    map["start_pos_team_a"], map["start_pos_team_b"] = (
+        map["start_pos_team_b"],
+        map["start_pos_team_a"],
+    )
+    map["start_heading_team_a"], map["start_heading_team_b"] = (
+        map["start_heading_team_b"],
+        map["start_heading_team_a"],
+    )
     return map
+
+
+# ============================================================================ #
+# --- Built-in Map Definitions --- #
+# ============================================================================ #
 
 
 _builtin_maps = {}
 
-# Empty map.
+# --- Empty Map --- #
 _builtin_maps["empty"] = {
     "boxes": jnp.zeros((0, 4), dtype=jnp.float32),
     "start_pos_team_a": jnp.array([1, 1, 4, 9], dtype=jnp.float32),
@@ -29,7 +53,7 @@ _builtin_maps["empty"] = {
 }
 _builtin_maps["empty_flipped"] = flip_start_pos(_builtin_maps["empty"])
 
-# Two-room map.
+# --- Two Rooms Map --- #
 _builtin_maps["two_rooms1"] = {
     "boxes": jnp.array(
         [
@@ -47,7 +71,7 @@ _builtin_maps["two_rooms1"] = {
 }
 _builtin_maps["two_rooms2_flipped"] = flip_start_pos(_builtin_maps["two_rooms1"])
 
-# Four-room map.
+# --- Four Rooms Map --- #
 _builtin_maps["four_rooms"] = {
     "boxes": jnp.array(
         [
@@ -67,7 +91,7 @@ _builtin_maps["four_rooms"] = {
 }
 _builtin_maps["four_rooms_flipped"] = flip_start_pos(_builtin_maps["four_rooms"])
 
-# Center-block map.
+# --- Center Block Map --- #
 _builtin_maps["center_block"] = {
     "boxes": jnp.array(
         [
@@ -85,41 +109,96 @@ _builtin_maps["center_block"] = {
 _builtin_maps["center_block_flipped"] = flip_start_pos(_builtin_maps["center_block"])
 
 
-BUILTIN_MAP_NAMES = tuple(_builtin_maps)
+# ============================================================================ #
+# --- Map Processing Functions --- #
+# ============================================================================ #
 
 
 def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str, Array]:
-    """Stack padded map boxes and spawn bands, scaled to the given km limits.
+    """Get built-in map configurations scaled to specified limits.
 
-    XY definitions use [0, 10]; altitude bands use a 15 km reference ceiling.
-    ``empty`` samples both spawn orientations; ``all`` samples the full registry.
-    Boxes are [xmin, ymin, xmax, ymax]; headings are radians and heights are km.
+    All maps are defined in a normalized [0, 10] x [0, 10] coordinate system
+    and are scaled to match the specified environment limits.
+
+    Args:
+        maps: Name of map or map set to load. Options:
+            - "all": Load all available maps
+            - "empty": Load only empty maps (no obstacles)
+            - Specific map name (e.g., "two_rooms1", "four_rooms", "center_block")
+        limits: Tuple of (limit_x, limit_y, limit_z) in km defining the
+            environment boundaries.
+
+    Returns:
+        Dictionary containing:
+            - "boxes": Array of obstacle boxes with shape (n_maps, max_boxes, 4)
+              where each box is [x_min, y_min, x_max, y_max]
+            - "start_pos_team_a": Starting spawn regions for team A (n_maps, 4)
+            - "start_pos_team_b": Starting spawn regions for team B (n_maps, 4)
+            - "start_height_team_a": Altitude range for team A (n_maps, 2)
+            - "start_height_team_b": Altitude range for team B (n_maps, 2)
+            - "start_heading_a": Heading range for team A (n_maps, 2)
+            - "start_heading_b": Heading range for team B (n_maps, 2)
+
+    Raises:
+        ValueError: If unknown map name is specified.
     """
+    # --- Select Maps --- #
     if maps == "all":
-        selected = list(_builtin_maps.values())
+        list_of_maps = _builtin_maps
     elif maps == "empty":
-        selected = [_builtin_maps["empty"], _builtin_maps["empty_flipped"]]
+        list_of_maps = {
+            "empty": _builtin_maps["empty"],
+            "empty_flipped": _builtin_maps["empty_flipped"],
+        }
     elif maps in _builtin_maps:
-        selected = [_builtin_maps[maps]]
+        list_of_maps = {maps: _builtin_maps[maps]}
     else:
         raise ValueError(f"Unknown map name {maps}")
 
-    max_boxes = max(map["boxes"].shape[0] for map in selected)
-    result = {
-        field: jnp.stack([map[field] for map in selected])
-        for field in selected[0]
-        if field != "boxes"
+    # --- Pad Maps to Same Size --- #
+    # Required for vmapping across different maps
+    max_map_size = max([m["boxes"].shape[0] for m in list_of_maps.values()])
+    maps_boxes = []
+    maps_start_pos_a = []
+    maps_start_pos_b = []
+    maps_start_height_a = []
+    maps_start_height_b = []
+    maps_heading_a = []
+    maps_heading_b = []
+
+    for k, v in list_of_maps.items():
+        maps_boxes.append(jnp.pad(v["boxes"], ((0, max_map_size - v["boxes"].shape[0]), (0, 0))))
+        maps_start_pos_a.append(v["start_pos_team_a"])
+        maps_start_pos_b.append(v["start_pos_team_b"])
+        maps_heading_a.append(v["start_heading_team_a"])
+        maps_heading_b.append(v["start_heading_team_b"])
+        maps_start_height_a.append(v["start_height_team_a"])
+        maps_start_height_b.append(v["start_height_team_b"])
+
+    # --- Stack Arrays --- #
+    maps_boxes = jnp.stack(maps_boxes, axis=0)
+    maps_start_pos_a = jnp.stack(maps_start_pos_a, axis=0)
+    maps_start_pos_b = jnp.stack(maps_start_pos_b, axis=0)
+    maps_heading_a = jnp.stack(maps_heading_a, axis=0)
+    maps_heading_b = jnp.stack(maps_heading_b, axis=0)
+    maps_start_height_a = jnp.stack(maps_start_height_a, axis=0)
+    maps_start_height_b = jnp.stack(maps_start_height_b, axis=0)
+
+    # --- Scale Maps from [0, 10] to [0, limits] --- #
+    normalizer = jnp.array([[[10, 10, 10, 10]]])
+    de_normalizer = jnp.array([[limits[0], limits[1], limits[0], limits[1]]])
+    maps_boxes = maps_boxes / normalizer * de_normalizer
+
+    # Scale start positions (one less dimension than boxes)
+    maps_start_pos_a = maps_start_pos_a / normalizer[0] * de_normalizer[0]
+    maps_start_pos_b = maps_start_pos_b / normalizer[0] * de_normalizer[0]
+
+    return {
+        "boxes": maps_boxes,
+        "start_pos_team_a": maps_start_pos_a,
+        "start_pos_team_b": maps_start_pos_b,
+        "start_height_team_a": maps_start_height_a,
+        "start_height_team_b": maps_start_height_b,
+        "start_heading_a": maps_heading_a,
+        "start_heading_b": maps_heading_b,
     }
-    result["boxes"] = jnp.stack(
-        [
-            jnp.pad(map["boxes"], ((0, max_boxes - map["boxes"].shape[0]), (0, 0)))
-            for map in selected
-        ]
-    )
-    xy_limits = jnp.array([limits[0], limits[1], limits[0], limits[1]])
-    for field in ("boxes", "start_pos_team_a", "start_pos_team_b"):
-        result[field] = result[field] / 10 * xy_limits
-    for team in ("a", "b"):
-        result[f"start_height_team_{team}"] *= limits[2] / _REFERENCE_CEILING_KM
-        result[f"start_heading_{team}"] = result.pop(f"start_heading_team_{team}")
-    return result

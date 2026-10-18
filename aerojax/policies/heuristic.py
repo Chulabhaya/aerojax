@@ -1,680 +1,462 @@
-"""Reference policies using only team observations, action masks and static task metadata."""
+# Copyright 2022 InstaDeep Ltd. All rights reserved.
+# Extracted from the MARS submission Mava adapter, 2026.
+# SPDX-License-Identifier: Apache-2.0
 
-from __future__ import annotations
-
-from typing import Any, NamedTuple
+"""Unmodified observation-based and privileged scripted action calculations."""
 
 import jax
 import jax.numpy as jnp
 
-from aerojax.locality import aircraft_body_basis, stable_smallest_k_indices
-from aerojax.policies.base import AircraftControlMode
+from aerojax.aerojax_env import AeroJAX
 
 
-def _wrap_pi(angle: jax.Array) -> jax.Array:
-    return (angle + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
+class PaperHeuristic:
+    """Original scripted controller; pair it with the environment's heuristic flight model.
 
+    ``observation_action`` is the opponent used by the paper's dogfight benchmarks.
+    ``privileged_action`` is the original full-state alternative. Both accept the
+    submission's ``(key, observation, spawn_xyz, step, own_state, enemy_state)`` inputs.
+    """
 
-class _ObservationContext(NamedTuple):
-    """Decoded ego frame and bounded local-contact data for one team batch."""
+    def __init__(self, env: AeroJAX):
+        self._env = env
 
-    ego_x: jax.Array
-    ego_y: jax.Array
-    ego_z: jax.Array
-    heading: jax.Array
-    speed: jax.Array
-    fpa: jax.Array
-    pitch: jax.Array
-    roll: jax.Array
-    alive: jax.Array
-    forward: jax.Array
-    left: jax.Array
-    up: jax.Array
-    world_dx: jax.Array
-    world_dy: jax.Array
-    world_dz: jax.Array
-    seen: jax.Array
-    teammate: jax.Array
-
-
-class _PursuitState(NamedTuple):
-    """Last observed target with approximate horizontal velocity in km/s."""
-
-    position: jax.Array
-    velocity: jax.Array
-    age: jax.Array
-
-
-class _ReferenceHeuristic:
-    """Shared observation decoding, deconfliction, and boundary handling."""
-
-    control_mode = AircraftControlMode.SETPOINT
-
-    def __init__(self, env: Any, team_id: int):
-        if team_id not in (0, 1):
-            raise ValueError("team_id must be 0 or 1")
-        self.env = env
-        self.team_id = int(team_id)
-        self.action_dim = int(env.action_dim)
-        self._row_width = 8 + int(env._num_agent_types)
-        self._ego_start = int(env.max_agent_in_vec_obs) * self._row_width
-
-        self.deconflict_radius_km = 1.5
-        self.deconflict_push_km = 0.6
-
-        # Tactical cadence is formation-level discipline; physical launch spacing is
-        # separately enforced by AeroJAX's missile launch cooldown.
-        self.fire_interval = max(int(getattr(env, "missile_launch_cooldown_steps", 25)), 1)
-        # Long-range shots are easily outrun; save ammunition for closer engagements.
-        self.fire_range_frac = 0.28
-        self.fire_cone_cos = 0.55
-        self.fire_stagger = 5
-
-    def initial_state(self, params: Any, observation: jax.Array, key: jax.Array) -> tuple:
-        del params, observation, key
-        return ()
-
-    def _ego(self, obs: jax.Array) -> tuple[jax.Array, ...]:
-        env = self.env
-        ego_x = obs[:, 2] * env.limits[0]
-        ego_y = obs[:, 3] * env.limits[1]
-        ego_z = obs[:, 4] * env.limits[2]
-        heading = obs[:, 5] * jnp.pi
-        speed = env.v_min + obs[:, 6] * (env.v_max - env.v_min)
-        alive = obs[:, 7] > 0.0
-
-        fpa_norm = obs[:, self._ego_start + 1]
-        pitch_norm = obs[:, self._ego_start + 2]
-        roll_norm = obs[:, self._ego_start + 3]
-        fpa = (
-            fpa_norm * (env.flight_path_angle_max - env.flight_path_angle_min)
-            + env.flight_path_angle_min
-        )
-        pitch = pitch_norm * (env.pitch_angle_max - env.pitch_angle_min) + env.pitch_angle_min
-        roll = roll_norm * (env.roll_max - env.roll_min) + env.roll_min
-        return ego_x, ego_y, ego_z, heading, speed, fpa, pitch, roll, alive
-
-    def _decode_observation(self, obs: jax.Array) -> _ObservationContext:
-        """Decode ego state and bounded local contacts once for the policy hot path."""
-        env = self.env
-        ego_x, ego_y, ego_z, heading, speed, fpa, pitch, roll, alive = self._ego(obs)
-        forward, left, up = aircraft_body_basis(heading, pitch, roll)
-
-        starts = jnp.arange(1, env.max_agent_in_vec_obs) * self._row_width
-        seen = obs[:, starts] > 0.5
-        teammate = obs[:, starts + 1] > 0.5
-        rel_x = obs[:, starts + 2] * env.limits[0]
-        rel_y = obs[:, starts + 3] * env.limits[1]
-        rel_z = obs[:, starts + 4] * env.limits[2]
-
-        world_dx = rel_x * forward[:, :1] + rel_y * left[:, :1] + rel_z * up[:, :1]
-        world_dy = rel_x * forward[:, 1:2] + rel_y * left[:, 1:2] + rel_z * up[:, 1:2]
-        world_dz = rel_x * forward[:, 2:3] + rel_y * left[:, 2:3] + rel_z * up[:, 2:3]
-        return _ObservationContext(
-            ego_x,
-            ego_y,
-            ego_z,
-            heading,
-            speed,
-            fpa,
-            pitch,
-            roll,
-            alive,
-            forward,
-            left,
-            up,
-            world_dx,
-            world_dy,
-            world_dz,
-            seen,
-            teammate,
-        )
-
-    def _enemy_data(
+    def privileged_action(
         self,
-        context: _ObservationContext,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        """Return only hostile contacts from an already-decoded local observation."""
-        # BVR may display extra hostiles as backfill; only leading target rows are selectable.
-        width = getattr(self.env, "target_choice_capacity", context.seen.shape[1])
-        hostile = context.seen[:, :width] & (~context.teammate[:, :width])
-        return (
-            context.ego_x,
-            context.ego_y,
-            context.ego_z,
-            context.ego_x[:, None] + context.world_dx[:, :width],
-            context.ego_y[:, None] + context.world_dy[:, :width],
-            context.ego_z[:, None] + context.world_dz[:, :width],
-            hostile.astype(jnp.float32),
-        )
-
-    def _local_deconfliction_bias(self, context: _ObservationContext) -> jax.Array:
-        """Separate nearby observed teammates vertically in O(aircraft * contact_capacity) work."""
-        dxy = jnp.sqrt(context.world_dx * context.world_dx + context.world_dy * context.world_dy)
-        proximity = jnp.clip(1.0 - dxy / jnp.maximum(self.deconflict_radius_km, 1e-6), 0.0, 1.0)
-        proximity = proximity * jnp.clip(
-            1.0 - jnp.abs(context.world_dz) / jnp.maximum(3.0 * self.env.collision_altitude, 0.1),
-            0.0,
-            1.0,
-        )
-
-        eps = 1e-6
-        horizontal_tie = jnp.where(
-            context.world_dx > eps,
-            -1.0,
-            jnp.where(
-                context.world_dx < -eps,
-                1.0,
-                jnp.where(
-                    context.world_dy > eps,
-                    -1.0,
-                    jnp.where(context.world_dy < -eps, 1.0, 0.0),
-                ),
-            ),
-        )
-        separation_sign = jnp.where(
-            context.world_dz < -eps,
-            1.0,
-            jnp.where(context.world_dz > eps, -1.0, horizontal_tie),
-        )
-        nearby_teammate = context.seen & context.teammate & (proximity > 0.0)
-        return jnp.sum(jnp.where(nearby_teammate, separation_sign * proximity, 0.0), axis=1)
-
-    @staticmethod
-    def _assigned_enemy(
-        ego_x: jax.Array,
-        ego_y: jax.Array,
-        ego_z: jax.Array,
-        enemy_x: jax.Array,
-        enemy_y: jax.Array,
-        enemy_z: jax.Array,
-        enemy_mask: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        """Spread shooters over visible hostiles and return the chosen observation row."""
-        n = ego_x.shape[0]
-        if enemy_x.shape[1] == 0:
-            return (
-                ego_x,
-                ego_y,
-                ego_z,
-                jnp.full((n,), jnp.inf, dtype=jnp.float32),
-                jnp.zeros((n,), dtype=jnp.bool_),
-                jnp.zeros((n,), dtype=jnp.int32),
-            )
-        dx = enemy_x - ego_x[:, None]
-        dy = enemy_y - ego_y[:, None]
-        dz = enemy_z - ego_z[:, None]
-        dist_sq = dx * dx + dy * dy + dz * dz
-        valid = enemy_mask > 0.5
-        masked = jnp.where(valid, dist_sq, jnp.inf)
-        count = jnp.sum(valid, axis=1).astype(jnp.int32)
-        rows = jnp.arange(n)
-        width = min(4, enemy_x.shape[1])
-        order = stable_smallest_k_indices(masked, width)
-        task_width = jnp.minimum(jnp.maximum(count, 1), width)
-        idx = order[rows, jnp.mod(rows, task_width)]
-        return (
-            enemy_x[rows, idx],
-            enemy_y[rows, idx],
-            enemy_z[rows, idx],
-            jnp.sqrt(masked[rows, idx]),
-            count > 0,
-            idx,
-        )
-
-    def _nearest_inbound(self, obs: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-        n = obs.shape[0]
-        k = int(getattr(self.env, "max_inbound_missiles_in_obs", 0))
-        if k <= 0:
-            return (
-                jnp.zeros((n,), dtype=jnp.bool_),
-                jnp.full((n,), jnp.inf, dtype=jnp.float32),
-                jnp.zeros((n,), dtype=jnp.float32),
-            )
-        start = self._ego_start + self.env.obs_var_ego_count + self.env.obs_var_bvr_ego_count
-        rows = obs[:, start : start + 7 * k].reshape(n, k, 7)
-        nearest = rows[:, 0]
-        present = nearest[:, 0] > 0.5
-        dx = nearest[:, 1] * self.env.limits[0]
-        dy = nearest[:, 2] * self.env.limits[1]
-        dz = nearest[:, 3] * self.env.limits[2]
-        distance = jnp.sqrt(dx * dx + dy * dy + dz * dz)
-        return present, jnp.where(present, distance, jnp.inf), _wrap_pi(jnp.arctan2(dy, dx))
-
-    def _missile_defense(
-        self,
+        key: jax.Array,
         obs: jax.Array,
-        heading: jax.Array,
-        speed: jax.Array,
-        altitude: jax.Array,
-        ego_z: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        inbound, missile_range, bearing = self._nearest_inbound(obs)
-        launch_range = jnp.sqrt(getattr(self.env, "missile_launch_max_range_sq", 0.0))
-        defend = inbound & (missile_range < 0.60 * jnp.maximum(launch_range, 1.0))
-        # Retreat stretches missile range; a sideways turn alone need not break seeker lock.
-        escape_heading = _wrap_pi(bearing + jnp.pi)
-        defensive_altitude = jnp.clip(ego_z - 1.5, 1.5, 0.80 * self.env.limits[2])
-        return (
-            jnp.where(defend, escape_heading, heading),
-            jnp.where(defend, jnp.minimum(self.env.v_max * 0.94, 450.0), speed),
-            jnp.where(defend, defensive_altitude, altitude),
+        home_xyz: jax.Array,
+        t_step: int,
+        state_own_team: tuple[dict, dict],
+        state_enemy_team: tuple[dict, dict],
+    ) -> jax.Array:
+        """Generate coordinated heuristic actions with group tactics.
+
+        Agents split into groups with different behaviors:
+        - Group 1 (odd indices): Aggressive pursuit of nearest enemy
+        - Group 2 (even indices): Flanking maneuver around enemy positions
+
+        Args:
+        ----
+            key: Random key for stochastic behaviors.
+            obs: Agent observations (N, obs_dim).
+            home_xyz: Spawn positions [x, y, z] in km for each agent (N, 3).
+            t_step: Current timestep.
+            state_own_team: State information for the team using this heuristic.
+            state_enemy_team: State information for the enemy team.
+
+        Returns:
+        -------
+            Actions as [heading, speed, altitude] normalized to [-1,1]^3.
+
+        """
+        dtype = jnp.float32
+        num_agents = obs.shape[0]
+
+        # Get environment limits
+        lim_x, lim_y, z_max = self._env.limits
+        v_min, v_max = self._env.v_min, self._env.v_max
+
+        # Extract current agent positions from observations
+        # Observation indices: 2=x/lim_x, 3=y/lim_y, 4=z/z_max
+        agent_x = obs[:, 2] * lim_x
+        agent_y = obs[:, 3] * lim_y
+        agent_z = obs[:, 4] * z_max
+
+        # Extract enemy positions and alive status
+        enemy_x = state_enemy_team[0]["x"]
+        enemy_y = state_enemy_team[0]["y"]
+        enemy_z = state_enemy_team[0]["z"]
+        enemy_alive = state_enemy_team[0]["alive"]
+
+        # Extract own team alive status
+        own_alive = state_own_team[0]["alive"]
+
+        # Helper function to wrap angles to [-pi, pi]
+        def wrap_to_pi(angle):
+            return (angle + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
+
+        # Calculate distances to all enemies for each agent
+        # Shape: (num_agents, num_enemies)
+        dx = enemy_x[None, :] - agent_x[:, None]
+        dy = enemy_y[None, :] - agent_y[:, None]
+        dz = enemy_z[None, :] - agent_z[:, None]
+        distances = jnp.sqrt(dx**2 + dy**2 + dz**2)
+
+        # Mask out dead enemies with large distance
+        distances = jnp.where(enemy_alive[None, :], distances, 1e6)
+
+        # Find nearest enemy for each agent
+        nearest_enemy_idx = jnp.argmin(distances, axis=1)
+        nearest_enemy_x = enemy_x[nearest_enemy_idx]
+        nearest_enemy_y = enemy_y[nearest_enemy_idx]
+        nearest_enemy_z = enemy_z[nearest_enemy_idx]
+
+        # Calculate centroid of alive enemies for flanking
+        num_alive_enemies = jnp.maximum(jnp.sum(enemy_alive), 1.0)
+        enemy_centroid_x = jnp.sum(enemy_x * enemy_alive) / num_alive_enemies
+        enemy_centroid_y = jnp.sum(enemy_y * enemy_alive) / num_alive_enemies
+        enemy_centroid_z = jnp.sum(enemy_z * enemy_alive) / num_alive_enemies
+
+        # Determine group membership (alternating assignment)
+        agent_indices = jnp.arange(num_agents)
+        is_group1 = agent_indices % 2 == 0  # Aggressive pursuers
+
+        # GROUP 1: Aggressive pursuit - head directly toward nearest enemy
+        pursuit_heading = wrap_to_pi(
+            jnp.arctan2(nearest_enemy_y - agent_y, nearest_enemy_x - agent_x)
+        )
+        pursuit_speed = jnp.asarray(200.0, dtype=dtype)  # High speed
+        pursuit_altitude = nearest_enemy_z + 0.5  # Slight altitude advantage
+
+        # GROUP 2: Flanking maneuver - circle widely around enemy centroid
+        # Calculate angle toward centroid
+        to_centroid_angle = jnp.arctan2(enemy_centroid_y - agent_y, enemy_centroid_x - agent_x)
+        # Add large perpendicular offset to create wide circling motion
+        # Base offset of π/2 makes them fly perpendicular to centroid, oscillation varies it
+        flank_offset = jnp.pi / 2.0 + jnp.pi / 4.0 * jnp.sin(t_step * 0.03)
+        flank_heading = wrap_to_pi(to_centroid_angle + flank_offset)
+        flank_speed = jnp.asarray(180.0, dtype=dtype)  # Moderate speed
+        # Alternate altitude to create 3D flanking
+        flank_altitude = enemy_centroid_z + 1.5 * jnp.cos(t_step * 0.03)
+
+        # Combine behaviors based on group membership
+        heading_rad = jnp.where(is_group1, pursuit_heading, flank_heading)
+        speed_values = jnp.where(is_group1, pursuit_speed, flank_speed)
+        altitude_values = jnp.where(is_group1, pursuit_altitude, flank_altitude)
+
+        # === BOUNDARY AVOIDANCE (HIGHEST PRIORITY) ===
+        # Define boundary threshold - increased for safety margin
+        boundary_threshold = 0.15  # Start avoiding when within 30% of boundary
+
+        # Calculate distances to boundaries (normalized to [0, 1])
+        # Coordinate system is [0, lim_x] x [0, lim_y] x [0, z_max]
+        dist_to_x_min = agent_x / lim_x  # distance from x=0
+        dist_to_x_max = (lim_x - agent_x) / lim_x  # distance from x=lim_x
+        dist_to_y_min = agent_y / lim_y  # distance from y=0
+        dist_to_y_max = (lim_y - agent_y) / lim_y  # distance from y=lim_y
+        dist_to_z_min = agent_z / z_max  # distance from z=0 (ground)
+        dist_to_z_max = (z_max - agent_z) / z_max  # distance from z=z_max (ceiling)
+
+        # Calculate repulsion strength with cubic scaling for very aggressive avoidance
+        # Result: 0 = far from boundary, 1 = at boundary
+        def calc_repulsion(dist_to_boundary: jax.Array) -> jax.Array:
+            normalized_dist = (boundary_threshold - dist_to_boundary) / boundary_threshold
+            linear_repulsion = jnp.maximum(0.0, normalized_dist)
+            # Cubic scaling makes it extremely aggressive near boundaries
+            return linear_repulsion**3
+
+        repulsion_x_min = calc_repulsion(dist_to_x_min)
+        repulsion_x_max = calc_repulsion(dist_to_x_max)
+        repulsion_y_min = calc_repulsion(dist_to_y_min)
+        repulsion_y_max = calc_repulsion(dist_to_y_max)
+        repulsion_z_min = calc_repulsion(dist_to_z_min)
+        repulsion_z_max = calc_repulsion(dist_to_z_max)
+
+        # Find maximum repulsion from any boundary (most critical one)
+        max_horizontal_repulsion = jnp.maximum(
+            jnp.maximum(repulsion_x_min, repulsion_x_max),
+            jnp.maximum(repulsion_y_min, repulsion_y_max),
+        )
+        max_vertical_repulsion = jnp.maximum(repulsion_z_min, repulsion_z_max)
+
+        # Calculate direction toward map center (always safe)
+        center_x, center_y = lim_x * 0.5, lim_y * 0.5  # Map center
+        to_center_heading = wrap_to_pi(jnp.arctan2(center_y - agent_y, center_x - agent_x))
+
+        # Use exponential scaling for blend weight to make boundary avoidance dominant
+        # Even more aggressive: at 30% from boundary, this should kick in strongly
+        blend_weight = 1.0 - jnp.exp(-6.0 * max_horizontal_repulsion)
+
+        # Override tactical heading with center-seeking when near boundaries
+        heading_rad = wrap_to_pi(
+            (1.0 - blend_weight) * heading_rad + blend_weight * to_center_heading
         )
 
-    def _finalize_flight(
-        self,
-        heading: jax.Array,
-        speed: jax.Array,
-        altitude: jax.Array,
-        x: jax.Array,
-        y: jax.Array,
-        z: jax.Array,
-        alive: jax.Array,
-        deconfliction_bias: jax.Array,
-    ) -> jax.Array:
-        """Apply local teammate deconfliction and boundary avoidance."""
-        env = self.env
-        lim_x, lim_y, z_max = env.limits
-        altitude = altitude + self.deconflict_push_km * jnp.clip(deconfliction_bias, -1.5, 1.5)
+        # Reduce speed significantly when near boundaries to allow tighter turns
+        boundary_speed_factor = 1.0 - 0.7 * max_horizontal_repulsion
+        speed_values = speed_values * boundary_speed_factor
 
-        threshold = 0.15
+        # Override altitude with safe mid-level when near vertical boundaries
+        safe_altitude = z_max * 0.5
+        altitude_blend = 1.0 - jnp.exp(-6.0 * max_vertical_repulsion)
+        altitude_values = (1.0 - altitude_blend) * altitude_values + altitude_blend * safe_altitude
 
-        def repulsion(fraction: jax.Array) -> jax.Array:
-            normalized = (threshold - fraction) / threshold
-            return jnp.maximum(0.0, normalized) ** 3
+        # Normalize heading to [-1, 1]
+        heading_norm = (heading_rad / jnp.pi).astype(dtype)
 
-        rep_x = jnp.maximum(repulsion(x / lim_x), repulsion((lim_x - x) / lim_x))
-        rep_y = jnp.maximum(repulsion(y / lim_y), repulsion((lim_y - y) / lim_y))
-        rep_z = jnp.maximum(repulsion(z / z_max), repulsion((z_max - z) / z_max))
-        horizontal = jnp.maximum(rep_x, rep_y)
-        center_heading = _wrap_pi(jnp.arctan2(0.5 * lim_y - y, 0.5 * lim_x - x))
-        blend = 1.0 - jnp.exp(-6.0 * horizontal)
-        heading = _wrap_pi(heading + blend * _wrap_pi(center_heading - heading))
-        speed = speed * (1.0 - 0.7 * horizontal)
-
-        altitude_blend = 1.0 - jnp.exp(-6.0 * rep_z)
-        altitude = (1.0 - altitude_blend) * altitude + altitude_blend * 0.5 * z_max
-
-        heading_norm = heading / jnp.pi
+        # Normalize speed to [-1, 1]
         speed_norm = (
-            2.0 * jnp.clip((speed - env.v_min) / jnp.maximum(env.v_max - env.v_min, 1e-6), 0.0, 1.0)
+            2.0 * jnp.clip((speed_values - v_min) / jnp.maximum(v_max - v_min, 1e-6), 0.0, 1.0)
             - 1.0
         )
-        altitude_norm = 2.0 * jnp.clip(altitude / jnp.maximum(z_max, 1e-6), 0.0, 1.0) - 1.0
-        action = jnp.stack([heading_norm, speed_norm, altitude_norm], axis=1).astype(jnp.float32)
-        return jnp.where(alive[:, None], action, 0.0)
 
-    def _augment_fire(
+        # Normalize altitude to [-1, 1]
+        altitude_values = jnp.clip(altitude_values, 0.0, z_max)
+        altitude_norm = 2.0 * jnp.clip(altitude_values / jnp.maximum(z_max, 1e-6), 0.0, 1.0) - 1.0
+
+        # Pack into action vector
+        actions = jnp.stack([heading_norm, speed_norm, altitude_norm], axis=1).astype(dtype)
+
+        # If agent is dead, return zero action (though this shouldn't affect anything)
+        actions = jnp.where(own_alive[:, None], actions, 0.0)
+
+        return actions
+
+    def observation_action(
         self,
-        flight: jax.Array,
+        key: jax.Array,
         obs: jax.Array,
-        action_mask: jax.Array,
-        step: jax.Array,
-        assigned: tuple[jax.Array, ...],
-        context: _ObservationContext | None = None,
+        home_xyz: jax.Array,
+        t_step: int,
+        state_own_team: tuple[dict, dict],
+        state_enemy_team: tuple[dict, dict],
     ) -> jax.Array:
-        if self.action_dim < 4:
-            return flight
+        """Generate coordinated heuristic actions using ONLY observation information.
 
-        if context is None:
-            context = self._decode_observation(obs)
-        ego_x = context.ego_x
-        ego_y = context.ego_y
-        ego_z = context.ego_z
-        heading = context.heading
-        speed = context.speed
-        fpa = context.fpa
-        target_x, target_y, target_z, target_range, has_target, target_choice = assigned
-        tx, ty, tz = target_x - ego_x, target_y - ego_y, target_z - ego_z
+        This version provides a fair comparison to learned policies by only using
+        information available through partial observations (sensor detections).
+        Unlike _heuristic_team_action, this does NOT use privileged state information.
 
-        horizontal = speed * jnp.cos(fpa)
-        vx = horizontal * jnp.cos(heading)
-        vy = horizontal * jnp.sin(heading)
-        vz = speed * jnp.sin(fpa)
-        vx = vx + self.env.missile_launch_boost * context.forward[:, 0]
-        vy = vy + self.env.missile_launch_boost * context.forward[:, 1]
-        vz = vz + self.env.missile_launch_boost * context.forward[:, 2]
-        denom = jnp.maximum(jnp.sqrt(vx * vx + vy * vy + vz * vz), 1e-6)
-        los_norm = jnp.maximum(target_range, 1e-6)
-        cos_aspect = (tx * vx / denom + ty * vy / denom + tz * vz / denom) / los_norm
+        Key differences from privileged version:
+        - Only sees detected enemies (subject to sensor cone and range limits)
+        - Positions may be stale or incomplete
+        - Must handle cases where no enemies are detected (falls back to flying toward map center)
+        - Uses body-frame relative positions that need transformation
 
-        launch_range = jnp.sqrt(self.env.missile_launch_max_range_sq)
-        cone_cos = jnp.maximum(self.fire_cone_cos, self.env.missile_seeker_cos_half_angle)
-        in_envelope = (target_range < self.fire_range_frac * launch_range) & (
-            cos_aspect >= cone_cos
+        Args:
+        ----
+            key: Random key for stochastic behaviors.
+            obs: Agent observations (N, obs_dim) containing partial enemy information.
+            t_step: Current timestep.
+
+        Returns:
+        -------
+            Actions as [heading, speed, altitude] normalized to [-1,1]^3.
+        """
+        dtype = jnp.float32
+        num_agents = obs.shape[0]
+
+        # Get environment limits
+        lim_x, lim_y, z_max = self._env.limits
+        v_min, v_max = self._env.v_min, self._env.v_max
+
+        # Parse observation structure
+        # Each agent observation has: [seen, relative_team, x, y, z, heading, speed, health, type_onehot...]
+        # The first agent (index 0) is always the ego agent itself
+        obs_per_agent = 8 + self._env._num_agent_types  # 8 features + one-hot type encoding
+        max_agents_in_obs = self._env.max_agent_in_vec_obs
+
+        # Extract ego agent information from observations
+        # Ego agent is always first in sorted observation (relative positions set to absolute)
+        ego_x = obs[:, 2] * lim_x  # Absolute position for ego
+        ego_y = obs[:, 3] * lim_y
+        ego_z = obs[:, 4] * z_max
+        ego_heading = obs[:, 5] * jnp.pi  # Absolute heading for ego
+
+        # Extract ego agent's attitude for coordinate transformation
+        # These come from the last 4 values of the observation (ego-specific features)
+        ego_obs_start = max_agents_in_obs * obs_per_agent
+        ego_pitch_norm = obs[:, ego_obs_start + 2]
+        ego_roll_norm = obs[:, ego_obs_start + 3]
+
+        # Denormalize ego attitude angles
+        ego_pitch = (
+            ego_pitch_norm * (self._env.pitch_angle_max - self._env.pitch_angle_min)
+            + self._env.pitch_angle_min
         )
-        rows = jnp.arange(obs.shape[0])
-        phase = (rows * self.fire_stagger) % self.fire_interval
-        cadence = ((step - phase) % self.fire_interval) == 0
-        target_slot = self.env.action_spec.slot("target")
-        fire_slot = self.env.action_spec.slot("fire")
-        want_fire = has_target & in_envelope & cadence & action_mask[:, fire_slot]
-        fire = jnp.where(want_fire, 1.0, 0.0).astype(jnp.float32)
-        action = jnp.zeros((flight.shape[0], self.action_dim), dtype=jnp.float32)
-        action = action.at[:, self.env.action_spec.slots("flight_controls")].set(flight)
-        action = action.at[:, target_slot].set(target_choice.astype(jnp.float32))
-        return action.at[:, fire_slot].set(fire)
+        ego_roll = ego_roll_norm * (self._env.roll_max - self._env.roll_min) + self._env.roll_min
 
+        # Build rotation matrices for all agents (vectorized)
+        # Shape: (num_agents, 3, 3) - one rotation matrix per agent
+        cos_pitch = jnp.cos(ego_pitch)
+        sin_pitch = jnp.sin(ego_pitch)
+        cos_heading = jnp.cos(ego_heading)
+        sin_heading = jnp.sin(ego_heading)
+        cos_roll = jnp.cos(ego_roll)
+        sin_roll = jnp.sin(ego_roll)
 
-class WVRHeuristicPolicy(_ReferenceHeuristic):
-    """Observation-limited bracket-and-pursuit WVR reference policy."""
+        # Construct body frame basis vectors for all agents
+        # Forward vector (nose direction): (num_agents, 3)
+        forward = jnp.stack([cos_pitch * cos_heading, cos_pitch * sin_heading, sin_pitch], axis=1)
 
-    def __init__(self, env: Any, team_id: int):
-        super().__init__(env, team_id)
-        indices = env._team0_indices if team_id == 0 else env._team1_indices
-        self._weapon_range_km = jnp.sqrt(env.damage_range_sq[0, indices])
-        self.contact_memory_time = 4.0
-
-    def initial_state(self, params, observation, key):
-        del params, key
-        n = observation.shape[0]
-        return _PursuitState(
-            jnp.broadcast_to(0.5 * jnp.asarray(self.env.limits), (n, 3)),
-            jnp.zeros((n, 2), dtype=jnp.float32),
-            jnp.full((n,), self.contact_memory_time, dtype=jnp.float32),
+        # Right vector (after applying roll)
+        # Start with horizontal right (perpendicular to forward and world up)
+        world_up = jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32)
+        right_horizontal = jnp.cross(world_up, forward)
+        right_horizontal_norm = jnp.linalg.norm(right_horizontal, axis=1, keepdims=True)
+        right_horizontal = jnp.where(
+            right_horizontal_norm > 1e-6,
+            right_horizontal / right_horizontal_norm,
+            jnp.array([1.0, 0.0, 0.0], dtype=jnp.float32),
         )
+        up_horizontal = jnp.cross(forward, right_horizontal)
 
-    def act(self, params, policy_state, observation, action_mask, done, step, key):
-        del params, action_mask, done, step, key
-        context = self._decode_observation(observation)
-        enemy_data = self._enemy_data(context)
-        ego_x, ego_y, ego_z, *_ = enemy_data
-        tx, ty, tz, _, seen_enemy, target_row = self._assigned_enemy(*enemy_data)
-        rows = jnp.arange(observation.shape[0])
-        prediction = policy_state.position.at[:, :2].add(
-            self.env.time_delta * policy_state.velocity
-        )
-        velocity = jnp.zeros_like(policy_state.velocity)
-        if context.seen.shape[1] > 0:
-            # Keep a visible target when it matches the previous motion prediction.
-            ex, ey, ez, mask = enemy_data[3:]
-            match_distance = jnp.where(
-                mask > 0.5,
-                (ex - prediction[:, :1]) ** 2
-                + (ey - prediction[:, 1:2]) ** 2
-                + (ez - prediction[:, 2:3]) ** 2,
-                jnp.inf,
-            )
-            match_row = jnp.argmin(match_distance, axis=1)
-            keep_target = (policy_state.age < self.contact_memory_time) & (
-                match_distance[rows, match_row] < 0.3**2
-            )
-            target_row = jnp.where(keep_target, match_row, target_row)
-            tx, ty, tz = ex[rows, target_row], ey[rows, target_row], ez[rows, target_row]
-            start = (target_row + 1) * self._row_width
-            target_heading = context.heading + observation[rows, start + 5] * jnp.pi
-            target_speed = context.speed + observation[rows, start + 6] * (
-                self.env.v_max - self.env.v_min
-            )
-            velocity = (
-                target_speed[:, None]
-                * jnp.stack([jnp.cos(target_heading), jnp.sin(target_heading)], axis=1)
-                * 0.001
-            )
-        age = jnp.where(seen_enemy, 0.0, policy_state.age + self.env.time_delta)
-        position = jnp.where(seen_enemy[:, None], jnp.stack([tx, ty, tz], axis=1), prediction)
-        velocity = jnp.where(seen_enemy[:, None], velocity, policy_state.velocity)
-        policy_state = _PursuitState(position, velocity, jnp.minimum(age, self.contact_memory_time))
-        has_enemy = seen_enemy | (age < self.contact_memory_time)
-        tx, ty, tz = position[:, 0], position[:, 1], position[:, 2]
-        target_range = jnp.linalg.norm(position - jnp.stack([ego_x, ego_y, ego_z], axis=1), axis=1)
-        lim_x, lim_y, z_max = self.env.limits
-        tx = jnp.where(has_enemy, tx, 0.5 * lim_x)
-        ty = jnp.where(has_enemy, ty, 0.5 * lim_y)
-        tz = jnp.where(has_enemy, tz, 0.5 * z_max)
-        target_range = jnp.where(has_enemy, target_range, jnp.inf)
+        # Apply roll rotation: [right; up] = R(roll) * [right_h; up_h]
+        right = cos_roll[:, None] * right_horizontal - sin_roll[:, None] * up_horizontal
+        up = sin_roll[:, None] * right_horizontal + cos_roll[:, None] * up_horizontal
 
-        side = jnp.where((rows % 2) == 0, 1.0, -1.0)
-        los = _wrap_pi(jnp.arctan2(ty - ego_y, tx - ego_x))
-        bracket_weight = jnp.clip(
-            (target_range - 0.75 * self._weapon_range_km) / 5.0,
-            0.0,
-            1.0,
-        )
-        n_scale = jnp.sqrt(4.0 / jnp.maximum(float(observation.shape[0]), 4.0))
-        heading = _wrap_pi(los + side * jnp.deg2rad(25.0) * n_scale * bracket_weight)
-        patrol_radius = 2.0 + 0.5 * (rows % 4)
-        center_range = jnp.hypot(0.5 * lim_x - ego_x, 0.5 * lim_y - ego_y)
-        patrol = _wrap_pi(los + jnp.arctan2(patrol_radius, center_range - patrol_radius))
-        heading = jnp.where((~has_enemy) & (center_range < 2.0 * patrol_radius), patrol, heading)
-        # Close quickly, then match observed target speed to avoid overshooting.
-        pursuit_speed = jnp.clip(
-            jnp.linalg.norm(velocity, axis=1) * 1000.0 + 40.0, self.env.v_min, self.env.v_max
-        )
-        speed = jnp.where(target_range > self._weapon_range_km, 440.0, pursuit_speed)
-        speed = jnp.where(has_enemy, speed, 360.0)
-        altitude = tz + side * 0.45 * bracket_weight
-        patrol_lane = (rows % 8) - 0.5 * min(observation.shape[0] - 1, 7)
-        altitude = jnp.where(has_enemy, altitude, tz + min(0.4, 0.06 * z_max) * patrol_lane)
-        action = self._finalize_flight(
-            heading,
-            speed,
-            altitude,
-            ego_x,
-            ego_y,
-            ego_z,
-            context.alive,
-            self._local_deconfliction_bias(context),
-        )
-        return action, policy_state
+        # Parse detected agents from observation vector (fully vectorized)
+        # Extract all agent slots at once: skip first slot (ego), get slots 1 to max_agents_in_obs-1
+        # Shape of indices to extract: (max_agents_in_obs - 1, obs_per_agent)
+        slot_indices = jnp.arange(1, max_agents_in_obs)  # Skip ego agent at index 0
+        slot_starts = slot_indices * obs_per_agent
 
+        # Extract features for all slots and all agents simultaneously
+        # seen: (num_agents, max_agents-1)
+        seen = obs[:, slot_starts + 0]
+        is_teammate = obs[:, slot_starts + 1]
+        rel_x_norm = obs[:, slot_starts + 2]
+        rel_y_norm = obs[:, slot_starts + 3]
+        rel_z_norm = obs[:, slot_starts + 4]
 
-class BVRHeuristicPolicy(_ReferenceHeuristic):
-    """Observation-limited commit/crank/drag BVR reference policy."""
+        # Denormalize relative positions (in body frame)
+        rel_x = rel_x_norm * lim_x  # (num_agents, max_agents-1)
+        rel_y = rel_y_norm * lim_y
+        rel_z = rel_z_norm * z_max
 
-    def act(self, params, policy_state, observation, action_mask, done, step, key):
-        del params, done, key
-        context = self._decode_observation(observation)
-        enemy_data = self._enemy_data(context)
-        ego_x, ego_y, ego_z, *_ = enemy_data
-        assigned = self._assigned_enemy(*enemy_data)
-        tx, ty, tz, target_range, has_enemy, _ = assigned
-        lim_x, lim_y, z_max = self.env.limits
-        tx = jnp.where(has_enemy, tx, 0.5 * lim_x)
-        ty = jnp.where(has_enemy, ty, 0.5 * lim_y)
-        tz = jnp.where(has_enemy, tz, 0.60 * z_max)
-        target_range = jnp.where(has_enemy, target_range, jnp.inf)
+        # Transform from body frame to world frame (vectorized over all agents and all slots)
+        # rel_x/y/z: (num_agents, max_agents-1)
+        # forward/right/up: (num_agents, 3)
+        # Result: (num_agents, max_agents-1)
+        world_dx = rel_x * forward[:, 0:1] + rel_y * right[:, 0:1] + rel_z * up[:, 0:1]
+        world_dy = rel_x * forward[:, 1:2] + rel_y * right[:, 1:2] + rel_z * up[:, 1:2]
+        world_dz = rel_x * forward[:, 2:3] + rel_y * right[:, 2:3] + rel_z * up[:, 2:3]
 
-        rows = jnp.arange(observation.shape[0])
-        side = jnp.where((rows % 2) == 0, 1.0, -1.0)
-        los = _wrap_pi(jnp.arctan2(ty - ego_y, tx - ego_x))
-        launch_range = jnp.sqrt(self.env.missile_launch_max_range_sq)
-        commit = target_range > 0.72 * launch_range
-        drag = target_range < 0.16 * launch_range
-        crank = _wrap_pi(los + side * jnp.deg2rad(38.0))
-        drag_heading = _wrap_pi(los + jnp.pi + side * jnp.deg2rad(12.0))
-        heading = jnp.where(commit, los, jnp.where(drag, drag_heading, crank))
-        speed = jnp.where(commit, 335.0, jnp.where(drag, 440.0, 360.0)).astype(jnp.float32)
-        altitude = jnp.where(
-            drag,
-            jnp.clip(ego_z - 2.0, 2.0, 0.70 * z_max),
-            jnp.maximum(tz + 1.5, 0.65 * z_max),
+        # Compute absolute world positions
+        detected_enemies_x = ego_x[:, None] + world_dx  # (num_agents, max_agents-1)
+        detected_enemies_y = ego_y[:, None] + world_dy
+        detected_enemies_z = ego_z[:, None] + world_dz
+
+        # Mark as valid enemy if seen AND not a teammate
+        detected_enemies_mask = seen * (1.0 - is_teammate)  # (num_agents, max_agents-1)
+
+        # Helper function to wrap angles to [-pi, pi]
+        def wrap_to_pi(angle):
+            return (angle + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
+
+        # Calculate distances to detected enemies
+        dx = detected_enemies_x - ego_x[:, None]
+        dy = detected_enemies_y - ego_y[:, None]
+        dz = detected_enemies_z - ego_z[:, None]
+        distances = jnp.sqrt(dx**2 + dy**2 + dz**2)
+
+        # Mask out undetected enemies with large distance
+        distances = jnp.where(detected_enemies_mask > 0.5, distances, 1e6)
+
+        # Find nearest detected enemy for each agent
+        nearest_enemy_idx = jnp.argmin(distances, axis=1)
+        nearest_enemy_x = detected_enemies_x[jnp.arange(num_agents), nearest_enemy_idx]
+        nearest_enemy_y = detected_enemies_y[jnp.arange(num_agents), nearest_enemy_idx]
+        nearest_enemy_z = detected_enemies_z[jnp.arange(num_agents), nearest_enemy_idx]
+        has_detected_enemy = jnp.min(distances, axis=1) < 1e5  # Check if any enemy detected
+
+        # Calculate centroid of detected enemies for flanking
+        num_detected_per_agent = jnp.sum(detected_enemies_mask, axis=1)
+        num_detected_per_agent = jnp.maximum(num_detected_per_agent, 1.0)  # Avoid division by zero
+        enemy_centroid_x = (
+            jnp.sum(detected_enemies_x * detected_enemies_mask, axis=1) / num_detected_per_agent
         )
-        heading, speed, altitude = self._missile_defense(
-            observation, heading, speed, altitude, ego_z
+        enemy_centroid_y = (
+            jnp.sum(detected_enemies_y * detected_enemies_mask, axis=1) / num_detected_per_agent
         )
-        flight = self._finalize_flight(
-            heading,
-            speed,
-            altitude,
-            ego_x,
-            ego_y,
-            ego_z,
-            context.alive,
-            self._local_deconfliction_bias(context),
-        )
-        return (
-            self._augment_fire(flight, observation, action_mask, step, assigned, context=context),
-            policy_state,
+        enemy_centroid_z = (
+            jnp.sum(detected_enemies_z * detected_enemies_mask, axis=1) / num_detected_per_agent
         )
 
+        # Fallback: if no enemies detected, fly toward map center
+        # This keeps agents active and increases chance of detection
+        center_x = lim_x * 0.5
+        center_y = lim_y * 0.5
+        center_z = z_max * 0.5
 
-class CTFHeuristicPolicy(BVRHeuristicPolicy):
-    """Role-aware CTF reference policy: team 0 attacks; team 1 defends."""
+        nearest_enemy_x = jnp.where(has_detected_enemy, nearest_enemy_x, center_x)
+        nearest_enemy_y = jnp.where(has_detected_enemy, nearest_enemy_y, center_y)
+        nearest_enemy_z = jnp.where(has_detected_enemy, nearest_enemy_z, center_z)
+        enemy_centroid_x = jnp.where(has_detected_enemy, enemy_centroid_x, center_x)
+        enemy_centroid_y = jnp.where(has_detected_enemy, enemy_centroid_y, center_y)
+        enemy_centroid_z = jnp.where(has_detected_enemy, enemy_centroid_z, center_z)
 
-    def __init__(self, env: Any, team_id: int):
-        super().__init__(env, team_id)
-        self._ctf_start = (
-            self._ego_start
-            + env.obs_var_ego_count
-            + env.obs_var_bvr_ego_count
-            + env.obs_var_inbound_missile_count
+        # Determine group membership (alternating assignment)
+        agent_indices = jnp.arange(num_agents)
+        is_group1 = agent_indices % 2 == 0  # Aggressive pursuers
+
+        # GROUP 1: Aggressive pursuit - head directly toward nearest detected enemy
+        pursuit_heading = wrap_to_pi(jnp.arctan2(nearest_enemy_y - ego_y, nearest_enemy_x - ego_x))
+        pursuit_speed = jnp.asarray(200.0, dtype=dtype)  # High speed
+        pursuit_altitude = nearest_enemy_z + 0.5  # Slight altitude advantage
+
+        # GROUP 2: Flanking maneuver - circle widely around detected enemy centroid
+        to_centroid_angle = jnp.arctan2(enemy_centroid_y - ego_y, enemy_centroid_x - ego_x)
+        flank_offset = jnp.pi / 2.0 + jnp.pi / 4.0 * jnp.sin(t_step * 0.03)
+        flank_heading = wrap_to_pi(to_centroid_angle + flank_offset)
+        flank_speed = jnp.asarray(180.0, dtype=dtype)  # Moderate speed
+        flank_altitude = enemy_centroid_z + 1.5 * jnp.cos(t_step * 0.03)
+
+        # Combine behaviors based on group membership
+        heading_rad = jnp.where(is_group1, pursuit_heading, flank_heading)
+        speed_values = jnp.where(is_group1, pursuit_speed, flank_speed)
+        altitude_values = jnp.where(is_group1, pursuit_altitude, flank_altitude)
+
+        # === BOUNDARY AVOIDANCE (HIGHEST PRIORITY) ===
+        boundary_threshold = 0.15
+
+        # Calculate distances to boundaries
+        dist_to_x_min = ego_x / lim_x
+        dist_to_x_max = (lim_x - ego_x) / lim_x
+        dist_to_y_min = ego_y / lim_y
+        dist_to_y_max = (lim_y - ego_y) / lim_y
+        dist_to_z_min = ego_z / z_max
+        dist_to_z_max = (z_max - ego_z) / z_max
+
+        # Calculate repulsion strength
+        def calc_repulsion(dist_to_boundary: jax.Array) -> jax.Array:
+            normalized_dist = (boundary_threshold - dist_to_boundary) / boundary_threshold
+            linear_repulsion = jnp.maximum(0.0, normalized_dist)
+            return linear_repulsion**3
+
+        repulsion_x_min = calc_repulsion(dist_to_x_min)
+        repulsion_x_max = calc_repulsion(dist_to_x_max)
+        repulsion_y_min = calc_repulsion(dist_to_y_min)
+        repulsion_y_max = calc_repulsion(dist_to_y_max)
+        repulsion_z_min = calc_repulsion(dist_to_z_min)
+        repulsion_z_max = calc_repulsion(dist_to_z_max)
+
+        max_horizontal_repulsion = jnp.maximum(
+            jnp.maximum(repulsion_x_min, repulsion_x_max),
+            jnp.maximum(repulsion_y_min, repulsion_y_max),
+        )
+        max_vertical_repulsion = jnp.maximum(repulsion_z_min, repulsion_z_max)
+
+        # Calculate direction toward map center
+        center_x, center_y = lim_x * 0.5, lim_y * 0.5
+        to_center_heading = wrap_to_pi(jnp.arctan2(center_y - ego_y, center_x - ego_x))
+
+        # Blend tactical heading with boundary avoidance
+        blend_weight = 1.0 - jnp.exp(-6.0 * max_horizontal_repulsion)
+        heading_rad = wrap_to_pi(
+            (1.0 - blend_weight) * heading_rad + blend_weight * to_center_heading
         )
 
-    def _flag_center(
-        self, obs: jax.Array, context: _ObservationContext
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        ctf = obs[:, self._ctf_start : self._ctf_start + self.env.obs_var_ctf_ego_count]
-        bx = ctf[:, 2] * self.env.limits[0]
-        by = ctf[:, 3] * self.env.limits[1]
-        bz = ctf[:, 4] * self.env.limits[2]
-        dx = bx * context.forward[:, 0] + by * context.left[:, 0] + bz * context.up[:, 0]
-        dy = bx * context.forward[:, 1] + by * context.left[:, 1] + bz * context.up[:, 1]
-        dz = bx * context.forward[:, 2] + by * context.left[:, 2] + bz * context.up[:, 2]
-        return context.ego_x + dx, context.ego_y + dy, context.ego_z + dz
+        # Reduce speed near boundaries
+        boundary_speed_factor = 1.0 - 0.7 * max_horizontal_repulsion
+        speed_values = speed_values * boundary_speed_factor
 
-    def _attacker(self, policy_state, observation, action_mask, step):
-        context = self._decode_observation(observation)
-        enemy_data = self._enemy_data(context)
-        ego_x, ego_y, ego_z, *_ = enemy_data
-        assigned = self._assigned_enemy(*enemy_data)
-        flag_x, flag_y, flag_z = self._flag_center(observation, context)
-        rows = jnp.arange(observation.shape[0])
-        slot = (rows + 0.5) / max(observation.shape[0], 1) - 0.5
-        # Separate approach lanes stay inside the flag zone so arrivals can form a quorum.
-        target_y = flag_y + slot * 0.75 * self.env.flag_zone_size[1]
-        heading = _wrap_pi(jnp.arctan2(target_y - ego_y, flag_x - ego_x))
-        speed = jnp.full_like(heading, 440.0)
-        lane = (rows % 8) - 0.5 * min(observation.shape[0] - 1, 7)
-        altitude = flag_z + min(0.4, 0.06 * self.env.limits[2]) * lane
-        escape_heading, escape_speed, escape_altitude = self._missile_defense(
-            observation, heading, speed, altitude, ego_z
-        )
-        ctf = observation[:, self._ctf_start : self._ctf_start + self.env.obs_var_ctf_ego_count]
-        _, missile_range, _ = self._nearest_inbound(observation)
-        remaining_hold = jnp.maximum(
-            self.env.time_delta, self.env.capture_hold_time * (1.0 - ctf[:, 9])
-        )
-        safe_range = (
-            self.env.missile_kill_radius
-            + (self.env.missile_max_speed + self.env.v_max) * remaining_hold * 0.001
-        )
-        # Finish an active capture if even maximum closing speed cannot reach us in time.
-        finish_capture = (
-            (ctf[:, 6] > 0.5)
-            & ((ctf[:, 9] > 0.0) | (self.env.capture_hold_time == 0.0))
-            & (missile_range > safe_range)
-        )
-        heading = jnp.where(finish_capture, heading, escape_heading)
-        speed = jnp.where(finish_capture, speed, escape_speed)
-        altitude = jnp.where(finish_capture, altitude, escape_altitude)
-        flight = self._finalize_flight(
-            heading,
-            speed,
-            altitude,
-            ego_x,
-            ego_y,
-            ego_z,
-            context.alive,
-            self._local_deconfliction_bias(context),
-        )
-        return (
-            self._augment_fire(flight, observation, action_mask, step, assigned, context=context),
-            policy_state,
-        )
+        # Override altitude near vertical boundaries
+        safe_altitude = z_max * 0.5
+        altitude_blend = 1.0 - jnp.exp(-6.0 * max_vertical_repulsion)
+        altitude_values = (1.0 - altitude_blend) * altitude_values + altitude_blend * safe_altitude
 
-    def _defender(self, policy_state, observation, action_mask, step):
-        context = self._decode_observation(observation)
-        enemy_data = self._enemy_data(context)
-        ego_x, ego_y, ego_z, ex, ey, ez, mask = enemy_data
-        flag_x, flag_y, flag_z = self._flag_center(observation, context)
-        n = observation.shape[0]
-        rows = jnp.arange(n)
-
-        if ex.shape[1] == 0:
-            tx, ty, tz = ego_x, ego_y, ego_z
-            selected_threat = jnp.full((n,), jnp.inf, dtype=jnp.float32)
-            has_enemy = jnp.zeros((n,), dtype=jnp.bool_)
-            idx = jnp.zeros((n,), dtype=jnp.int32)
-        else:
-            # Distance to the rectangular capture zone prioritizes incursions along either edge.
-            dx = jnp.maximum(jnp.abs(ex - flag_x[:, None]) - 0.5 * self.env.flag_zone_size[0], 0.0)
-            dy = jnp.maximum(jnp.abs(ey - flag_y[:, None]) - 0.5 * self.env.flag_zone_size[1], 0.0)
-            threat_distance = jnp.hypot(dx, dy)
-            valid = mask > 0.5
-            threat_score = jnp.where(valid, threat_distance, jnp.inf)
-            order = stable_smallest_k_indices(threat_score, min(4, ex.shape[1]))
-            count = jnp.sum(valid, axis=1).astype(jnp.int32)
-            width = min(4, ex.shape[1])
-            task_width = jnp.minimum(jnp.maximum(count, 1), width)
-            idx = order[rows, jnp.mod(rows, task_width)]
-            tx, ty, tz = ex[rows, idx], ey[rows, idx], ez[rows, idx]
-            selected_threat = threat_score[rows, idx]
-            has_enemy = count > 0
-
-        lim_x, lim_y, z_max = self.env.limits
-        slot = (rows.astype(jnp.float32) + 0.5) / jnp.maximum(float(n), 1.0) - 0.5
-        toward_center = jnp.where(flag_x < 0.5 * lim_x, 1.0, -1.0)
-        reserve = (rows % 4) == 0
-        depth = jnp.where(reserve, 0.08 * lim_x, 0.20 * lim_x)
-        anchor_x = jnp.clip(flag_x + toward_center * depth, 2.0, lim_x - 2.0)
-        anchor_y = jnp.clip(flag_y + slot * 0.55 * lim_y, 2.0, lim_y - 2.0)
-        anchor_z = jnp.clip(flag_z + slot * 2.0, 2.0, 0.85 * z_max)
-
-        engage_radius = jnp.where(reserve, 0.20 * lim_x, 0.68 * lim_x)
-        engage = has_enemy & (selected_threat < engage_radius)
-        target_x = jnp.where(engage, 0.72 * tx + 0.28 * flag_x, anchor_x)
-        target_y = jnp.where(engage, 0.72 * ty + 0.28 * flag_y, anchor_y)
-        target_z = jnp.where(
-            engage,
-            tz + jnp.where((rows % 2) == 0, 0.7, -0.7),
-            anchor_z,
+        # Normalize to action space [-1, 1]
+        heading_norm = (heading_rad / jnp.pi).astype(dtype)
+        speed_norm = (
+            2.0 * jnp.clip((speed_values - v_min) / jnp.maximum(v_max - v_min, 1e-6), 0.0, 1.0)
+            - 1.0
         )
-        heading = _wrap_pi(jnp.arctan2(target_y - ego_y, target_x - ego_x))
-        speed = jnp.where(engage, 440.0, 255.0).astype(jnp.float32)
-        heading, speed, target_z = self._missile_defense(
-            observation, heading, speed, target_z, ego_z
-        )
-        flight = self._finalize_flight(
-            heading,
-            speed,
-            target_z,
-            ego_x,
-            ego_y,
-            ego_z,
-            context.alive,
-            self._local_deconfliction_bias(context),
-        )
-        assigned = (
-            tx,
-            ty,
-            tz,
-            jnp.sqrt((tx - ego_x) ** 2 + (ty - ego_y) ** 2 + (tz - ego_z) ** 2),
-            has_enemy,
-            idx,
-        )
-        return (
-            self._augment_fire(flight, observation, action_mask, step, assigned, context=context),
-            policy_state,
-        )
+        altitude_values = jnp.clip(altitude_values, 0.0, z_max)
+        altitude_norm = 2.0 * jnp.clip(altitude_values / jnp.maximum(z_max, 1e-6), 0.0, 1.0) - 1.0
 
-    def act(self, params, policy_state, observation, action_mask, done, step, key):
-        del params, done, key
-        if self.team_id == 0:
-            return self._attacker(policy_state, observation, action_mask, step)
-        return self._defender(policy_state, observation, action_mask, step)
+        # Pack into action vector
+        actions = jnp.stack([heading_norm, speed_norm, altitude_norm], axis=1).astype(dtype)
 
-
-def make_heuristic_policy(env: Any, team_id: int):
-    """Return the canonical reference heuristic for an AeroJAX combat environment."""
-    from aerojax.bvr_ctf_env import AeroJAXBVRCaptureFlag
-    from aerojax.bvr_env import AeroJAXBVR
-    from aerojax.wvr_env import AeroJAXWVR
-
-    if isinstance(env, AeroJAXBVRCaptureFlag):
-        return CTFHeuristicPolicy(env, team_id)
-    if isinstance(env, AeroJAXBVR):
-        return BVRHeuristicPolicy(env, team_id)
-    if isinstance(env, AeroJAXWVR):
-        return WVRHeuristicPolicy(env, team_id)
-    raise TypeError(f"No reference heuristic is defined for {type(env).__name__}.")
+        return actions

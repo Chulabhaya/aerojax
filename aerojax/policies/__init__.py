@@ -1,18 +1,5 @@
-"""JAX-native policies bundled with AeroJAX."""
+"""Original MARS-paper scripted controllers."""
 
-from aerojax.policies.base import AircraftControlMode, TeamPolicy
-from aerojax.policies.heuristic import (
-    BVRHeuristicPolicy,
-    CTFHeuristicPolicy,
-    WVRHeuristicPolicy,
-    make_heuristic_policy,
-)
+from .heuristic import PaperHeuristic
 
-__all__ = [
-    "AircraftControlMode",
-    "BVRHeuristicPolicy",
-    "CTFHeuristicPolicy",
-    "TeamPolicy",
-    "WVRHeuristicPolicy",
-    "make_heuristic_policy",
-]
+__all__ = ["PaperHeuristic"]
