@@ -124,10 +124,5 @@ dependency isolation. CI runs these tests on Python 3.12 and 3.13 and executes t
 standalone example from an isolated wheel installation. MAPX maintains its own
 adapter and training integration tests.
 
-The [`experimental/v5`](https://github.com/Chulabhaya/aerojax/tree/experimental/v5)
-branch preserves the alternative environment implementation for further development.
-Historical tags remain available. Release administration is documented in
-[`docs/release-retirement.md`](docs/release-retirement.md).
-
 Based on [Gigastep](https://github.com/mlech26l/gigastep). See [LICENSE](LICENSE)
 and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for attribution.
