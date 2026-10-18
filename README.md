@@ -7,7 +7,7 @@ policies support `jax.jit` and `jax.vmap` for parallel training and evaluation.
 
 ## Install
 
-Use Python 3.12 or later, from a checkout of this repository:
+Python 3.14 is recommended. From a checkout of this repository:
 
 ```sh
 python -m pip install -e .
@@ -120,9 +120,8 @@ python -m pytest -q
 
 Tests cover environment defaults, deterministic complete episodes, rewards,
 elimination and horizon rules, both scripted policies, JIT, batching, and runtime
-dependency isolation. CI runs these tests on Python 3.12 and 3.13 and executes the
-standalone example from an isolated wheel installation. MAPX maintains its own
-adapter and training integration tests.
+dependency isolation. CI runs Ruff, formatting checks, and the complete test suite
+on Python 3.14. MAPX maintains its own adapter and training integration tests.
 
 Based on [Gigastep](https://github.com/mlech26l/gigastep). See [LICENSE](LICENSE)
 and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for attribution.
