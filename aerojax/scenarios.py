@@ -10,7 +10,27 @@ from typing import Any
 
 import jax.numpy as jnp
 
-from aerojax import AeroJAX
+from aerojax.aerojax_env import AeroJAX
+
+
+def make_dogfight(team_size: int = 8, **kwargs) -> AeroJAX:
+    """Build equal teams on an empty map with a 5,000-step horizon.
+
+    Both teams use continuous aircraft controls. Use ``with_heuristic_opponent``
+    to let a scripted policy control team 1. Constructor keyword arguments
+    override the environment defaults.
+    """
+    if isinstance(team_size, bool) or not isinstance(team_size, int) or team_size < 1:
+        raise ValueError("team_size must be a positive integer.")
+    builder = ScenarioBuilder.from_config(
+        {
+            "team_0": {"default": team_size},
+            "team_1": {"default": team_size},
+            "kwargs": {"maps": "empty"},
+        }
+    )
+    return builder.make(**({"max_episode_length": 5000} | kwargs))
+
 
 # ============================================================================ #
 # --- Scenario Builder Class --- #

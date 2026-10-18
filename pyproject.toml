@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aerojax"
 version = "1.0.1.dev0"
-description = "The original NeurIPS 2026 MARS-paper aerial combat benchmark in JAX"
+description = "Multi-agent aerial combat environments and scripted policies in JAX"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { file = "LICENSE" }
@@ -29,9 +29,6 @@ dependencies = ["jax>=0.11.1"]
 dev = [
     "pytest",
     "ruff==0.16.8",
-    "chex",
-    "flax",
-    "jumanji",
 ]
 docs = [
     "matplotlib",
@@ -40,6 +37,9 @@ docs = [
 
 [project.urls]
 Repository = "https://github.com/Chulabhaya/aerojax"
+
+[tool.setuptools]
+license-files = ["LICENSE", "LICENSES/Apache-2.0.txt", "THIRD_PARTY_LICENSES.md"]
 
 [tool.setuptools.packages.find]
 include = ["aerojax*"]
@@ -64,7 +64,7 @@ select = [
 ignore = []
 
 [tool.ruff.lint.per-file-ignores]
-# Keep the submitted calculations intact, including unused intermediate results.
+# Allow descriptive calculations and intermediate results in simulation code.
 "aerojax/aerojax_env.py" = ["E501", "F841"]
 "aerojax/policies/heuristic.py" = ["E501", "F841"]
 "aerojax/builtin_maps.py" = ["B007"]

@@ -1,5 +1,5 @@
-"""Original MARS-paper scripted controllers."""
+"""Scripted flight policies for AeroJAX."""
 
-from .heuristic import PaperHeuristic
+from .heuristic import HeuristicPolicy
 
-__all__ = ["PaperHeuristic"]
+__all__ = ["HeuristicPolicy"]

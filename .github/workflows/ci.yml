@@ -33,15 +33,14 @@ jobs:
       - run: python -m ruff check .
       - run: python -m ruff format --check .
 
-  paper-regression:
-    name: Paper regression (${{ matrix.python }}, ${{ matrix.suite }})
+  environment-tests:
+    name: Environment tests (${{ matrix.python }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python: ["3.12", "3.13"]
-        suite: [test_paper_regression, test_benchmark_contract]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -50,11 +49,11 @@ jobs:
           cache: pip
       - run: python -m pip install -e '.[dev]'
       - run: python -m compileall -q aerojax tests examples
-      - run: python -m pytest -q -rA --junitxml=results.xml tests/${{ matrix.suite }}.py
+      - run: python -m pytest -q -rA --junitxml=results.xml tests
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: paper-${{ matrix.python }}-${{ matrix.suite }}
+          name: tests-${{ matrix.python }}
           path: results.xml
 
   runtime-install:
@@ -70,15 +69,15 @@ jobs:
       - run: |
           python -m venv /tmp/aerojax-runtime
           /tmp/aerojax-runtime/bin/pip install dist/*.whl
-          /tmp/aerojax-runtime/bin/python examples/paper_rollout.py --team-size 2
+          /tmp/aerojax-runtime/bin/python examples/rollout.py --team-size 2
 
   tests:
     name: tests
     runs-on: ubuntu-latest
     if: ${{ always() }}
-    needs: [paper-regression, runtime-install]
+    needs: [environment-tests, runtime-install]
     steps:
-      - name: Verify regression and runtime checks
+      - name: Verify environment and runtime checks
         run: |
-          test '${{ needs.paper-regression.result }}' = success
+          test '${{ needs.environment-tests.result }}' = success
           test '${{ needs.runtime-install.result }}' = success

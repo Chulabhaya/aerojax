@@ -1,4 +1,4 @@
-"""Original MARS-paper dogfight dynamics, sensing, rewards, and observations."""
+"""Aerial combat dynamics, sensing, rewards, and observations."""
 
 import jax
 import jax.numpy as jnp

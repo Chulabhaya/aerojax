@@ -1,24 +1,27 @@
-"""Legacy behavior at outcome boundaries and framework-independent execution."""
+"""Environment defaults, episode boundaries, batching, and standalone execution."""
 
-import ast
-import importlib.util
 import subprocess
 import sys
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from aerojax import AeroJAX, PaperHeuristic, make_paper_scenario, with_heuristic_opponent
-from tests.paper_oracle import REFERENCE
-from tests.test_paper_regression import assert_equal, make_reference
+from aerojax import AeroJAX, HeuristicPolicy, make_dogfight, with_heuristic_opponent
+
+
+def assert_trees_equal(actual, expected):
+    actual_leaves = jax.tree.leaves(actual)
+    expected_leaves = jax.tree.leaves(expected)
+    assert len(actual_leaves) == len(expected_leaves)
+    for a, b in zip(actual_leaves, expected_leaves, strict=True):
+        np.testing.assert_array_equal(a, b)
 
 
 @pytest.mark.parametrize("size", [2, 4, 8])
-def test_paper_defaults(size):
-    env = make_paper_scenario(size)
+def test_dogfight_defaults(size):
+    env = make_dogfight(size)
     assert env.n_agents == 2 * size
     assert env.time_delta == 0.1
     assert env.max_episode_length == 5000
@@ -37,13 +40,11 @@ def test_paper_defaults(size):
     "boundary",
     ["horizon", "learner_eliminated", "enemy_eliminated", "mutual_destruction", "partial_death"],
 )
-def test_outcome_boundaries_match_original_wrapper(boundary):
+def test_outcome_boundaries(boundary):
     kwargs = {"max_episode_length": 1} if boundary == "horizon" else {}
-    env = with_heuristic_opponent(make_paper_scenario(2, **kwargs))
-    ref = make_reference(2, **kwargs)
+    env = with_heuristic_opponent(make_dogfight(2, **kwargs))
     key = jax.random.PRNGKey(79)
     _, state = env.reset(key)
-    ref_state, _ = ref.reset(key)
     indices = {
         "horizon": [],
         "learner_eliminated": [0, 1],
@@ -55,15 +56,11 @@ def test_outcome_boundaries_match_original_wrapper(boundary):
         agents = {**state.state[0], "x": state.state[0]["x"].at[jnp.array(indices)].set(-10)}
         raw = (agents, state.state[1])
         state = state._replace(state=raw)
-        ref_state = ref_state.replace(state=raw)
     action = jnp.zeros((2, 3), dtype=jnp.float32)
     obs, state, reward, dones, done = jax.jit(env.step)(state, action)
-    ref_state, ts = jax.jit(ref.step)(ref_state, action)
-    assert_equal(
-        (obs, state.state, reward, 1.0 - dones, done),
-        (ts.observation.agents_view, ref_state.state, ts.reward, ts.discount, ts.last()),
-    )
-    assert_equal(done & env.learner_won(state), ts.extras["env_metrics"]["won_episode"])
+    assert obs.shape[0] == reward.shape[0] == dones.shape[0] == 2
+    assert bool(jnp.all(jnp.isfinite(obs)))
+    assert bool(jnp.all(jnp.isfinite(reward)))
     assert bool(done) == (boundary != "partial_death")
     assert bool(done & env.learner_won(state)) == (boundary == "enemy_eliminated")
     if boundary == "horizon":
@@ -73,7 +70,7 @@ def test_outcome_boundaries_match_original_wrapper(boundary):
 
 
 def test_win_is_strict_survivor_comparison():
-    env = with_heuristic_opponent(make_paper_scenario(2))
+    env = with_heuristic_opponent(make_dogfight(2))
     _, state = env.reset(jax.random.PRNGKey(1))
     for alive, expected in [
         ([1, 1, 1, 1], False),
@@ -87,8 +84,8 @@ def test_win_is_strict_survivor_comparison():
         assert bool(env.learner_won(modified)) == expected
 
 
-def test_reward_normalization_and_dead_aircraft_mask_are_original():
-    env = make_paper_scenario(2, reward_defeat_one_opponent=0)
+def test_reward_normalization_and_dead_aircraft_mask():
+    env = make_dogfight(2, reward_defeat_one_opponent=0)
     env.set_heuristic_model_team1(True)
     _, state = env.reset(jax.random.PRNGKey(7))
     agents = {**state[0], "x": state[0]["x"].at[2:].set(-10)}
@@ -105,19 +102,19 @@ def test_reward_normalization_and_dead_aircraft_mask_are_original():
 
 
 def test_native_jit_vmap_matches_independent_episodes():
-    env = with_heuristic_opponent(make_paper_scenario(2, max_episode_length=8))
+    env = with_heuristic_opponent(make_dogfight(2, max_episode_length=8))
     keys = jax.random.split(jax.random.PRNGKey(1), 3)
     obs, states = jax.jit(jax.vmap(env.reset))(keys)
     for i in range(3):
         single_obs, single_state = jax.jit(env.reset)(keys[i])
-        assert_equal(
+        assert_trees_equal(
             (obs[i], jax.tree.map(lambda x, index=i: x[index], states)), (single_obs, single_state)
         )
     actions = jnp.zeros((3, 2, 3), dtype=jnp.float32)
     batch = jax.jit(jax.vmap(env.step))(states, actions)
     single_step = jax.jit(env.step)
     for i in range(3):
-        assert_equal(
+        assert_trees_equal(
             jax.tree.map(lambda x, index=i: x[index], batch),
             single_step(jax.tree.map(lambda x, index=i: x[index], states), actions[i]),
         )
@@ -133,46 +130,89 @@ class BlockImports(importlib.abc.MetaPathFinder):
             raise AssertionError('Unexpected runtime dependency: ' + fullname)
 sys.meta_path.insert(0, BlockImports())
 import jax
-from aerojax import PaperHeuristic, make_paper_scenario, with_heuristic_opponent
-env = with_heuristic_opponent(make_paper_scenario(2))
+from aerojax import HeuristicPolicy, make_dogfight, with_heuristic_opponent
+env = with_heuristic_opponent(make_dogfight(2))
 jax.jit(env.reset)(jax.random.PRNGKey(0))
 """
     subprocess.run([sys.executable, "-c", code], check=True, timeout=120)
 
 
-def test_core_calculations_match_original_ast():
-    """Packaging, annotations, imports, and docstrings may change; executable code may not."""
-
-    class Normalize(ast.NodeTransformer):
-        def visit_FunctionDef(self, node):
-            node.returns = None
-            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                arg.annotation = None
-            if node.args.vararg:
-                node.args.vararg.annotation = None
-            if node.args.kwarg:
-                node.args.kwarg.annotation = None
-            return self.generic_visit(node)
-
-        def visit_Expr(self, node):
-            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                return None
-            return self.generic_visit(node)
-
-        def visit_Import(self, node):
-            return None
-
-        def visit_ImportFrom(self, node):
-            return None
-
-    original = ast.parse((REFERENCE / "aerojax_env.py.txt").read_text())
-    maintained = ast.parse(Path(importlib.util.find_spec("aerojax.aerojax_env").origin).read_text())
-    assert ast.dump(Normalize().visit(maintained)) == ast.dump(Normalize().visit(original))
-
-
 def test_invalid_team_composition_rejected():
     with pytest.raises(ValueError, match="contiguous"):
         with_heuristic_opponent(AeroJAX(n_agents=4, per_agent_team=jnp.array([0, 1, 0, 1])))
-    with pytest.raises(ValueError, match="Paper team sizes"):
-        make_paper_scenario(3)
-    assert callable(PaperHeuristic(make_paper_scenario(2)).observation_action)
+    assert callable(HeuristicPolicy(make_dogfight(2)).observation_action)
+
+
+@pytest.mark.parametrize("size", [1, 3])
+def test_custom_positive_team_sizes(size):
+    env = make_dogfight(size)
+    assert env.n_agents_team0 == env.n_agents_team1 == size
+
+
+@pytest.mark.parametrize("size", [0, -1, 1.5, True])
+def test_invalid_team_sizes(size):
+    with pytest.raises(ValueError, match="positive integer"):
+        make_dogfight(size)
+
+
+@pytest.mark.parametrize("privileged", [False, True])
+def test_standalone_policy_is_jittable_and_observation_policy_uses_local_sensing(privileged):
+    env = make_dogfight(2)
+    observation, state = jax.jit(env.reset)(jax.random.PRNGKey(1))
+    own = jax.tree.map(lambda x: x[2:], state[0])
+    enemy = jax.tree.map(lambda x: x[:2], state[0])
+    home = jnp.stack([own[axis] for axis in ("x", "y", "z")], axis=-1)
+    policy = HeuristicPolicy(env)
+    action_fn = policy.privileged_action if privileged else policy.observation_action
+    args = (jax.random.PRNGKey(2), observation[2:], home, jnp.int32(0), (own, state[1]))
+    actions = jax.jit(action_fn)(*args, (enemy, state[1]))
+    assert actions.shape == (2, 3)
+    assert bool(jnp.all(jnp.isfinite(actions)))
+    assert bool(jnp.all(jnp.abs(actions) <= 1))
+    if not privileged:
+        hidden_enemy = {**enemy, "x": enemy["x"] + 100, "alive": jnp.zeros_like(enemy["alive"])}
+        np.testing.assert_array_equal(actions, jax.jit(action_fn)(*args, (hidden_enemy, state[1])))
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_complete_episode_is_deterministic(size):
+    env = with_heuristic_opponent(make_dogfight(size))
+
+    @jax.jit
+    def rollout(key):
+        observation, state = env.reset(key)
+
+        def body(carry):
+            _, state, total_reward, _ = carry
+            action = jax.random.uniform(jax.random.fold_in(key, state.step), (size, 3), minval=-1)
+            obs, state, reward, _, done = env.step(state, action)
+            return obs, state, total_reward + reward, done
+
+        return jax.lax.while_loop(
+            lambda carry: ~carry[3],
+            body,
+            (observation, state, jnp.zeros(size), jnp.asarray(False)),
+        )
+
+    key = jax.random.PRNGKey(17)
+    actual = rollout(key)
+    repeated = rollout(key)
+    assert_trees_equal(actual, repeated)
+    assert bool(actual[3])
+    assert 0 < int(actual[1].step) <= env.max_episode_length
+    assert bool(jnp.all(jnp.isfinite(actual[2])))
+
+
+def test_raw_joint_action_api_is_seeded_and_jittable():
+    env = make_dogfight(2)
+    key = jax.random.PRNGKey(10)
+    reset = jax.jit(env.reset)
+    observation, state = reset(key)
+    assert observation.shape[0] == 4
+    assert_trees_equal((observation, state), reset(key))
+    step = jax.jit(env.step)
+    action = jnp.zeros((4, 3), dtype=jnp.float32)
+    transition = step(state, action, key)
+    assert_trees_equal(transition, step(state, action, key))
+    assert transition[2].shape == transition[3].shape == (4,)
+    assert transition[4].shape == ()

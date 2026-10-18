@@ -2,7 +2,7 @@
 
 This document prepares the requested retirement of the experimental GitHub
 **release entries**. It performs no GitHub mutations. Do not execute the deletion
-commands until the owner explicitly approves the final validated restoration.
+commands until the owner explicitly approves the final validated changes.
 Neither this PR nor CI changes visibility, merges branches, deletes releases or
 tags, or rewrites history.
 
@@ -10,12 +10,12 @@ tags, or rewrites history.
 
 | Reference | Commit | Purpose |
 | --- | --- | --- |
-| `v1.0.0` | `ac90f65e5ae9ddada1c85a17472a077c50744425` | Original MARS-paper release; retain unchanged |
-| `experimental/v5` | `fd14d33449a0bb4019265fc254cb487f1a7582da` | Exact snapshot of v5 and the pre-restoration main branch |
+| `v1.0.0` | `ac90f65e5ae9ddada1c85a17472a077c50744425` | Initial AeroJAX release; retain unchanged |
+| `experimental/v5` | `fd14d33449a0bb4019265fc254cb487f1a7582da` | Exact snapshot of v5 and the current main branch |
 
-The restoration PR is based on the existing main commit. Merging it normally
+The AeroJAX PR is based on the existing main commit. Merging it normally
 will preserve all v1–v5 ancestry. The experimental branch can continue development
-without changing the maintained paper benchmark. Keep the historical v2–v5 tags
+without changing the maintained AeroJAX environment. Keep the historical v2–v5 tags
 as reproducibility references even if their release entries are retired.
 
 ## Release inventory
@@ -34,7 +34,7 @@ dates, exact tag commits, and the empty asset inventories are archived in
 
 ## Execution sequence after explicit owner approval
 
-1. Verify the AeroJAX and MAPX restoration PRs are approved and their current head
+1. Verify the AeroJAX and MAPX PRs are approved and their current head
    commits have passing CI. Confirm that MAPX installs the reviewed AeroJAX revision.
 2. Verify `experimental/v5` and every tag still resolve to the archived commits.
    Confirm no release assets or release descriptions have changed since the inventory;

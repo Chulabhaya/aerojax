@@ -1,8 +1,8 @@
 # Copyright 2022 InstaDeep Ltd. All rights reserved.
-# Extracted from the MARS submission Mava adapter, 2026.
+# Adapted from the Mava AeroJAX adapter, 2026.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unmodified observation-based and privileged scripted action calculations."""
+"""Observation-based and privileged scripted flight policies."""
 
 import jax
 import jax.numpy as jnp
@@ -10,12 +10,12 @@ import jax.numpy as jnp
 from aerojax.aerojax_env import AeroJAX
 
 
-class PaperHeuristic:
-    """Original scripted controller; pair it with the environment's heuristic flight model.
+class HeuristicPolicy:
+    """Scripted controller; pair it with the environment's heuristic flight model.
 
-    ``observation_action`` is the opponent used by the paper's dogfight benchmarks.
-    ``privileged_action`` is the original full-state alternative. Both accept the
-    submission's ``(key, observation, spawn_xyz, step, own_state, enemy_state)`` inputs.
+    ``observation_action`` uses local sensing; ``privileged_action`` can access
+    the full enemy state. Both accept
+    ``(key, observation, spawn_xyz, step, own_state, enemy_state)`` inputs.
     """
 
     def __init__(self, env: AeroJAX):
@@ -33,8 +33,8 @@ class PaperHeuristic:
         """Generate coordinated heuristic actions with group tactics.
 
         Agents split into groups with different behaviors:
-        - Group 1 (odd indices): Aggressive pursuit of nearest enemy
-        - Group 2 (even indices): Flanking maneuver around enemy positions
+        - Group 1 (even indices): Aggressive pursuit of nearest enemy
+        - Group 2 (odd indices): Flanking maneuver around enemy positions
 
         Args:
         ----

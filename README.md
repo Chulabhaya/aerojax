@@ -1,101 +1,115 @@
 # AeroJAX
 
-AeroJAX is the original aerial combat benchmark used in the NeurIPS 2026 paper
-[Rethinking Ratio-Based Trust Regions for Policy Optimization in Multi-Agent
-Reinforcement Learning](https://openreview.net/forum?id=uZ0Ls2oCg3).
-It provides partially observed team dogfights, continuous aircraft controls, and
-JAX-compatible simulation and scripted opponents.
-
-The maintained version restores the **v1.0.0 paper benchmark**. The subsequent
-WVR/BVR/CTF/waypoint implementation is preserved, unchanged, on
-[`experimental/v5`](https://github.com/Chulabhaya/aerojax/tree/experimental/v5).
-Results from that experimental implementation are different benchmarks.
+AeroJAX is a multi-agent aerial combat environment built in JAX. It combines
+three-dimensional flight dynamics, partially observed team combat, stochastic
+sensing and communication, and scripted opponents. Reset, simulation steps, and
+policies support `jax.jit` and `jax.vmap` for parallel training and evaluation.
 
 ## Install
 
-Use Python 3.12 or later:
+Use Python 3.12 or later, from a checkout of this repository:
 
 ```sh
 python -m pip install -e .
 ```
 
-Only JAX is required at runtime. Install a suitable JAX accelerator wheel separately
-for GPU or TPU execution. MAPX, Mava, Flax, Chex, and rendering libraries are not
-required to use the environment or its opponents.
+JAX is the only runtime dependency. Install a suitable JAX accelerator wheel
+separately for GPU or TPU execution. The environment and scripted opponents run
+independently of any training framework.
 
-## Run the paper environment
+## Run a dogfight
 
 ```python
 import jax
 import jax.numpy as jnp
-from aerojax import make_paper_scenario, with_heuristic_opponent
+from aerojax import make_dogfight, with_heuristic_opponent
 
-env = with_heuristic_opponent(make_paper_scenario(team_size=8))
+env = with_heuristic_opponent(make_dogfight(team_size=8))
 reset, step = jax.jit(env.reset), jax.jit(env.step)
 observation, state = reset(jax.random.PRNGKey(0))
 action = jnp.zeros((env.n_agents, 3), dtype=jnp.float32)
 observation, state, reward, agent_done, episode_done = step(state, action)
 ```
 
-The learner controls team 0. The original observation-based scripted opponent
-controls team 1 with its original high-level flight model. Team sizes are 2v2,
-4v4, and 8v8; the default is 8v8. The paper uses an empty map, stochastic sensing
-and communication, and a 5,000-step horizon with a 0.1-second simulation step.
+Team 0 is controlled by the learner; team 1 uses the observation-based scripted
+policy. `make_dogfight` builds equal teams on an empty map, with eight aircraft per
+team by default. It accepts any positive integer team size and environment keyword
+overrides, for example `make_dogfight(4, max_episode_length=1000)`.
 
-The raw `AeroJAX` API remains available for direct joint-action stepping:
-`observation, raw_state = env.reset(key)` and
-`observation, raw_state, reward, agent_done, episode_done = env.step(raw_state, action, key)`.
-`make_paper_scenario` returns this raw environment. The `ScenarioBuilder` API is
-also retained for custom experiments.
+The default dogfight horizon is 5,000 steps, with a 0.1-second simulation step.
+Learned actions are `[aileron, elevator, throttle]` in `[-1, 1]`. Each aircraft
+receives a vector observation. The returned `OpponentState` contains the full raw
+state, the next random key, cached opponent actions, and all aircraft observations.
+A complete runnable episode is in [`examples/rollout.py`](examples/rollout.py):
 
-## Use the scripted controllers independently
-
-`PaperHeuristic(raw_env)` exposes `observation_action` and `privileged_action`.
-Both take `(key, observation, spawn_xyz, step, own_state, enemy_state)` and return
-normalized `[heading, speed, altitude]` commands. Each team state is the original
-`(per_aircraft_dictionary, map_dictionary)` pair. Enable that team's heuristic
-flight model before stepping these commands:
-
-```python
-from aerojax import PaperHeuristic, make_paper_scenario
-
-raw_env = make_paper_scenario(4)
-raw_env.set_heuristic_model_team1(True)
-controller = PaperHeuristic(raw_env)
-opponent_action = controller.observation_action  # callable; no training framework needed
+```sh
+python examples/rollout.py --team-size 2 --seed 0
 ```
 
-`with_heuristic_opponent` handles state slicing and action caching automatically.
-Pass `privileged=True` to use the original full-state alternative. The
-observation-based controller is the paper benchmark default. Compose and configure
-environments before compiling them. Use `jax.vmap` over reset and step to batch
-independent episodes. A standalone complete-episode example is available at
-[`examples/paper_rollout.py`](examples/paper_rollout.py).
+Configure environments before compiling them. To batch independent episodes, use
+`jax.jit(jax.vmap(env.reset))` and `jax.jit(jax.vmap(env.step))` with batched keys,
+states, and actions.
 
-## Benchmark compatibility
+## Direct environment control
 
-The submitted calculations are retained, including legacy conventions:
+`make_dogfight` returns a raw `AeroJAX` environment. Its API accepts joint actions
+for every aircraft and an explicit random key for each transition:
 
-| Contract | Paper behavior |
+```python
+raw_env = make_dogfight(4)
+observation, raw_state = raw_env.reset(jax.random.PRNGKey(0))
+observation, raw_state, reward, agent_done, episode_done = raw_env.step(
+    raw_state, jnp.zeros((raw_env.n_agents, 3)), jax.random.PRNGKey(1)
+)
+```
+
+`ScenarioBuilder` supports heterogeneous aircraft, unequal teams, and custom maps.
+`AeroJAX` exposes the underlying dynamics, sensing, communication, reward, and
+observation parameters. Its constructor's default horizon is 1,000 steps;
+`make_dogfight` selects 5,000.
+
+## Scripted policies
+
+`HeuristicPolicy(raw_env)` provides two independently callable policies:
+`observation_action` uses sensed contacts and `privileged_action` uses full enemy
+state. Both accept `(key, observation, spawn_xyz, step, own_state, enemy_state)`
+and return normalized `[heading, speed, altitude]` commands. A team state is a
+`(per_aircraft_dictionary, map_dictionary)` pair, sliced to that team's aircraft;
+`spawn_xyz` has shape `(team_size, 3)` in kilometres.
+
+Enable the receiving team's heuristic flight model before passing these commands
+to the raw environment:
+
+```python
+from aerojax import HeuristicPolicy
+
+raw_env = make_dogfight(4)
+raw_env.set_heuristic_model_team1(True)
+controller = HeuristicPolicy(raw_env)
+policy = jax.jit(controller.observation_action)
+```
+
+`with_heuristic_opponent` handles team slicing, initial positions, random keys,
+and action caching automatically. Pass `privileged=True` to select the full-state
+policy. This composition requires contiguous, nonempty teams 0 and 1.
+
+## Episode and reward semantics
+
+| Property | Behavior |
 | --- | --- |
-| Learned controls | Three continuous controls in `[-1, 1]` |
-| Opponent timing | Action computed at reset and cached for the next transition |
-| Randomness | Original three-way key splits at reset and each opponent step |
-| Rewards | Original kill and win terms, normalization by total aircraft count, and dead-aircraft masking |
-| Per-aircraft done | Aircraft death; separate from episode completion |
-| Training discount | `1 - agent_done`, including surviving aircraft at the horizon |
-| Episode completion | Original elimination, mutual destruction, and horizon rules |
-| Win metric | At episode completion, team 0 has strictly more surviving aircraft than team 1 |
-| Draws | Equal survivor counts, including mutual destruction, count as non-wins |
-| Central critic input | Concatenated observations from every aircraft |
+| Opponent timing | An action is computed at reset and after each step, then cached for the next transition |
+| Rewards | Kill and win terms, divided by total aircraft count when normalization is enabled; dead aircraft receive zero |
+| Per-aircraft done | Indicates aircraft death, separately from episode completion |
+| Episode completion | Team elimination, mutual destruction, or horizon |
+| Win | Team 0 has strictly more surviving aircraft than team 1 at episode completion |
+| Draw | Equal survivor counts, including mutual destruction, are non-wins |
+| Action availability | All three controls remain available, including for disabled aircraft |
 
-This restoration does not apply the v2–v5 physics, observation, reward, or opponent
-changes to the paper benchmark. Cleanup consists of packaging, type hints,
-formatting, documentation, and extracting the original opponent into this package.
-The historical `v1.0.0` tag is unchanged; `1.0.1.dev0` identifies the maintained
-development package rather than a new published release.
+Training adapters should use `1 - agent_done` for per-aircraft discounts, including
+surviving aircraft at the horizon. For a central critic, the opponent composition
+retains all aircraft observations in `state.observation`.
 
-## Validation
+## Development
 
 ```sh
 python -m pip install -e '.[dev]'
@@ -104,19 +118,16 @@ python -m ruff format --check .
 python -m pytest -q
 ```
 
-The tests carry hash-checked, frozen submission sources and load them independently
-as regression oracles. They compare raw transitions, both original controllers,
-complete seeded episodes, timeouts, elimination, draws, reward scaling, JIT, vmap,
-and the absence of training-framework runtime dependencies. Exact comparisons are
-performed on the same backend and dependency versions; cross-platform floating-point
-bit identity is not promised. MAPX integration and training smoke tests live in MAPX.
+Tests cover environment defaults, deterministic complete episodes, rewards,
+elimination and horizon rules, both scripted policies, JIT, batching, and runtime
+dependency isolation. CI runs these tests on Python 3.12 and 3.13 and executes the
+standalone example from an isolated wheel installation. MAPX maintains its own
+adapter and training integration tests.
 
-## Development and releases
-
-`main` is intended to maintain the original benchmark after the restoration PR is
-approved and merged. Continue later environment development on `experimental/v5`.
-Existing tags and commit history remain intact. Release retirement is prepared in
-[`docs/release-retirement.md`](docs/release-retirement.md) and requires owner approval.
+The [`experimental/v5`](https://github.com/Chulabhaya/aerojax/tree/experimental/v5)
+branch preserves the alternative environment implementation for further development.
+Historical tags remain available. Release administration is documented in
+[`docs/release-retirement.md`](docs/release-retirement.md).
 
 Based on [Gigastep](https://github.com/mlech26l/gigastep). See [LICENSE](LICENSE)
 and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for attribution.

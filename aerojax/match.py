@@ -1,4 +1,4 @@
-"""Framework-independent composition matching the paper's scripted-opponent adapter."""
+"""Framework-independent composition of learner and scripted opponent teams."""
 
 from typing import NamedTuple
 
@@ -6,11 +6,11 @@ import jax
 import jax.numpy as jnp
 
 from .aerojax_env import AeroJAX
-from .policies import PaperHeuristic
+from .policies import HeuristicPolicy
 
 
 class OpponentState(NamedTuple):
-    """Raw state, original RNG stream, cached opponent action, and full observations."""
+    """Raw state, RNG stream, cached opponent action, and full observations."""
 
     state: tuple[dict, dict]
     key: jax.Array
@@ -21,20 +21,18 @@ class OpponentState(NamedTuple):
 
 
 class ScriptedOpponent:
-    """Expose team 0 against the original team 1 scripted controller.
+    """Expose team 0 against a scripted team 1 controller.
 
     Actions for team 1 are computed at reset and cached for the next transition,
-    exactly as in the submission. Reset and step own the original three-way RNG
-    splits. Configure the environment before compiling reset or step with JAX.
+    using the current observations. Reset and step manage their own RNG stream.
+    Configure the environment before compiling reset or step with JAX.
     """
-
-    paper_benchmark = True
 
     def __init__(self, env: AeroJAX, *, privileged: bool = False):
         teams = list(map(int, env.teams))
         expected = [0] * env.n_agents_team0 + [1] * env.n_agents_team1
         if not env.n_agents_team0 or not env.n_agents_team1 or teams != expected:
-            raise ValueError("The paper adapter requires contiguous, nonempty teams 0 and 1.")
+            raise ValueError("ScriptedOpponent requires contiguous, nonempty teams 0 and 1.")
         env.set_heuristic_model_team1(True)
         self.unwrapped = env
         self.n_agents = env.n_agents_team0
@@ -43,7 +41,7 @@ class ScriptedOpponent:
         self.max_episode_length = env.max_episode_length
         self.action_space = env.action_space
         self.observation_space = env.observation_space
-        controller = PaperHeuristic(env)
+        controller = HeuristicPolicy(env)
         self._policy = controller.privileged_action if privileged else controller.observation_action
 
     def _opponent_action(
@@ -91,7 +89,7 @@ class ScriptedOpponent:
         return observation[:n], next_state, reward[:n], dones[:n], episode_done
 
     def action_availability(self, state: OpponentState) -> jax.Array:
-        """The paper exposes all three controls, including for disabled aircraft."""
+        """Expose all three controls, including for disabled aircraft."""
         del state
         return jnp.ones((self.n_agents, self.action_dim), dtype=bool)
 
@@ -102,5 +100,5 @@ class ScriptedOpponent:
 
 
 def with_heuristic_opponent(env: AeroJAX, *, privileged: bool = False) -> ScriptedOpponent:
-    """Compose the paper's team 0 learner with its original team 1 opponent."""
+    """Compose a team 0 learner with a scripted team 1 opponent."""
     return ScriptedOpponent(env, privileged=privileged)
