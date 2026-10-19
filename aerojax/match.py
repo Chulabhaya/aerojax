@@ -1,19 +1,20 @@
-"""JAX team-policy composition for matches and internally controlled opponents."""
-
-from __future__ import annotations
+"""Functional team-policy composition for opponents, self-play, and match evaluation."""
 
 from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 
-from aerojax.policies import AircraftControlMode, TeamPolicy, make_heuristic_policy
+from .aerojax_env import AeroJAX
+from .policies import AircraftControlMode, PrivilegedTeamPolicy, TeamPolicy, make_heuristic_policy
+
+Policy = TeamPolicy | PrivilegedTeamPolicy
 
 
 class MatchState(NamedTuple):
-    """Complete dynamic state for a two-policy AeroJAX match."""
+    """Simulator state, observations, and each team's recurrent policy state."""
 
-    env_state: Any
+    env_state: tuple[dict, dict]
     observation: jax.Array
     team0_policy_state: Any
     team1_policy_state: Any
@@ -22,7 +23,7 @@ class MatchState(NamedTuple):
 
 
 class MatchTransition(NamedTuple):
-    """One transition emitted by :class:`PolicyMatch`."""
+    """Joint observations, actions, rewards, death flags, and episode completion."""
 
     observation: jax.Array
     action: jax.Array
@@ -32,241 +33,207 @@ class MatchTransition(NamedTuple):
 
 
 class OpponentState(NamedTuple):
-    """Dynamic state for an environment with one internally controlled opponent."""
+    """Simulator and policy state, full observations, and a continuation key."""
 
-    env_state: Any
+    env_state: tuple[dict, dict]
     observation: jax.Array
     opponent_policy_state: Any
     dones: jax.Array
     step: jax.Array
+    key: jax.Array
 
 
-def _team_indices(env: Any, team_id: int) -> jax.Array:
-    if team_id == 0:
-        return env._team0_indices
-    if team_id == 1:
-        return env._team1_indices
-    raise ValueError("team_id must be 0 or 1")
+def _validate_teams(env: AeroJAX) -> None:
+    if not env.n_agents_team0 or not env.n_agents_team1:
+        raise ValueError("Policy composition requires nonempty teams 0 and 1.")
+    if any(team not in (0, 1) for team in env.teams.tolist()):
+        raise ValueError("Policy composition requires team IDs 0 and 1.")
 
 
-def _team_size(env: Any, team_id: int) -> int:
-    if team_id == 0:
-        return env.n_agents_team0
-    if team_id == 1:
-        return env.n_agents_team1
-    raise ValueError("team_id must be 0 or 1")
+def _set_team_control_mode(env: AeroJAX, team_id: int, mode: AircraftControlMode) -> None:
+    enabled = AircraftControlMode(mode) == AircraftControlMode.SETPOINT
+    setter = env.set_heuristic_model_team0 if team_id == 0 else env.set_heuristic_model_team1
+    setter(enabled)
 
 
-def _set_team_control_mode(env: Any, team_id: int, mode: AircraftControlMode) -> None:
-    mode = AircraftControlMode(mode)
-    use_setpoint = mode == AircraftControlMode.SETPOINT
-    if team_id == 0:
-        env.set_heuristic_model_team0(use_setpoint)
-    elif team_id == 1:
-        env.set_heuristic_model_team1(use_setpoint)
+def _policy_action(
+    policy: Policy,
+    params: Any,
+    policy_state: Any,
+    observation: jax.Array,
+    action_mask: jax.Array,
+    dones: jax.Array,
+    step: jax.Array,
+    key: jax.Array,
+    env_state: tuple[dict, dict],
+) -> tuple[jax.Array, Any]:
+    args = (params, policy_state, observation, action_mask, dones, step, key)
+    privileged_act = getattr(policy, "act_with_state", None)
+    if privileged_act is not None:
+        action, next_state = privileged_act(*args, env_state)
     else:
-        raise ValueError("team_id must be 0 or 1")
+        action, next_state = policy.act(*args)
+    if action.shape != action_mask.shape:
+        raise ValueError(f"Policy action shape {action.shape} must match {action_mask.shape}.")
+    return action.astype(jnp.float32), next_state
 
 
 class PolicyMatch:
-    """Compose two team policies, with parameters and recurrent state as runtime PyTrees."""
+    """Compose two policies with explicit keys, parameters, and recurrent state.
 
-    def __init__(self, env: Any, team0_policy: TeamPolicy, team1_policy: TeamPolicy):
-        if env.n_agents_team0 <= 0 or env.n_agents_team1 <= 0:
-            raise ValueError("PolicyMatch requires non-empty team 0 and team 1.")
+    Policy objects hold static configuration. Pass learned weights to reset and
+    every step as runtime PyTrees; no policy parameters are copied into match state.
+    Configure a separate simulator for each match before compiling bound methods.
+    """
+
+    def __init__(self, env: AeroJAX, team0_policy: Policy, team1_policy: Policy):
+        _validate_teams(env)
         if team0_policy.team_id != 0 or team1_policy.team_id != 1:
             raise ValueError("Policies must be constructed for team 0 and team 1.")
         self.env = env
         self.team0_policy = team0_policy
         self.team1_policy = team1_policy
-        self.team0_indices = _team_indices(env, 0)
-        self.team1_indices = _team_indices(env, 1)
+        self.team0_indices = env.team_indices(0)
+        self.team1_indices = env.team_indices(1)
         _set_team_control_mode(env, 0, team0_policy.control_mode)
         _set_team_control_mode(env, 1, team1_policy.control_mode)
 
-    def reset(
-        self,
-        key: jax.Array,
-        team0_params: Any = (),
-        team1_params: Any = (),
-    ) -> MatchState:
-        """Reset the environment and both explicit policy states."""
-        env_key, team0_key, team1_key = jax.random.split(key, 3)
+    def reset(self, key: jax.Array, team0_params: Any = (), team1_params: Any = ()) -> MatchState:
+        """Reset the simulator and initialize each policy's episode state."""
+        env_key, key0, key1 = jax.random.split(key, 3)
         observation, env_state = self.env.reset(env_key)
-        dones = jnp.zeros((self.env.n_agents,), dtype=jnp.bool_)
-        state0 = self.team0_policy.initial_state(
-            team0_params, observation[self.team0_indices], team0_key
+        policy_state0 = self.team0_policy.initial_state(
+            team0_params, observation[self.team0_indices], key0
         )
-        state1 = self.team1_policy.initial_state(
-            team1_params, observation[self.team1_indices], team1_key
+        policy_state1 = self.team1_policy.initial_state(
+            team1_params, observation[self.team1_indices], key1
         )
         return MatchState(
-            env_state=env_state,
-            observation=observation,
-            team0_policy_state=state0,
-            team1_policy_state=state1,
-            dones=dones,
-            step=jnp.int32(0),
+            env_state,
+            observation,
+            policy_state0,
+            policy_state1,
+            jnp.zeros(self.env.n_agents, dtype=bool),
+            jnp.int32(0),
         )
 
     def step(
-        self,
-        state: MatchState,
-        key: jax.Array,
-        team0_params: Any = (),
-        team1_params: Any = (),
+        self, state: MatchState, key: jax.Array, team0_params: Any = (), team1_params: Any = ()
     ) -> tuple[MatchState, MatchTransition]:
-        """Advance both policies and the environment by one transition."""
-        team0_key, team1_key, env_key = jax.random.split(key, 3)
-        availability = self.env.action_availability(state.env_state)
-        action0, policy_state0 = self.team0_policy.act(
-            team0_params,
-            state.team0_policy_state,
-            state.observation[self.team0_indices],
-            availability[self.team0_indices],
-            state.dones[self.team0_indices],
-            state.step,
-            team0_key,
-        )
-        action1, policy_state1 = self.team1_policy.act(
-            team1_params,
-            state.team1_policy_state,
-            state.observation[self.team1_indices],
-            availability[self.team1_indices],
-            state.dones[self.team1_indices],
-            state.step,
-            team1_key,
-        )
-
-        action = jnp.zeros((self.env.n_agents, self.env.action_dim), dtype=jnp.float32)
-        action = action.at[self.team0_indices].set(action0)
-        action = action.at[self.team1_indices].set(action1)
-        observation, env_state, reward, dones, episode_done = self.env.step(
-            state.env_state, action, env_key
-        )
+        """Evaluate both policies, then advance the simulator with their joint action."""
+        key0, key1, env_key = jax.random.split(key, 3)
+        mask = self.env.action_availability(state.env_state)
+        actions = []
+        policy_states = []
+        for policy, params, policy_state, indices, policy_key in (
+            (self.team0_policy, team0_params, state.team0_policy_state, self.team0_indices, key0),
+            (self.team1_policy, team1_params, state.team1_policy_state, self.team1_indices, key1),
+        ):
+            action, policy_state = _policy_action(
+                policy,
+                params,
+                policy_state,
+                state.observation[indices],
+                mask[indices],
+                state.dones[indices],
+                state.step,
+                policy_key,
+                state.env_state,
+            )
+            actions.append(action)
+            policy_states.append(policy_state)
+        joint = jnp.zeros((self.env.n_agents, self.env.action_dim), dtype=jnp.float32)
+        joint = joint.at[self.team0_indices].set(actions[0])
+        joint = joint.at[self.team1_indices].set(actions[1])
+        observation, env_state, reward, dones, done = self.env.step(state.env_state, joint, env_key)
         next_state = MatchState(
-            env_state=env_state,
-            observation=observation,
-            team0_policy_state=policy_state0,
-            team1_policy_state=policy_state1,
-            dones=dones,
-            step=state.step + jnp.int32(1),
+            env_state, observation, *policy_states, dones, state.step + jnp.int32(1)
         )
-        return next_state, MatchTransition(
-            observation=observation,
-            action=action,
-            reward=reward,
-            dones=dones,
-            episode_done=episode_done,
-        )
+        return next_state, MatchTransition(observation, joint, reward, dones, done)
 
-    def run(
-        self,
-        key: jax.Array,
-        team0_params: Any = (),
-        team1_params: Any = (),
-    ) -> MatchState:
-        """Run one match without materializing a full trajectory.
-
-        Use this for batched evaluation and heuristic-vs-heuristic simulation where
-        only the terminal state/outcome is needed. A ``lax.while_loop`` exits as soon
-        as the episode terminates and avoids allocating time-major trajectory buffers.
-        """
+    def run(self, key: jax.Array, team0_params: Any = (), team1_params: Any = ()) -> MatchState:
+        """Run to episode completion without allocating a trajectory."""
         reset_key, loop_key = jax.random.split(key)
-        initial_state = self.reset(reset_key, team0_params, team1_params)
+        initial = self.reset(reset_key, team0_params, team1_params)
 
-        def condition(carry: tuple[MatchState, jax.Array, jax.Array]) -> jax.Array:
-            _, step_index, finished = carry
-            return (step_index < self.env.max_episode_length) & (~finished)
+        def body(carry):
+            state, _ = carry
+            step_key = jax.random.fold_in(loop_key, state.step)
+            state, transition = self.step(state, step_key, team0_params, team1_params)
+            return state, transition.episode_done
 
-        def body(
-            carry: tuple[MatchState, jax.Array, jax.Array],
-        ) -> tuple[MatchState, jax.Array, jax.Array]:
-            state, step_index, _ = carry
-            step_key = jax.random.fold_in(loop_key, step_index)
-            next_state, transition = self.step(state, step_key, team0_params, team1_params)
-            return next_state, step_index + jnp.int32(1), transition.episode_done
-
-        final_state, _, _ = jax.lax.while_loop(
-            condition,
-            body,
-            (initial_state, jnp.int32(0), jnp.asarray(False)),
-        )
-        return final_state
+        state, _ = jax.lax.while_loop(lambda carry: ~carry[1], body, (initial, jnp.asarray(False)))
+        return state
 
     def rollout(
-        self,
-        key: jax.Array,
-        team0_params: Any = (),
-        team1_params: Any = (),
+        self, key: jax.Array, team0_params: Any = (), team1_params: Any = ()
     ) -> tuple[MatchState, MatchTransition]:
-        """Run one fixed-horizon match with a single ``jax.lax.scan``.
+        """Return a fixed-horizon trajectory, requiring a finite episode limit.
 
-        After environment termination, the scan emits absorbing transitions to preserve
-        static shapes without stepping the environment or policies again.
+        After completion, padding repeats terminal observations and death flags,
+        with zero actions and rewards. Neither the simulator nor policies advance.
         """
-        reset_key, scan_key = jax.random.split(key)
-        initial_state = self.reset(reset_key, team0_params, team1_params)
-        steps = jnp.arange(self.env.max_episode_length, dtype=jnp.uint32)
+        if self.env.max_episode_length is None:
+            raise ValueError("rollout requires a finite max_episode_length.")
+        reset_key, loop_key = jax.random.split(key)
+        initial = self.reset(reset_key, team0_params, team1_params)
 
         def body(carry, step_index):
             state, finished = carry
-            step_key = jax.random.fold_in(scan_key, step_index)
 
-            def active(_: None):
-                next_state, transition = self.step(state, step_key, team0_params, team1_params)
-                return (next_state, transition.episode_done), transition
+            def active():
+                step_key = jax.random.fold_in(loop_key, step_index)
+                state_new, transition = self.step(state, step_key, team0_params, team1_params)
+                return (state_new, transition.episode_done), transition
 
-            def absorbing(_: None):
+            def padding():
                 transition = MatchTransition(
-                    observation=state.observation,
-                    action=jnp.zeros((self.env.n_agents, self.env.action_dim), dtype=jnp.float32),
-                    reward=jnp.zeros((self.env.n_agents,), dtype=jnp.float32),
-                    dones=jnp.ones((self.env.n_agents,), dtype=jnp.bool_),
-                    episode_done=jnp.asarray(True),
+                    state.observation,
+                    jnp.zeros((self.env.n_agents, self.env.action_dim), dtype=jnp.float32),
+                    jnp.zeros(self.env.n_agents, dtype=jnp.float32),
+                    state.dones,
+                    jnp.asarray(True),
                 )
-                return (state, jnp.asarray(True)), transition
+                return (state, finished), transition
 
-            return jax.lax.cond(finished, absorbing, active, operand=None)
+            return jax.lax.cond(finished, padding, active)
 
-        (final_state, _), transitions = jax.lax.scan(
-            body, (initial_state, jnp.asarray(False)), steps
+        (state, _), trajectory = jax.lax.scan(
+            body,
+            (initial, jnp.asarray(False)),
+            jnp.arange(self.env.max_episode_length, dtype=jnp.int32),
         )
-        return final_state, transitions
+        return state, trajectory
 
 
 class OpponentEnv:
-    """Expose learner-team arrays; retain full observations in state for centralized critics."""
+    """Expose one team against any functional team policy.
 
-    def __init__(
-        self,
-        env: Any,
-        opponent_policy: TeamPolicy,
-        learner_team: int = 0,
-        opponent_params: Any = (),
-    ):
+    Reset initializes policy state. Each step computes the opponent's action from
+    the current observation and runtime parameters, then advances the simulator.
+    Policy state advances once per transition; parameters stay outside env state.
+
+    ``key=None`` continues ``state.key``; an explicit step key replaces that stream.
+    Each step splits the key for the opponent, simulator, and continuation stream.
+
+    The learner's configured control mode is retained. The opponent's policy
+    selects its own mode. Both teams must be nonempty; roster order is arbitrary.
+    """
+
+    def __init__(self, env: AeroJAX, opponent_policy: Policy, learner_team: int = 0):
+        _validate_teams(env)
         if learner_team not in (0, 1):
             raise ValueError("learner_team must be 0 or 1")
-        opponent_team = 1 - learner_team
-        if opponent_policy.team_id != opponent_team:
+        if opponent_policy.team_id != 1 - learner_team:
             raise ValueError("opponent_policy.team_id must be the non-learning team")
-        if _team_size(env, opponent_team) <= 0:
-            raise ValueError("The requested opponent team is empty.")
-        if _team_size(env, learner_team) <= 0:
-            raise ValueError("The requested learner team is empty.")
-
         self.env = env
         self.opponent_policy = opponent_policy
-        self.opponent_params = opponent_params
         self.learner_team = learner_team
-        self.opponent_team = opponent_team
-        self.learner_indices = _team_indices(env, learner_team)
-        self.opponent_indices = _team_indices(env, opponent_team)
-
-        _set_team_control_mode(env, learner_team, AircraftControlMode.RAW)
-        _set_team_control_mode(env, opponent_team, opponent_policy.control_mode)
-
-        self.n_agents = _team_size(env, learner_team)
+        self.opponent_team = 1 - learner_team
+        self.learner_indices = env.team_indices(learner_team)
+        self.opponent_indices = env.team_indices(self.opponent_team)
+        _set_team_control_mode(env, self.opponent_team, opponent_policy.control_mode)
+        self.n_agents = len(self.learner_indices)
         self.n_agents_all_teams = env.n_agents
         self.action_dim = env.action_dim
         self.action_space = env.action_space
@@ -275,83 +242,91 @@ class OpponentEnv:
         self.max_episode_length = env.max_episode_length
 
     @property
-    def unwrapped(self) -> Any:
+    def unwrapped(self) -> AeroJAX:
         return self.env
 
-    def reset(self, key: jax.Array) -> tuple[jax.Array, OpponentState]:
-        env_key, opponent_key = jax.random.split(key)
-        observation, env_state = self.env.reset(env_key)
-        dones = jnp.zeros((self.env.n_agents,), dtype=jnp.bool_)
+    def _opponent_action(self, params, policy_state, observation, env_state, dones, step, key):
+        rows = self.opponent_indices
+        return _policy_action(
+            self.opponent_policy,
+            params,
+            policy_state,
+            observation[rows],
+            self.env.action_availability(env_state)[rows],
+            dones[rows],
+            step,
+            key,
+            env_state,
+        )
+
+    def reset(self, key: jax.Array, opponent_params: Any = ()) -> tuple[jax.Array, OpponentState]:
+        """Reset the simulator and initialize the opponent's recurrent state."""
+        key, reset_key, opponent_key = jax.random.split(key, 3)
+        observation, env_state = self.env.reset(reset_key)
         policy_state = self.opponent_policy.initial_state(
-            self.opponent_params,
-            observation[self.opponent_indices],
-            opponent_key,
+            opponent_params, observation[self.opponent_indices], opponent_key
         )
-        state = OpponentState(
-            env_state=env_state,
-            observation=observation,
-            opponent_policy_state=policy_state,
-            dones=dones,
-            step=jnp.int32(0),
-        )
+        dones = jnp.zeros(self.env.n_agents, dtype=bool)
+        step = jnp.int32(0)
+        state = OpponentState(env_state, observation, policy_state, dones, step, key)
         return observation[self.learner_indices], state
 
-    def action_availability(self, state: OpponentState) -> jax.Array:
-        return self.env.action_availability(state.env_state)[self.learner_indices]
-
     def step(
-        self, state: OpponentState, learner_action: jax.Array, key: jax.Array
+        self,
+        state: OpponentState,
+        learner_action: jax.Array,
+        key: jax.Array | None = None,
+        opponent_params: Any = (),
     ) -> tuple[jax.Array, OpponentState, jax.Array, jax.Array, jax.Array]:
-        opponent_key, env_key = jax.random.split(key)
-        availability = self.env.action_availability(state.env_state)
-        opponent_action, policy_state = self.opponent_policy.act(
-            self.opponent_params,
+        """Compute the opponent action with current parameters and advance both teams."""
+        if learner_action.shape != (self.n_agents, self.action_dim):
+            raise ValueError(f"Learner action must have shape {(self.n_agents, self.action_dim)}.")
+        key, env_key, opponent_key = jax.random.split(state.key if key is None else key, 3)
+        action, policy_state = self._opponent_action(
+            opponent_params,
             state.opponent_policy_state,
-            state.observation[self.opponent_indices],
-            availability[self.opponent_indices],
-            state.dones[self.opponent_indices],
+            state.observation,
+            state.env_state,
+            state.dones,
             state.step,
             opponent_key,
         )
+        joint = jnp.zeros((self.env.n_agents, self.action_dim), dtype=jnp.float32)
+        joint = joint.at[self.learner_indices].set(learner_action.astype(jnp.float32))
+        joint = joint.at[self.opponent_indices].set(action)
+        observation, env_state, reward, dones, done = self.env.step(state.env_state, joint, env_key)
+        step = state.step + 1
+        next_state = OpponentState(env_state, observation, policy_state, dones, step, key)
+        rows = self.learner_indices
+        return observation[rows], next_state, reward[rows], dones[rows], done
 
-        action = jnp.zeros((self.env.n_agents, self.env.action_dim), dtype=jnp.float32)
-        action = action.at[self.learner_indices].set(learner_action)
-        action = action.at[self.opponent_indices].set(opponent_action)
-        observation, env_state, reward, dones, episode_done = self.env.step(
-            state.env_state, action, env_key
-        )
-        next_state = OpponentState(
-            env_state=env_state,
-            observation=observation,
-            opponent_policy_state=policy_state,
-            dones=dones,
-            step=state.step + jnp.int32(1),
-        )
-        return (
-            observation[self.learner_indices],
-            next_state,
-            reward[self.learner_indices],
-            dones[self.learner_indices],
-            episode_done,
-        )
+    def action_availability(self, state: OpponentState) -> jax.Array:
+        return self.env.action_availability(state.env_state)[self.learner_indices]
 
     def learner_won(self, state: OpponentState) -> jax.Array:
         return self.env.team_won(state.env_state, self.learner_team)
 
 
-def make_heuristic_match(env: Any) -> PolicyMatch:
-    """Return the canonical AeroJAX heuristic-vs-heuristic match."""
+class ScriptedOpponent(OpponentEnv):
+    """Construct an opponent environment using a built-in tactical controller."""
+
+    def __init__(self, env: AeroJAX, learner_team: int = 0, *, privileged: bool = False):
+        super().__init__(
+            env, make_heuristic_policy(env, 1 - learner_team, privileged=privileged), learner_team
+        )
+
+
+def with_heuristic_opponent(
+    env: AeroJAX, learner_team: int = 0, *, privileged: bool = False
+) -> ScriptedOpponent:
+    """Expose one learner team against an observation-based or privileged opponent."""
+    return ScriptedOpponent(env, learner_team, privileged=privileged)
+
+
+def make_heuristic_match(env: AeroJAX, *, privileged: bool = False) -> PolicyMatch:
+    """Construct a two-team match using the built-in tactical controllers."""
     return PolicyMatch(
         env,
-        make_heuristic_policy(env, team_id=0),
-        make_heuristic_policy(env, team_id=1),
-    )
-
-
-def with_heuristic_opponent(env: Any, learner_team: int = 0) -> OpponentEnv:
-    """Expose one team while AeroJAX controls the other with its reference heuristic."""
-    return OpponentEnv(
-        env,
-        make_heuristic_policy(env, team_id=1 - learner_team),
-        learner_team=learner_team,
+        make_heuristic_policy(env, 0, privileged=privileged),
+        make_heuristic_policy(env, 1, privileged=privileged),
     )

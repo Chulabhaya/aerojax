@@ -1,18 +1,15 @@
-"""JAX-native policies bundled with AeroJAX."""
+"""Team-policy interfaces and scripted flight controllers."""
 
-from aerojax.policies.base import AircraftControlMode, TeamPolicy
-from aerojax.policies.heuristic import (
-    BVRHeuristicPolicy,
-    CTFHeuristicPolicy,
-    WVRHeuristicPolicy,
-    make_heuristic_policy,
-)
+from .base import AircraftControlMode, PrivilegedTeamPolicy, TeamPolicy
+from .heuristic import HeuristicPolicy
+from .team import HeuristicTeamPolicy, PrivilegedHeuristicTeamPolicy, make_heuristic_policy
 
 __all__ = [
     "AircraftControlMode",
-    "BVRHeuristicPolicy",
-    "CTFHeuristicPolicy",
+    "HeuristicPolicy",
+    "HeuristicTeamPolicy",
+    "PrivilegedHeuristicTeamPolicy",
+    "PrivilegedTeamPolicy",
     "TeamPolicy",
-    "WVRHeuristicPolicy",
     "make_heuristic_policy",
 ]

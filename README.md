@@ -1,176 +1,213 @@
 # AeroJAX
 
-AeroJAX provides four JAX environments for multi-agent reinforcement learning in simplified 3D flight. It is derived from [Gigastep](https://github.com/mlech26l/gigastep). Simulation state has fixed shapes for `jit`, `vmap` and `lax.scan`.
+AeroJAX is a multi-agent aerial combat environment built in JAX. It combines
+three-dimensional flight dynamics, partially observed team combat, stochastic
+sensing and communication, and scripted opponents. Simulation and policies
+support `jax.jit` and `jax.vmap` for parallel training and evaluation.
 
-| Task | Class | Default objective |
-| --- | --- | --- |
-| Within visual range (WVR) | `AeroJAXWVR` | Eliminate opponents using sustained lock-on damage. |
-| Beyond visual range (BVR) | `AeroJAXBVR` | Eliminate opponents using radar tracks and missiles. |
-| BVR capture-the-flag (CTF) | `AeroJAXBVRCaptureFlag` | Team 0 captures; team 1 prevents capture. |
-| Waypoint | `AeroJAXWaypoint` | Every team-0 aircraft visits each checkpoint. |
+## Install
 
-## Install and run
+Python 3.14 is recommended. From a checkout of this repository:
 
-Python 3.12+ and JAX 0.11.1+ are required. JAX is the only runtime dependency; stable `lax.top_k` selection requires this minimum version.
-
-```bash
-pip install -e ".[dev]"
-pytest
-ruff check .
-ruff format --check .
+```sh
+python -m pip install -e .
 ```
 
-Each environment accepts actions for **all aircraft** and returns observations, state, per-aircraft rewards, death flags and an episode-end flag:
+JAX is the only runtime dependency. Install a suitable JAX accelerator wheel
+separately for GPU or TPU execution. AeroJAX runs independently of any training
+framework.
+
+## Run a dogfight
 
 ```python
 import jax
 import jax.numpy as jnp
-from aerojax import make_scenario
+from aerojax import make_dogfight, with_heuristic_opponent
 
-env = make_scenario("wvr_8_vs_8")
-reset_key, step_key = jax.random.split(jax.random.key(0))
-obs, state = jax.jit(env.reset)(reset_key)
-actions = jnp.zeros((env.n_agents, env.action_dim))
-obs, state, reward, dead, done = jax.jit(env.step)(state, actions, step_key)
+env = with_heuristic_opponent(make_dogfight(team_size=8))
+reset, step = jax.jit(env.reset), jax.jit(env.step)
+observation, state = reset(jax.random.PRNGKey(0))
+action = jnp.zeros((env.n_agents, env.action_dim), dtype=jnp.float32)
+observation, state, reward, agent_done, episode_done = step(state, action)
 ```
 
-Use `env.v_reset(keys)` and `env.v_step(states, actions, keys)` for batches of independent environments. `env.reset_done_episodes(obs, states, done, key)` replaces completed batch entries. Reset an episode after `done`; death flags alone do not describe team wins. Use `env.team_won(state, team_id)` for the task outcome.
+Team 0 is controlled by the learner; team 1 uses the observation-based scripted
+policy. `make_dogfight` builds equal teams on an empty map, with eight aircraft per
+team by default. It accepts any positive integer team size and constructor keyword
+overrides, for example `make_dogfight(4, max_episode_length=1000)`.
 
-## Flight and geometry
+The default dogfight horizon is 5,000 steps, with a 0.1-second simulation step.
+Learner actions are `[aileron, elevator, throttle]` in `[-1, 1]`. Each aircraft
+receives a vector observation. A complete episode example is available:
 
-Positions and ranges are kilometres, velocities are metres/second, angles are radians, and each step advances **0.1 seconds**. World +z points up. Heading increases from +x toward +y; positive pitch raises the nose, and positive roll banks right. Body axes are forward, left and up.
+```sh
+python examples/rollout.py --team-size 2 --seed 0
+```
 
-Two separate arcade flight models share the same state:
+Configure each environment before compiling bound methods. Batch independent
+episodes with `jax.jit(jax.vmap(env.reset))` and `jax.jit(jax.vmap(env.step))`,
+using batched keys, states, and actions.
 
-| Action slot | Learned model (default) | Heuristic model |
-| --- | --- | --- |
-| 0 | Aileron: bank-rate command. | Heading setpoint: action × π. |
-| 1 | Elevator: angle-of-attack-rate command. | Speed setpoint: −1 → 150 m/s, +1 → 480 m/s. |
-| 2 | Throttle: −1 → zero thrust, +1 → maximum thrust. | Altitude setpoint: −1 → ground, +1 → ceiling. |
+## Environment and policies
 
-Flight actions are clipped to `[-1, 1]`. Angle of attack here means pitch minus flight-path angle (the velocity's elevation); sideslip is separate. Learned velocity follows the nose with a lag while gravity and drag change its direction and speed. Neutral controls do not automatically hold level flight. The heuristic autopilot directly steers toward setpoints; its inferred bank/load factor describes the trajectory rather than enforcing aerodynamic limits.
+The API separates three responsibilities:
 
-Select models with `env.set_heuristic_model_team0(True)` / `team1(True)` **before compiling external wrappers**. The setters refresh built-in compiled steps; an external `jax.jit(env.step)` must be rebuilt after model changes.
-
-Aircraft collisions use endpoint XY separation and an altitude tolerance. Boundaries and obstacle columns can destroy aircraft; columns span the full altitude range. Sensors do not model obstacle occlusion.
-
-## Sensors and objectives
-
-**WVR:** a visual cone detects hostiles; very close aircraft are detectable outside the cone. Optional stochastic sensing makes detection less likely near the range limit. A narrower weapon cone accumulates lock time. Per-target damage per step is `damage_per_second × 0.1 × clip(lock_time − min_tracking_time, 0, max_tracking_time − min_tracking_time)`. Breaking lock resets its timer; health regenerates at `healing_per_second`. Only a bounded number of simultaneous locks is retained.
-
-**BVR:** radar evidence grows track quality; lost evidence decays it. Only fresh tracks meeting `min_launch_track_quality` enter observations and the fused radar/datalink picture. BVR radar range is independent of WVR visual-range multipliers. Teammates in datalink range share their fresh tracks.
-
-BVR/CTF append two categorical actions to the flight controls: **target** is rank 0–3 among cached nearest hostile contacts; **fire** is 0 or 1. Categories are encoded as floats in the action array and decoded by rounding/clipping. Reduced contact capacities can leave some ranks unavailable. `env.action_spec` describes these blocks; `env.action_space.sample(key)` samples continuous commands and integer categories.
-
-`env.action_availability(state)` returns a per-slot mask. The target slot is available if any rank is launchable; fire also requires ammunition and an expired cooldown. The chosen rank is checked at launch. The environment does not assign targets across teammates.
-
-Missiles inherit shooter velocity plus a nose-direction boost. Flight includes motor burn, altitude-dependent drag, gravity, capped proportional navigation and a swept proximity fuse. The seeker measures its assigned target inside a 60° cone half-angle around missile velocity. Outside it, the missile flies unguided and can reacquire the same target for 1 s; longer continuous loss permanently disables guidance. Configure these with `missile_seeker_half_angle` (radians) and `missile_seeker_loss_time` (seconds). This is a point-mass approximation without radar filtering or countermeasures. Each aircraft has four shots and a 2.5 s launch cooldown by default.
-
-WVR/BVR award an elimination win only if the winner retains a survivor. Timeout, simultaneous elimination and BVR missile exhaustion with survivors on both teams are draws. BVR waits until no missile remains in flight before ending for exhaustion.
-
-**CTF:** the flag's x position mirrors with the defenders' spawn x; built-in scenarios use left/right spawn layouts. Custom layouts can set the flag's position and rectangular XY bounds. By default, half the initial attackers (rounded up, at least two for multi-aircraft teams, capped at eight) must remain in the zone together for one second. Falling below quorum resets progress. Defenders win when too few attackers remain to capture, or when time expires. Capture on the final step wins for attackers.
-
-**Waypoint:** all aircraft must be team 0. A checkpoint is a square wholly inside the map and outside obstacle columns. Each aircraft checks in once; visits may happen at different times. Completion rewards the team and samples a new square. Any aircraft loss ends the episode.
-
-## Observations and locality
-
-Observations are `(n_agents, obs_dim)` flat vectors. They begin with ego followed by bounded contacts. Each aircraft row contains:
-
-| Fields | Encoding |
+| Component | Responsibility |
 | --- | --- |
-| Seen, same team | Boolean flags as floats. Missing contact rows are zero. |
-| x, y, z | Ego: absolute world position. Contacts: displacement along body forward/left/up axes. Divide by the corresponding map limits. |
-| Heading | Ego: world heading / π. Contacts: wrapped heading difference / π. |
-| Speed | Ego: `(speed − v_min) / (v_max − v_min)`. Contacts: speed difference / the same range. |
-| Health, type | Fraction of that aircraft's maximum health; one-hot type ID. |
+| `AeroJAX` | Joint aircraft dynamics, sensing, combat, rewards, and observations |
+| `TeamPolicy` | Team actions and recurrent policy state, given explicit parameters |
+| `OpponentEnv` / `PolicyMatch` | Team routing, policy invocation, and match execution |
 
-Four ego-attitude values follow: angle of attack, flight-path angle, pitch and roll, each normalized to its configured range. Task tails are:
-
-| Task | Additional features, in order |
-| --- | --- |
-| BVR/CTF | Six ego cues: ammunition fraction, launchable target, normalized direct-track count, observed inbound missile, nearest inbound range / radar range (1 if absent), speed/altitude energy proxy. |
-| BVR/CTF | Up to four inbound rows: present, world-relative x/y/z, relative vx/vy, closing speed. Position uses map limits; velocity uses missile maximum speed. |
-| CTF | Attacker/defender flags, body-relative flag x/y/z, normalized XY distance, inside flag, flag width / map width, time remaining, capture progress. |
-| Waypoint | World-relative checkpoint bounds `[xmin, ymin, xmax, ymax]` divided by XY limits, enabled, own check-in flag. |
-| Obstacle maps | Flattened world-coordinate box bounds divided by XY limits, appended last. |
-
-Inbound missile warnings expose missiles assigned to that aircraft; they do not simulate a warning receiver. Observations are normalized, but relative values can exceed `[-1, 1]`. Inspect `env.observation_space.shape` for the exact width. BVR resets with empty radar files; tracks build during subsequent steps.
-
-Defaults expose eight other aircraft plus ego, prefer four hostiles/four friends and backfill unused slots. `local_aircraft_capacity` controls visible contacts; `local_track_capacity` controls WVR lock memory. BVR separately uses `max_radar_tracks`, `max_fused_contacts` and `max_inbound_missiles_in_obs`. WVR shares contacts from retained nearby friends; BVR fusion scans every in-range teammate before truncating the result.
-
-All physical targets are scanned in `interaction_tile_size=32` blocks. Tiling bounds temporary memory to roughly `O(N × tile_size × contact_capacity)` and retained state to `O(N × capacity)`; all-pairs discovery/collision work remains quadratic. Information capacities change what policies see. Tile size changes memory/performance, preserving simulation semantics apart from floating-point reduction roundoff.
-
-## Rewards
-
-Each team's full initial roster receives the same reward until the episode ends, including dead aircraft. Death disables physical participation; it does not end the team return. With `divide_reward_by_team_size=True`, attrition is the difference between fractions of each initial roster lost, including asymmetric teams.
-
-Defaults are sparse: WVR/BVR use attrition coefficient 2 and terminal rewards ±5; CTF uses attrition coefficient 1 and objective rewards ±10; Waypoint uses +10 per team checkpoint and −5 for any aircraft loss. Dense shaping and optional safety/missile costs default to zero. These magnitudes do not grow with population size.
-
-Combat idle biases and optional collision/disabled-aircraft/missile costs use the same team normalization. WVR alone provides detection/damage shaping. `set_aux_reward_factor` scales combat auxiliary rewards while leaving terminal rewards unchanged. `debug_reward=True` stores scaled `reward_*` contributions in aircraft state; their sum equals the returned reward.
-
-## Reference policies and custom scenarios
-
-Reference policies use their team's observations and action masks. WVR brackets and pursues, remembers observed target motion for 4 s through sensor loss, and matches speed nearby. BVR maintains radar tracks, saves ammunition for close shots within the missile seeker's cone, and retreats from close threats. CTF attackers approach in separate capture lanes; defenders prioritize flag incursions and retain a reserve. Policies include teammate separation and boundary avoidance.
-
-Expose one learner team with the reference opponent controlled internally:
+`AeroJAX` accepts joint actions for every aircraft and an explicit random key:
 
 ```python
-from aerojax import with_heuristic_opponent
-
-env = with_heuristic_opponent(make_scenario("bvr_8_vs_8"), learner_team=0)
-obs, state = env.reset(reset_key)
-learner_actions = jnp.zeros((env.n_agents, env.action_dim))
-mask = env.action_availability(state)
-obs, state, reward, dead, done = env.step(state, learner_actions, step_key)
+raw_env = make_dogfight(4)
+observation, raw_state = raw_env.reset(jax.random.PRNGKey(0))
+observation, raw_state, reward, agent_done, episode_done = raw_env.step(
+    raw_state, jnp.zeros((raw_env.n_agents, raw_env.action_dim)), jax.random.PRNGKey(1)
+)
 ```
 
-`OpponentEnv` retains all-agent observations in `state.observation` for centralized critics. `PolicyMatch` accepts two `TeamPolicy` implementations; parameters and recurrent state are explicit runtime PyTrees. A standalone reference match uses:
+Raw state is an `(aircraft_dictionary, map_dictionary)` PyTree.
+`ScenarioBuilder` supports heterogeneous aircraft, unequal teams, and map settings.
+The raw constructor's default horizon is 1,000 steps; `make_dogfight` selects 5,000.
+
+`action_spec` describes named action blocks; `action_spec.slots("flight")` selects
+all three continuous controls. `action_space` provides bounds and seeded samples.
+`team_indices(team_id)` gives roster indices, and `action_availability(raw_state)`
+returns per-aircraft control availability. `team_won(raw_state, team_id)` compares
+survivor counts; evaluate it at episode completion.
+
+## Opponent environments
+
+`with_heuristic_opponent` constructs an `OpponentEnv` with a built-in controller.
+The composition is also explicit:
 
 ```python
-from aerojax import make_heuristic_match
+from aerojax import OpponentEnv, make_heuristic_policy
 
-match = make_heuristic_match(make_scenario("bvr_8_vs_8"))
-final_state = jax.jit(match.run)(reset_key)
-# For batches: jax.jit(jax.vmap(match.run))(keys).
-# match.rollout(key) also returns the full time-by-aircraft trajectory.
+raw_env = make_dogfight(4)
+opponent = make_heuristic_policy(raw_env, team_id=1)
+env = OpponentEnv(raw_env, opponent, learner_team=0)
+observation, state = jax.jit(env.reset)(jax.random.PRNGKey(2))
+observation, state, reward, agent_done, episode_done = jax.jit(env.step)(
+    state, jnp.zeros((env.n_agents, env.action_dim))
+)
 ```
 
-Built-in names follow `wvr_N_vs_N`, `bvr_N_vs_N`, `bvr_ctf_N_vs_N` and `waypoint_N_agent`; use `list_scenarios()` for the registry.
+Either team can be the learner, including unequal or interleaved rosters. The
+opponent policy selects its team's flight model; the learner uses its configured
+model. `OpponentState` contains `env_state`, full `observation`,
+`opponent_policy_state`, per-aircraft `dones`, `step`, and the continuation `key`.
 
-| N per team (Waypoint: total) | WVR/Waypoint arena (km) | BVR/CTF arena (km) | Horizon (steps) |
-| --- | --- | --- | --- |
-| 4 | — | 100 | 10,000 |
-| 8 | 30 | 100 | 10,000 |
-| 16 | 40 | 120 | 12,000 |
-| 32 | 50 | 165 | 15,000 |
-| 64 | 70 | 230 | 18,000 |
-| 128 | 100 | 330 | 20,000 |
+Reset initializes policy state. Each step computes an opponent action from the
+current observation and the supplied `opponent_params`, then advances both teams
+together. Recurrent policy state advances once per transition. Learned opponents
+receive parameter PyTrees through `reset(key, opponent_params)` and
+`step(state, action, opponent_params=opponent_params)`; step parameters apply to
+that transition. For self-play or league evaluation, a fixed opponent snapshot
+throughout each episode keeps recurrent state consistent with its weights.
 
-All built-ins use a 15 km aircraft ceiling; missiles may reach 25 km. Constructor keywords override defaults:
+`step(state, action)` continues `state.key`; `step(state, action, key)` replaces
+that stream with an explicit key. Each step splits its key for the opponent,
+simulator, and continuation stream.
+
+## Team policies and matches
+
+A `TeamPolicy` provides static `team_id` and `control_mode` attributes and two
+functional methods:
+
+- `initial_state(params, observation, key)` returns the episode's policy state.
+- `act(params, policy_state, observation, action_mask, done, step, key)` returns
+  `(action, next_policy_state)`.
+
+Parameters and recurrent state are JAX PyTrees. They stay explicit at runtime,
+so parameter sharing and different opponent snapshots use the same compiled
+policy code. The observation interface supplies no privileged simulator state.
+`PrivilegedTeamPolicy` instead implements `act_with_state`, which receives the
+same arguments followed by the full raw state.
+
+A minimal learned-policy interface can be implemented without a training framework:
 
 ```python
-from aerojax import ScenarioBuilder
+from aerojax import AircraftControlMode, PolicyMatch
 
-builder = ScenarioBuilder()
-builder.set_environment("bvr")
-builder.add_type(team=0, agent_type="default")
-builder.add_type(team=1, agent_type="faster")
-builder.set_map("empty", map_size=(100, 100))
-env = builder.make(max_episode_length=800)
+
+class LinearPolicy:
+    control_mode = AircraftControlMode.RAW
+
+    def __init__(self, team_id):
+        self.team_id = team_id
+
+    def initial_state(self, params, observation, key):
+        return ()
+
+    def act(self, params, policy_state, observation, action_mask, done, step, key):
+        action = jnp.tanh(observation @ params["weights"] + params["bias"])
+        return action, policy_state
+
+
+raw_env = make_dogfight(2, max_episode_length=20)
+match = PolicyMatch(raw_env, LinearPolicy(0), LinearPolicy(1))
+params0 = {
+    "weights": jnp.zeros((raw_env.observation_space.shape[0], raw_env.action_dim)),
+    "bias": jnp.array([0.1, -0.1, 0.2]),
+}
+params1 = {**params0, "bias": -params0["bias"]}
+state = jax.jit(match.reset)(jax.random.PRNGKey(3), params0, params1)
+state, transition = jax.jit(match.step)(state, jax.random.PRNGKey(4), params0, params1)
+final_state = jax.jit(match.run)(jax.random.PRNGKey(5), params0, params1)
 ```
 
-Map choices include `empty`, `all`, `two_rooms1`, `four_rooms`, `center_block` and named mirrored variants from `aerojax.builtin_maps.BUILTIN_MAP_NAMES`. `empty` samples both spawn orientations.
+`PolicyMatch` accepts two policies and explicit keys and parameters. `run` returns
+the terminal state without allocating a trajectory. `rollout` returns the final
+state and a fixed-horizon `MatchTransition` trajectory; it requires a finite
+horizon. After termination, padding retains terminal observations and death flags
+and emits zero actions and rewards without advancing policies or the simulator.
+Both methods support JIT and batching.
 
-## Illustrative rollouts
+## Scripted controllers
 
-These GIFs show scripted behavior, not benchmark scores. Waypoint uses a visualization-only controller.
+`make_heuristic_policy(env, team_id)` creates an observation-based pursuit/flanking
+controller with boundary avoidance. Pass `privileged=True` for a controller that
+uses full enemy state. Both command normalized `[heading, speed, altitude]`
+setpoints and select the receiving team's setpoint flight model when composed.
+`make_heuristic_match(env)` constructs a two-controller `PolicyMatch`.
 
-| WVR | BVR |
+For direct tactical calls, `HeuristicPolicy(env)` exposes
+`observation_action(observation, step)` and
+`privileged_action(observation, step, own_aircraft, enemy_aircraft)`. The privileged
+controller receives team-sliced aircraft dictionaries. Both controllers are
+deterministic. Enable the receiving team's heuristic flight model before applying
+their setpoint commands to the raw environment.
+
+## Episode and reward semantics
+
+| Property | Behavior |
 | --- | --- |
-| ![WVR](docs/gifs/wvr_demo.gif) | ![BVR](docs/gifs/bvr_demo.gif) |
+| Rewards | Kill and win terms, divided by total aircraft count when normalization is enabled; aircraft dead before the transition receive zero |
+| Per-aircraft done | Aircraft death, separately from episode completion |
+| Episode completion | Team elimination, mutual destruction, or horizon |
+| Win | Strictly more surviving aircraft than the opposing team at episode completion |
+| Draw | Equal survivor counts, including mutual destruction, are non-wins |
+| Action availability | All three controls remain available, including for disabled aircraft |
 
-| CTF | Waypoint |
-| --- | --- |
-| ![CTF](docs/gifs/bvr_ctf_demo.gif) | ![Waypoint](docs/gifs/waypoint_demo.gif) |
+Training adapters should use `1 - agent_done` for per-aircraft discounts, including
+surviving aircraft at the horizon. For a central critic, `OpponentEnv` retains all
+aircraft observations in `state.observation`.
 
-Regenerate with `pip install -e ".[docs]"` and `python generate_readme_gifs.py`.
+## Development
+
+```sh
+python -m pip install -e '.[dev]'
+python -m ruff check .
+python -m ruff format --check .
+python -m pytest -q
+```
+
+Tests cover deterministic episodes, rewards and termination, native policy
+composition, recurrent state, runtime parameters, team routing, action metadata,
+JIT, batching, and runtime dependency isolation. CI runs Ruff, formatting checks,
+and the complete test suite on Python 3.14.
+
+Based on [Gigastep](https://github.com/mlech26l/gigastep). See [LICENSE](LICENSE).

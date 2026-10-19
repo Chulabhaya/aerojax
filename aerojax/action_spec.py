@@ -81,7 +81,7 @@ class ActionSpec:
             start += block.size
         return slices
 
-    @cached_property
+    @property
     def is_categorical_slot(self) -> jax.Array:
         """Boolean mask over slots marking categorical entries."""
         flags: list[bool] = []
@@ -89,7 +89,7 @@ class ActionSpec:
             flags.extend([block.is_categorical] * block.size)
         return jnp.asarray(flags, dtype=jnp.bool_)
 
-    @cached_property
+    @property
     def low(self) -> jax.Array:
         """Per-slot lower bound: ``-1`` for commands, ``0`` for category indices."""
         bounds = []
@@ -97,7 +97,7 @@ class ActionSpec:
             bounds.extend([0.0 if block.is_categorical else -1.0] * block.size)
         return jnp.asarray(bounds, dtype=jnp.float32)
 
-    @cached_property
+    @property
     def high(self) -> jax.Array:
         """Per-slot upper bound: ``1`` for commands, ``num_categories - 1`` otherwise."""
         bounds = []

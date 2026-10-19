@@ -1,132 +1,97 @@
-"""Scenario registry and ScenarioBuilder tests."""
-
-from __future__ import annotations
+"""Scenario composition, constructor precedence, and map coordinates."""
 
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
-from aerojax import (
-    AeroJAXBVR,
-    AeroJAXBVRCaptureFlag,
-    AeroJAXWaypoint,
-    AeroJAXWVR,
-    ScenarioBuilder,
-    list_scenarios,
-    make_scenario,
-)
-from aerojax.builtin_maps import BUILTIN_MAP_NAMES
-
-EXPECTED_SCENARIOS = [
-    *[f"wvr_{size}_vs_{size}" for size in (8, 16, 32, 64, 128)],
-    *[f"bvr_{size}_vs_{size}" for size in (4, 8, 16, 32, 64, 128)],
-    *[f"bvr_ctf_{size}_vs_{size}" for size in (4, 8, 16, 32, 64, 128)],
-    *[f"waypoint_{size}_agent" for size in (8, 16, 32, 64, 128)],
-]
+from aerojax import ScenarioBuilder
+from aerojax.builtin_maps import flip_start_pos, get_builtin_maps
 
 
-def test_builtin_scenario_registry_is_explicit_and_unique():
-    scenarios = list_scenarios()
-    assert scenarios == EXPECTED_SCENARIOS
-    assert len(scenarios) == len(set(scenarios))
-
-
-def test_scenario_builder_remaps_arbitrary_type_ids_to_dense_one_hot_indices():
+def test_heterogeneous_aircraft_retain_order_and_dense_type_encoding():
     builder = ScenarioBuilder()
-    builder.add(team=0, type=7)
-    builder.add(team=0, type=42)
-    builder.add(team=1, type=7)
-    env = builder.make(use_stochastic_obs=False, use_stochastic_comm=False)
-
-    assert env._num_agent_types == 2
-    assert jnp.array_equal(env._per_agent_type, jnp.array([0, 1, 0], dtype=jnp.int32))
-
-
-def test_scenario_builder_can_select_waypoint_environment():
-    builder = ScenarioBuilder()
-    builder.set_environment("waypoint")
-    builder.add_type(0, "default")
+    builder.add_type(0, "more_health")
+    builder.add_type(0, "more_range")
+    builder.add_type(1, "faster")
+    builder.add_type(1, "more_health")
     env = builder.make()
 
-    assert isinstance(env, AeroJAXWaypoint)
-    assert env.n_agents == 1
+    np.testing.assert_array_equal(env.teams, [0, 0, 1, 1])
+    np.testing.assert_array_equal(env._per_agent_type, [2, 0, 1, 2])
+    np.testing.assert_array_equal(env._per_agent_max_health, [3, 0.5, 1, 3])
+    np.testing.assert_array_equal(env._per_agent_range, [1, 2, 1, 1])
+    np.testing.assert_array_equal(env._per_agent_thrust, [1, 1, 2, 1])
+    assert env._num_agent_types == 3
+    assert env._per_agent_max_health.dtype == jnp.float32
+    assert env._per_agent_thrust.dtype == jnp.int32
 
 
-def test_builtin_reward_defaults_are_sparse_and_event_driven():
-    """Canonical tasks avoid dense per-step shaping by default."""
-    wvr = make_scenario("wvr_8_vs_8")
-    bvr = make_scenario("bvr_8_vs_8")
-    ctf = make_scenario("bvr_ctf_8_vs_8")
-    waypoint = make_scenario("waypoint_8_agent")
-
-    for env in (wvr, bvr, ctf):
-        assert env.reward_detection == 0
-        assert env.reward_damage == 0
-        assert env.reward_idle == 0
-    assert bvr.reward_missile_fire == 0
-    assert bvr.reward_missile_miss == 0
-    assert ctf.reward_missile_fire == 0
-    assert ctf.reward_missile_miss == 0
-    assert waypoint.reward_step == 0
-
-
-def test_builtin_scenario_arena_and_horizon_ladders_are_canonical():
-    """Freeze the audited arena/horizon ladder for every built-in task family."""
-    wvr_waypoint = {
-        8: (30, 10_000),
-        16: (40, 12_000),
-        32: (50, 15_000),
-        64: (70, 18_000),
-        128: (100, 20_000),
-    }
-    bvr = {
-        4: (100, 10_000),
-        8: (100, 10_000),
-        16: (120, 12_000),
-        32: (165, 15_000),
-        64: (230, 18_000),
-        128: (330, 20_000),
-    }
-
-    families = (
-        ("wvr", AeroJAXWVR, wvr_waypoint),
-        ("waypoint", AeroJAXWaypoint, wvr_waypoint),
-        ("bvr", AeroJAXBVR, bvr),
-        ("bvr_ctf", AeroJAXBVRCaptureFlag, bvr),
+def test_constructor_override_precedence_and_builder_reuse():
+    builder = ScenarioBuilder.from_config(
+        {
+            "team_0": {"default": 2},
+            "team_1": {"hider": 1},
+            "map": "four_rooms",
+            "map_size": (30, 40),
+            "kwargs": {"maps": "empty", "limit_x": 25, "max_episode_length": 100},
+        }
     )
-    for family, env_cls, specs in families:
-        for size, (arena, horizon) in specs.items():
-            single_team = family == "waypoint"
-            name = f"waypoint_{size}_agent" if single_team else f"{family}_{size}_vs_{size}"
-            env = make_scenario(name)
-            assert isinstance(env, env_cls)
-            assert tuple(env.limits[:2]) == (arena, arena)
-            assert env.max_episode_length == horizon
-            assert env.n_agents == (size if single_team else 2 * size)
-            assert env.divide_reward_by_team_size
-            assert env.local_aircraft_capacity == 8
-            assert env.max_agent_in_vec_obs == min(env.n_agents, 9)
-            if family == "bvr_ctf":
-                assert 1 <= env.capture_quorum <= env.capture_quorum_max == 8
-            if single_team:
-                assert (env.reward_hit_waypoint, env.reward_team_failure, env.reward_step) == (
-                    10,
-                    5,
-                    0,
-                )
+    generated = builder.get_kwargs()
+    assert generated["maps"] == "four_rooms"
+    assert generated["limit_x"] == 30
+
+    env = builder.make(max_episode_length=50, limit_y=35)
+    assert env.limits == (25, 35, 15)
+    assert env._maps_names == "empty"
+    assert env.max_episode_length == 50
+    np.testing.assert_array_equal(env.teams, [0, 0, 1])
+    np.testing.assert_array_equal(env._per_agent_damage_range, [1, 1, 0])
+    np.testing.assert_array_equal(env._per_agent_idle_reward, [0, 0, 1])
+
+    repeated = builder.make()
+    assert repeated.limits == (25, 40, 15)
+    assert repeated.max_episode_length == 100
 
 
-def test_builder_accepts_all_registered_maps_and_rejects_invalid_rosters():
+def test_unknown_aircraft_preset_is_rejected_without_adding_an_aircraft():
     builder = ScenarioBuilder()
-    builder.add_type(0, "default")
-    builder.add_type(1, "default")
-    for name in BUILTIN_MAP_NAMES:
-        builder.set_map(name)
-        assert builder.make()._maps_names == name
-    with pytest.raises(ValueError, match="Unknown map"):
-        builder.set_map("missing")
-    for team, type_id in ((0.5, 1), (0, 1.5)):
-        with pytest.raises(ValueError):
-            builder.add(team=team, type=type_id)
-    for count in (-1, 1.5):
-        with pytest.raises(ValueError, match="team counts"):
-            ScenarioBuilder.from_config({"team_0": {"default": count}})
+    with pytest.raises(ValueError, match="Unknown agent type"):
+        builder.add_type(0, "unknown")
+    assert builder.get_kwargs()["n_agents"] == 0
+
+
+def test_map_scaling_changes_xy_without_scaling_altitude_or_heading():
+    reference = get_builtin_maps("all", (10, 10, 15))
+    resized = get_builtin_maps("all", (20, 30, 25))
+    scale = jnp.array([2, 3, 2, 3])
+    for name in ("boxes", "start_pos_team_a", "start_pos_team_b"):
+        np.testing.assert_allclose(resized[name], reference[name] * scale, rtol=1e-6)
+    for name in (
+        "start_height_team_a",
+        "start_height_team_b",
+        "start_heading_a",
+        "start_heading_b",
+    ):
+        np.testing.assert_array_equal(resized[name], reference[name])
+    assert resized["boxes"].shape == (8, 4, 4)
+
+
+def test_flipped_spawn_swaps_xy_and_heading_without_mutating_the_input():
+    source = {
+        "start_pos_team_a": jnp.array([1, 2, 3, 4]),
+        "start_pos_team_b": jnp.array([5, 6, 7, 8]),
+        "start_heading_team_a": jnp.array([0, 1]),
+        "start_heading_team_b": jnp.array([2, 3]),
+        "start_height_team_a": jnp.array([7, 8]),
+        "start_height_team_b": jnp.array([9, 10]),
+    }
+    flipped = flip_start_pos(source)
+    assert flipped is not source
+    np.testing.assert_array_equal(source["start_pos_team_a"], [1, 2, 3, 4])
+    for field in ("start_pos", "start_heading"):
+        np.testing.assert_array_equal(flipped[f"{field}_team_a"], source[f"{field}_team_b"])
+        np.testing.assert_array_equal(flipped[f"{field}_team_b"], source[f"{field}_team_a"])
+    for team in ("a", "b"):
+        np.testing.assert_array_equal(
+            flipped[f"start_height_team_{team}"], source[f"start_height_team_{team}"]
+        )

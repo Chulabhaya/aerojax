@@ -1,39 +1,49 @@
-"""JAX aerial MARL tasks: visual combat, missile combat, capture-the-flag and waypoints."""
+"""JAX environments and scripted policies for multi-agent aerial combat."""
 
 from .action_spec import ActionBlock, ActionSpec
-from .bvr_ctf_env import AeroJAXBVRCaptureFlag
-from .bvr_env import AeroJAXBVR
-from .match import OpponentEnv, PolicyMatch, make_heuristic_match, with_heuristic_opponent
+from .aerojax_env import AeroJAX
+from .match import (
+    MatchState,
+    MatchTransition,
+    OpponentEnv,
+    OpponentState,
+    PolicyMatch,
+    ScriptedOpponent,
+    make_heuristic_match,
+    with_heuristic_opponent,
+)
 from .policies import (
     AircraftControlMode,
-    BVRHeuristicPolicy,
-    CTFHeuristicPolicy,
+    HeuristicPolicy,
+    HeuristicTeamPolicy,
+    PrivilegedHeuristicTeamPolicy,
+    PrivilegedTeamPolicy,
     TeamPolicy,
-    WVRHeuristicPolicy,
     make_heuristic_policy,
 )
-from .scenarios import ScenarioBuilder, list_scenarios, make_scenario
-from .waypoint_env import AeroJAXWaypoint
-from .wvr_env import AeroJAXWVR
+from .scenarios import ScenarioBuilder, list_scenarios, make_dogfight, make_scenario
 
 __all__ = [
     "ActionBlock",
     "ActionSpec",
-    "AeroJAXBVR",
-    "AeroJAXBVRCaptureFlag",
-    "AeroJAXWVR",
-    "AeroJAXWaypoint",
     "AircraftControlMode",
-    "BVRHeuristicPolicy",
-    "CTFHeuristicPolicy",
+    "AeroJAX",
+    "MatchState",
+    "MatchTransition",
     "OpponentEnv",
+    "OpponentState",
     "PolicyMatch",
+    "HeuristicPolicy",
+    "HeuristicTeamPolicy",
+    "PrivilegedHeuristicTeamPolicy",
+    "PrivilegedTeamPolicy",
     "ScenarioBuilder",
+    "ScriptedOpponent",
     "TeamPolicy",
-    "WVRHeuristicPolicy",
     "list_scenarios",
+    "make_scenario",
+    "make_dogfight",
     "make_heuristic_match",
     "make_heuristic_policy",
-    "make_scenario",
     "with_heuristic_opponent",
 ]
