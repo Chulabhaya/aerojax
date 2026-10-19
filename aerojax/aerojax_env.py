@@ -24,7 +24,7 @@ class AeroJAX:
         n_agents: Total aircraft count across both teams.
         action_space: Bounds for a single aircraft's three controls.
         observation_space: Shape and dtype of a single aircraft's observation.
-        limits: Arena dimensions ``(x, y, z)`` in kilometres.
+        limits: Arena dimensions ``(x, y, z)`` in kilometers.
     """
 
     def __init__(
@@ -79,7 +79,7 @@ class AeroJAX:
     ) -> None:
         """Configure dynamics, sensing, combat, rewards, and observation layout.
 
-        Distances are in kilometres, speeds in metres per second, angles in radians,
+        Distances are in kilometers, speeds in meters per second, angles in radians,
         and durations in seconds. Per-aircraft arrays have shape ``(n_agents,)``.
 
         Args:
@@ -692,7 +692,7 @@ class AeroJAX:
         the nose under gravity and angular limits. Speed integrates thrust, drag,
         and gravity before position is advanced. ``max_thrust`` scales propulsion.
 
-        Positions use kilometres, velocity components use metres per second, and
+        Positions use kilometers, velocity components use meters per second, and
         angles use radians.
         """
 
@@ -1747,7 +1747,7 @@ class AeroJAX:
         """Return aircraft IDs, teams, alive flags, positions, and headings.
 
         The resulting dictionary contains JAX arrays and can be produced under JIT.
-        Positions are in kilometres and headings are in radians.
+        Positions are in kilometers and headings are in radians.
         """
         agent_states, _ = states
         x = agent_states["x"]

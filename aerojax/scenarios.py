@@ -115,7 +115,7 @@ class ScenarioBuilder:
         self._kwargs[k] = v
 
     def set_map(self, map: str, map_size: tuple[float, float] | None = None) -> None:
-        """Choose a map and optionally set its horizontal extent in kilometres.
+        """Choose a map and optionally set its horizontal extent in kilometers.
 
         Accepted names are ``all``, ``empty``, ``two_rooms1``, ``four_rooms``, and
         ``center_block``. Omitting ``map_size`` retains any previously set extent.
@@ -213,7 +213,7 @@ class ScenarioBuilder:
         """Build aircraft in team order from a configuration dictionary.
 
         ``team_0`` and ``team_1`` map preset names to counts. Optional ``map`` defaults
-        to ``all``; ``map_size`` sets horizontal extent in kilometres. Entries in
+        to ``all``; ``map_size`` sets horizontal extent in kilometers. Entries in
         ``kwargs`` are stored as constructor overrides and take precedence over the
         generated map and aircraft arguments.
         """

@@ -92,7 +92,7 @@ def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str,
     """Stack selected maps, padding obstacles and scaling horizontal coordinates.
 
     XY coordinates use a [0, 10] reference square and scale to ``limits[:2]``.
-    Spawn altitudes (kilometres) and headings (radians) remain unchanged.
+    Spawn altitudes (kilometers) and headings (radians) remain unchanged.
 
     Args:
         maps: Name of map or map set to load. Options:
