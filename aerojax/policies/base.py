@@ -1,4 +1,4 @@
-"""Functional policy interfaces for JAX-native AeroJAX match composition."""
+"""Functional team-policy protocols."""
 
 from __future__ import annotations
 

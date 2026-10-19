@@ -159,22 +159,32 @@ def test_invalid_team_sizes(size):
 
 
 @pytest.mark.parametrize("privileged", [False, True])
-def test_standalone_policy_is_jittable_and_observation_policy_uses_local_sensing(privileged):
+def test_standalone_controllers_are_jittable(privileged):
     env = make_dogfight(2)
     observation, state = jax.jit(env.reset)(jax.random.PRNGKey(1))
     own = jax.tree.map(lambda x: x[2:], state[0])
     enemy = jax.tree.map(lambda x: x[:2], state[0])
-    home = jnp.stack([own[axis] for axis in ("x", "y", "z")], axis=-1)
     policy = HeuristicPolicy(env)
     action_fn = policy.privileged_action if privileged else policy.observation_action
-    args = (jax.random.PRNGKey(2), observation[2:], home, jnp.int32(0), (own, state[1]))
-    actions = jax.jit(action_fn)(*args, (enemy, state[1]))
+    team_states = (own, enemy) if privileged else ()
+    actions = jax.jit(action_fn)(observation[2:], jnp.int32(0), *team_states)
     assert actions.shape == (2, 3)
+    assert actions.dtype == jnp.float32
     assert bool(jnp.all(jnp.isfinite(actions)))
     assert bool(jnp.all(jnp.abs(actions) <= 1))
-    if not privileged:
-        hidden_enemy = {**enemy, "x": enemy["x"] + 100, "alive": jnp.zeros_like(enemy["alive"])}
-        np.testing.assert_array_equal(actions, jax.jit(action_fn)(*args, (hidden_enemy, state[1])))
+
+
+def test_observation_controller_ignores_hidden_contacts():
+    env = make_dogfight(2)
+    observation, _ = env.reset(jax.random.PRNGKey(1))
+    slots = jnp.arange(1, env.max_agent_in_vec_obs) * (8 + env._num_agent_types)
+    observation = observation[2:].at[:, slots].set(0)
+    act = jax.jit(HeuristicPolicy(env).observation_action)
+    actions = act(observation, jnp.int32(0))
+    changed = observation.at[:, slots + 2].set(0.7).at[:, slots + 3].set(-0.4)
+    np.testing.assert_array_equal(actions, act(changed, jnp.int32(0)))
+    visible = changed.at[:, slots[0]].set(1).at[:, slots[0] + 1].set(0)
+    assert not np.array_equal(actions, act(visible, jnp.int32(0)))
 
 
 @pytest.mark.parametrize("size", [2, 4, 8])
@@ -233,17 +243,11 @@ def test_policy_boundary_avoidance_turns_inward_and_reduces_speed(privileged):
     obs = obs.at[:, 2:5].set(0.5)
     policy = HeuristicPolicy(env)
     action_fn = policy.privileged_action if privileged else policy.observation_action
+    team_states = (own, enemy) if privileged else ()
 
     @jax.jit
     def commands(obs):
-        return action_fn(
-            jax.random.PRNGKey(4),
-            obs,
-            jnp.zeros((2, 3)),
-            jnp.int32(0),
-            (own, state[1]),
-            (enemy, state[1]),
-        )
+        return action_fn(obs, jnp.int32(0), *team_states)
 
     interior_action = commands(obs)
     boundary_obs = obs.at[:, 2].set(jnp.array([0.01, 0.99]))

@@ -3,7 +3,6 @@
 from typing import Any
 
 import jax
-import jax.numpy as jnp
 
 from aerojax.aerojax_env import AeroJAX
 
@@ -36,10 +35,8 @@ class HeuristicTeamPolicy:
         step: jax.Array,
         key: jax.Array,
     ) -> tuple[jax.Array, Any]:
-        del params, action_mask, done
-        action = self._controller.observation_action(
-            key, observation, jnp.empty((0, 3)), step, ({}, {}), ({}, {})
-        )
+        del params, action_mask, done, key
+        action = self._controller.observation_action(observation, step)
         return action, policy_state
 
 
@@ -70,12 +67,10 @@ class PrivilegedHeuristicTeamPolicy:
         key: jax.Array,
         env_state: tuple[dict, dict],
     ) -> tuple[jax.Array, Any]:
-        del params, action_mask, done
+        del params, action_mask, done, key
         own = jax.tree.map(lambda x: x[self._own_indices], env_state[0])
         enemy = jax.tree.map(lambda x: x[self._enemy_indices], env_state[0])
-        action = self._controller.privileged_action(
-            key, observation, jnp.empty((0, 3)), step, (own, env_state[1]), (enemy, env_state[1])
-        )
+        action = self._controller.privileged_action(observation, step, own, enemy)
         return action, policy_state
 
 

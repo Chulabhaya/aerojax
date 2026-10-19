@@ -1,4 +1,4 @@
-"""Scripted flight policies for AeroJAX."""
+"""Team-policy interfaces and scripted flight controllers."""
 
 from .base import AircraftControlMode, PrivilegedTeamPolicy, TeamPolicy
 from .heuristic import HeuristicPolicy

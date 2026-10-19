@@ -96,8 +96,8 @@ observation, state, reward, agent_done, episode_done = jax.jit(env.step)(
 ```
 
 Either team can be the learner, including unequal or interleaved rosters. The
-opponent policy selects its team's flight model; the learner's configured model
-is retained. `OpponentState` contains `env_state`, full `observation`,
+opponent policy selects its team's flight model; the learner uses its configured
+model. `OpponentState` contains `env_state`, full `observation`,
 `opponent_policy_state`, per-aircraft `dones`, `step`, and the continuation `key`.
 
 Reset initializes policy state. Each step computes an opponent action from the
@@ -174,13 +174,12 @@ uses full enemy state. Both command normalized `[heading, speed, altitude]`
 setpoints and select the receiving team's setpoint flight model when composed.
 `make_heuristic_match(env)` constructs a two-controller `PolicyMatch`.
 
-For direct tactical calls, `HeuristicPolicy(env)` exposes `observation_action` and
-`privileged_action`. Their arguments are
-`(key, observation, spawn_xyz, step, own_state, enemy_state)`; team states contain
-team-sliced aircraft dictionaries and the shared map dictionary. Enable that
-team's heuristic flight model before applying these setpoint commands to the raw
-environment. The built-in controllers are deterministic; `key` and `spawn_xyz`
-are accepted but unused.
+For direct tactical calls, `HeuristicPolicy(env)` exposes
+`observation_action(observation, step)` and
+`privileged_action(observation, step, own_aircraft, enemy_aircraft)`. The privileged
+controller receives team-sliced aircraft dictionaries. Both controllers are
+deterministic. Enable the receiving team's heuristic flight model before applying
+their setpoint commands to the raw environment.
 
 ## Episode and reward semantics
 
@@ -209,7 +208,6 @@ python -m pytest -q
 Tests cover deterministic episodes, rewards and termination, native policy
 composition, recurrent state, runtime parameters, team routing, action metadata,
 JIT, batching, and runtime dependency isolation. CI runs Ruff, formatting checks,
-and the complete test suite on Python 3.14. MAPX maintains its own adapter and
-training integration tests.
+and the complete test suite on Python 3.14.
 
 Based on [Gigastep](https://github.com/mlech26l/gigastep). See [LICENSE](LICENSE).

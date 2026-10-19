@@ -27,7 +27,7 @@ def main():
         def body(carry):
             state, _, total_return = carry
             action = jax.random.uniform(
-                jax.random.fold_in(key, state.step), (env.n_agents, 3), minval=-1.0
+                jax.random.fold_in(key, state.step), (env.n_agents, env.action_dim), minval=-1.0
             )
             _, state, reward, _, done = env.step(state, action)
             return state, done, total_return + jnp.mean(reward)
