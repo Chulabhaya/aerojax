@@ -1,5 +1,15 @@
 """Scripted flight policies for AeroJAX."""
 
+from .base import AircraftControlMode, PrivilegedTeamPolicy, TeamPolicy
 from .heuristic import HeuristicPolicy
+from .team import HeuristicTeamPolicy, PrivilegedHeuristicTeamPolicy, make_heuristic_policy
 
-__all__ = ["HeuristicPolicy"]
+__all__ = [
+    "AircraftControlMode",
+    "HeuristicPolicy",
+    "HeuristicTeamPolicy",
+    "PrivilegedHeuristicTeamPolicy",
+    "PrivilegedTeamPolicy",
+    "TeamPolicy",
+    "make_heuristic_policy",
+]

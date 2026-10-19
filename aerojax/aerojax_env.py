@@ -3,6 +3,7 @@
 import jax
 import jax.numpy as jnp
 
+from aerojax.action_spec import ActionBlock, ActionSpec
 from aerojax.builtin_maps import get_builtin_maps
 from aerojax.jax_utils import Box
 
@@ -237,6 +238,8 @@ class AeroJAX:
         # Create boolean masks for efficient team-based vmapping operations
         self._team0_mask = self._per_agent_team == 0
         self._team1_mask = self._per_agent_team == 1
+        self._team0_indices = jnp.where(self._team0_mask)[0]
+        self._team1_indices = jnp.where(self._team1_mask)[0]
 
         # Time Parameters
         # Environment simulation timestep in seconds (10 Hz update rate).
@@ -375,6 +378,8 @@ class AeroJAX:
 
         # Action Space Configuration
         self.action_space = Box(low=-jnp.ones(3), high=jnp.ones(3))
+        self.action_spec = ActionSpec.of(ActionBlock.continuous("flight", 3))
+        self.action_dim = self.action_spec.size
 
         # Initialize vectorized helper functions
         self.v_step = jax.vmap(self.step)
@@ -389,6 +394,26 @@ class AeroJAX:
     def teams(self) -> jax.Array:
         """Team IDs for all aircraft, in state and action order."""
         return self._per_agent_team
+
+    def team_indices(self, team_id: int) -> jax.Array:
+        """Aircraft indices for a team, in their original roster order."""
+        if team_id == 0:
+            return self._team0_indices
+        if team_id == 1:
+            return self._team1_indices
+        raise ValueError("team_id must be 0 or 1")
+
+    def action_availability(self, states: tuple[dict, dict]) -> jax.Array:
+        """All three controls remain available, including for disabled aircraft."""
+        del states
+        return jnp.ones((self.n_agents, self.action_dim), dtype=bool)
+
+    def team_won(self, states: tuple[dict, dict], team_id: int) -> jax.Array:
+        """Whether this team has more survivors; evaluate at episode completion."""
+        alive = states[0]["alive"]
+        own = jnp.sum(alive[self.team_indices(team_id)])
+        other = jnp.sum(alive[self.team_indices(1 - team_id)])
+        return own > other
 
     def set_heuristic_model_team0(self, enabled: bool = True) -> None:
         """Select team 0's setpoint flight model before compiling reset or step."""

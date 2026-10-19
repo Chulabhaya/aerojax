@@ -53,9 +53,12 @@ def test_outcome_boundaries(boundary):
         "partial_death": [0],
     }[boundary]
     if indices:
-        agents = {**state.state[0], "x": state.state[0]["x"].at[jnp.array(indices)].set(-10)}
-        raw = (agents, state.state[1])
-        state = state._replace(state=raw)
+        agents = {
+            **state.env_state[0],
+            "x": state.env_state[0]["x"].at[jnp.array(indices)].set(-10),
+        }
+        raw = (agents, state.env_state[1])
+        state = state._replace(env_state=raw)
     action = jnp.zeros((2, 3), dtype=jnp.float32)
     obs, state, reward, dones, done = jax.jit(env.step)(state, action)
     assert obs.shape[0] == reward.shape[0] == dones.shape[0] == 2
@@ -79,7 +82,7 @@ def test_win_is_strict_survivor_comparison():
         ([1, 0, 1, 0], False),
     ]:
         modified = state._replace(
-            state=({**state.state[0], "alive": jnp.array(alive)}, state.state[1])
+            env_state=({**state.env_state[0], "alive": jnp.array(alive)}, state.env_state[1])
         )
         assert bool(env.learner_won(modified)) == expected
 
@@ -137,9 +140,9 @@ jax.jit(env.reset)(jax.random.PRNGKey(0))
     subprocess.run([sys.executable, "-c", code], check=True, timeout=120)
 
 
-def test_invalid_team_composition_rejected():
-    with pytest.raises(ValueError, match="contiguous"):
-        with_heuristic_opponent(AeroJAX(n_agents=4, per_agent_team=jnp.array([0, 1, 0, 1])))
+def test_empty_team_composition_rejected():
+    with pytest.raises(ValueError, match="nonempty"):
+        with_heuristic_opponent(AeroJAX(n_agents=4, per_agent_team=jnp.array([0, 0, 0, 0])))
     assert callable(HeuristicPolicy(make_dogfight(2)).observation_action)
 
 

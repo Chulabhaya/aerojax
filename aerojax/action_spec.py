@@ -1,0 +1,134 @@
+"""Named continuous/categorical blocks in one flat float action vector."""
+
+from __future__ import annotations
+
+import dataclasses
+from functools import cached_property
+from numbers import Integral
+
+import jax
+import jax.numpy as jnp
+
+
+@dataclasses.dataclass(frozen=True)
+class ActionBlock:
+    """Named slots: continuous commands in [-1, 1], or float-encoded integer categories."""
+
+    name: str
+    size: int = 1
+    num_categories: int | None = None
+
+    def __post_init__(self) -> None:
+        """Reject block shapes that cannot describe a slot range."""
+        if not isinstance(self.size, Integral) or self.size < 1:
+            raise ValueError(f"action block {self.name!r} needs size >= 1, got {self.size}")
+        if self.num_categories is not None and (
+            not isinstance(self.num_categories, Integral) or self.num_categories < 2
+        ):
+            raise ValueError(
+                f"categorical action block {self.name!r} needs num_categories >= 2, "
+                f"got {self.num_categories}"
+            )
+
+    @classmethod
+    def continuous(cls, name: str, size: int = 1) -> ActionBlock:
+        """Declare ``size`` continuous command slots bounded to ``[-1, 1]``."""
+        return cls(name=name, size=size)
+
+    @classmethod
+    def categorical(cls, name: str, num_categories: int, size: int = 1) -> ActionBlock:
+        """Declare ``size`` categorical slots, each an index in ``[0, num_categories - 1]``."""
+        return cls(name=name, size=size, num_categories=num_categories)
+
+    @property
+    def is_categorical(self) -> bool:
+        """Whether this block's slots hold category indices rather than commands."""
+        return self.num_categories is not None
+
+
+@dataclasses.dataclass(frozen=True)
+class ActionSpec:
+    """Ordered blocks describing one environment's flat action vector."""
+
+    blocks: tuple[ActionBlock, ...]
+
+    def __post_init__(self) -> None:
+        """Reject empty specs and duplicate block names."""
+        if not self.blocks:
+            raise ValueError("an action spec needs at least one block")
+        names = [block.name for block in self.blocks]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"duplicate action block names: {duplicates}")
+
+    @classmethod
+    def of(cls, *blocks: ActionBlock) -> ActionSpec:
+        """Build a spec from blocks given in slot order."""
+        return cls(tuple(blocks))
+
+    @cached_property
+    def size(self) -> int:
+        """Total number of slots in the flat action vector."""
+        return sum(block.size for block in self.blocks)
+
+    @cached_property
+    def _slices(self) -> dict[str, slice]:
+        """Slot slice of every block, keyed by name."""
+        slices: dict[str, slice] = {}
+        start = 0
+        for block in self.blocks:
+            slices[block.name] = slice(start, start + block.size)
+            start += block.size
+        return slices
+
+    @property
+    def is_categorical_slot(self) -> jax.Array:
+        """Boolean mask over slots marking categorical entries."""
+        flags: list[bool] = []
+        for block in self.blocks:
+            flags.extend([block.is_categorical] * block.size)
+        return jnp.asarray(flags, dtype=jnp.bool_)
+
+    @property
+    def low(self) -> jax.Array:
+        """Per-slot lower bound: ``-1`` for commands, ``0`` for category indices."""
+        bounds = []
+        for block in self.blocks:
+            bounds.extend([0.0 if block.is_categorical else -1.0] * block.size)
+        return jnp.asarray(bounds, dtype=jnp.float32)
+
+    @property
+    def high(self) -> jax.Array:
+        """Per-slot upper bound: ``1`` for commands, ``num_categories - 1`` otherwise."""
+        bounds = []
+        for block in self.blocks:
+            limit = 1.0 if not block.is_categorical else float(block.num_categories - 1)
+            bounds.extend([limit] * block.size)
+        return jnp.asarray(bounds, dtype=jnp.float32)
+
+    def slots(self, name: str) -> slice:
+        """Return the slot slice of a named block."""
+        try:
+            return self._slices[name]
+        except KeyError:
+            raise KeyError(f"unknown action block {name!r}; have {list(self._slices)}") from None
+
+    def slot(self, name: str) -> int:
+        """Return the single slot index of a size-one block."""
+        block_slice = self.slots(name)
+        if block_slice.stop - block_slice.start != 1:
+            raise ValueError(f"action block {name!r} spans more than one slot")
+        return block_slice.start
+
+    def sanitize(self, actions: jax.Array) -> jax.Array:
+        """Clip a batch of action vectors into each slot's own valid range."""
+        return jnp.clip(actions, self.low, self.high)
+
+    def categories(self, actions: jax.Array, name: str) -> jax.Array:
+        """Read a categorical block as integer indices."""
+        block_slice = self.slots(name)
+        block = next(block for block in self.blocks if block.name == name)
+        if not block.is_categorical:
+            raise ValueError(f"action block {name!r} is continuous, not categorical")
+        indices = jnp.round(actions[..., block_slice])
+        return jnp.clip(indices, 0, block.num_categories - 1).astype(jnp.int32)
