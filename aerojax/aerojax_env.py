@@ -91,7 +91,7 @@ class AeroJAX:
             damage_cone_vertical_angle: Vertical weapon half-angle, capped at pi/2.
             damage_per_second: Damage coefficient applied to accumulated tracking.
             min_tracking_time: Tracking duration required before applying damage.
-            max_tracking_time: Duration used to cap accumulated tracking.
+            max_tracking_time: Tracking duration at which damage stops increasing.
             communication_range: Maximum range for sharing allied detections.
             healing_per_second: Health regeneration applied alongside damage.
             use_stochastic_obs: Sample detections according to sensor confidence.
