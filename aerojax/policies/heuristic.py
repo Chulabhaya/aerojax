@@ -1,7 +1,3 @@
-# Copyright 2022 InstaDeep Ltd. All rights reserved.
-# Adapted from the Mava AeroJAX adapter, 2026.
-# SPDX-License-Identifier: Apache-2.0
-
 """Deterministic tactical controllers for the setpoint flight model."""
 
 import jax

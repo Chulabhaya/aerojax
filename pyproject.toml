@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,8 @@ version = "1.0.1.dev0"
 description = "Multi-agent aerial combat environments and scripted policies in JAX"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
   {name = "Mathias Lechner"},
   {name = "Chulabhaya Wijesundara"}
@@ -17,7 +18,6 @@ keywords = ["reinforcement-learning", "multi-agent", "jax", "marl"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.14",
@@ -38,9 +38,6 @@ docs = [
 
 [project.urls]
 Repository = "https://github.com/Chulabhaya/aerojax"
-
-[tool.setuptools]
-license-files = ["LICENSE", "LICENSES/Apache-2.0.txt", "THIRD_PARTY_LICENSES.md"]
 
 [tool.setuptools.packages.find]
 include = ["aerojax*"]

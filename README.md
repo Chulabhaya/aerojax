@@ -140,5 +140,4 @@ elimination and horizon rules, both scripted policies, JIT, batching, and runtim
 dependency isolation. CI runs Ruff, formatting checks, and the complete test suite
 on Python 3.14. MAPX maintains its own adapter and training integration tests.
 
-Based on [Gigastep](https://github.com/mlech26l/gigastep). See [LICENSE](LICENSE)
-and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for attribution.
+Based on [Gigastep](https://github.com/mlech26l/gigastep). See [LICENSE](LICENSE).
