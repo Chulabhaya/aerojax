@@ -70,12 +70,12 @@ def test_opponent_routes_interleaved_unequal_rosters_without_changing_raw_transi
     assert_tree_equal(state.env_state, raw_state)
     np.testing.assert_array_equal(observation, raw_observation[env.learner_indices])
     np.testing.assert_array_equal(state.key, jax.random.split(key, 3)[0])
-    assert int(state.opponent_policy_state) == 1
+    assert int(state.opponent_policy_state) == 0
     assert bool(jnp.all(env.action_availability(state)))
 
     learner_action = jnp.full((env.n_agents, 3), -0.2)
     joint = jnp.zeros((5, 3)).at[env.learner_indices].set(learner_action)
-    joint = joint.at[env.opponent_indices].set(state.opponent_action)
+    joint = joint.at[env.opponent_indices].set(params)
     continuation_key, env_key, _ = jax.random.split(state.key, 3)
     expected = jax.jit(raw.step)(state.env_state, joint, env_key)
     obs, next_state, reward, dones, done = jax.jit(env.step)(
@@ -87,10 +87,10 @@ def test_opponent_routes_interleaved_unequal_rosters_without_changing_raw_transi
     np.testing.assert_array_equal(dones, expected[3][env.learner_indices])
     np.testing.assert_array_equal(done, expected[4])
     np.testing.assert_array_equal(next_state.key, continuation_key)
-    assert int(next_state.opponent_policy_state) == 2
+    assert int(next_state.opponent_policy_state) == 1
 
 
-def test_runtime_opponent_parameters_affect_the_next_cached_action():
+def test_runtime_opponent_parameters_apply_to_the_current_transition():
     env = OpponentEnv(make_dogfight(2, max_episode_length=3), ConstantPolicy(1))
     old_params = jnp.array([0.1, -0.2, 0.3])
     new_params = -old_params
@@ -99,11 +99,47 @@ def test_runtime_opponent_parameters_affect_the_next_cached_action():
     step = jax.jit(env.step)
     first = step(state, action, opponent_params=old_params)
     changed = step(state, action, opponent_params=new_params)
-    assert_tree_equal(first[1].env_state, changed[1].env_state)
-    np.testing.assert_array_equal(changed[1].opponent_action, jnp.broadcast_to(new_params, (2, 3)))
-    after_old = step(first[1], action, opponent_params=old_params)
-    after_new = step(changed[1], action, opponent_params=new_params)
-    assert not np.array_equal(after_old[1].env_state[0]["roll"], after_new[1].env_state[0]["roll"])
+    assert not np.array_equal(first[1].env_state[0]["roll"], changed[1].env_state[0]["roll"])
+    joint = jnp.zeros((4, 3)).at[env.opponent_indices].set(new_params)
+    env_key = jax.random.split(state.key, 3)[1]
+    expected = jax.jit(env.unwrapped.step)(state.env_state, joint, env_key)
+    assert_tree_equal(changed[1].env_state, expected[1])
+    assert int(changed[1].opponent_policy_state) == 1
+
+
+@pytest.mark.parametrize("typed_key", [False, True])
+def test_opponent_policy_keys_and_recurrent_state_advance_once_per_transition(typed_key):
+    policy = RecurrentPolicy(1)
+    env = OpponentEnv(make_dogfight(2, max_episode_length=3), policy)
+    params = jnp.array([0.1, -0.2, 0.3])
+    key = jax.random.key(2) if typed_key else jax.random.PRNGKey(2)
+    _, state = jax.jit(env.reset)(key, params)
+    init_key = jax.random.split(key, 3)[2]
+    expected_policy_state = policy.initial_state(
+        params, state.observation[env.opponent_indices], init_key
+    )
+    assert_tree_equal(state.opponent_policy_state, expected_policy_state)
+    learner_action = jnp.zeros((2, 3))
+    act = jax.jit(policy.act)
+    step = jax.jit(env.step)
+    for index in range(3):
+        continuation_key, _, action_key = jax.random.split(state.key, 3)
+        _, expected_policy_state = act(
+            params,
+            expected_policy_state,
+            state.observation[env.opponent_indices],
+            env.action_availability(state),
+            state.dones[env.opponent_indices],
+            state.step,
+            action_key,
+        )
+        _, state, _, _, done = step(state, learner_action, opponent_params=params)
+        assert_tree_equal(state.opponent_policy_state, expected_policy_state)
+        np.testing.assert_array_equal(
+            jax.random.key_data(state.key), jax.random.key_data(continuation_key)
+        )
+        assert int(state.opponent_policy_state["calls"]) == index + 1
+        assert bool(done) == (index == 2)
 
 
 def test_explicit_opponent_key_replaces_the_rng_stream():
@@ -115,7 +151,11 @@ def test_explicit_opponent_key_replaces_the_rng_stream():
     explicit = jax.jit(env.step)(state, action, key, params)
     continued = jax.jit(env.step)(state._replace(key=key), action, opponent_params=params)
     assert_tree_equal(explicit, continued)
-    assert int(explicit[1].opponent_policy_state["calls"]) == 2
+    assert int(explicit[1].opponent_policy_state["calls"]) == 1
+    default = jax.jit(env.step)(state, action, opponent_params=params)
+    assert not np.array_equal(
+        explicit[1].opponent_policy_state["hidden"], default[1].opponent_policy_state["hidden"]
+    )
 
 
 def test_policy_match_keeps_parameters_and_recurrent_states_independent():

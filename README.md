@@ -98,16 +98,19 @@ observation, state, reward, agent_done, episode_done = jax.jit(env.step)(
 Either team can be the learner, including unequal or interleaved rosters. The
 opponent policy selects its team's flight model; the learner's configured model
 is retained. `OpponentState` contains `env_state`, full `observation`,
-`opponent_policy_state`, per-aircraft `dones`, `step`, the continuation `key`, and
-cached `opponent_action`.
+`opponent_policy_state`, per-aircraft `dones`, `step`, and the continuation `key`.
 
-An opponent action is computed at reset and after each transition, then cached
-for the following step. `step(state, action)` continues the state's RNG stream;
-`step(state, action, key)` replaces it with an explicit key. Learned opponents
+Reset initializes policy state. Each step computes an opponent action from the
+current observation and the supplied `opponent_params`, then advances both teams
+together. Recurrent policy state advances once per transition. Learned opponents
 receive parameter PyTrees through `reset(key, opponent_params)` and
-`step(state, action, opponent_params=opponent_params)`. Parameter changes affect
-the next cached action. For self-play or league evaluation, select an opponent
-snapshot before reset and supply it throughout the episode.
+`step(state, action, opponent_params=opponent_params)`; step parameters apply to
+that transition. For self-play or league evaluation, a fixed opponent snapshot
+throughout each episode keeps recurrent state consistent with its weights.
+
+`step(state, action)` continues `state.key`; `step(state, action, key)` replaces
+that stream with an explicit key. Each step splits its key for the opponent,
+simulator, and continuation stream.
 
 ## Team policies and matches
 

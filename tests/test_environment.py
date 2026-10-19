@@ -178,8 +178,9 @@ def test_standalone_policy_is_jittable_and_observation_policy_uses_local_sensing
 
 
 @pytest.mark.parametrize("size", [2, 4, 8])
-def test_complete_episode_is_deterministic(size):
-    env = with_heuristic_opponent(make_dogfight(size))
+@pytest.mark.parametrize("privileged", [False, True])
+def test_complete_episode_is_deterministic(size, privileged):
+    env = with_heuristic_opponent(make_dogfight(size), privileged=privileged)
 
     @jax.jit
     def rollout(key):

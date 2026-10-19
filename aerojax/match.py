@@ -33,7 +33,7 @@ class MatchTransition(NamedTuple):
 
 
 class OpponentState(NamedTuple):
-    """Simulator and policy state, full observations, RNG stream, and cached action."""
+    """Simulator and policy state, full observations, and a continuation key."""
 
     env_state: tuple[dict, dict]
     observation: jax.Array
@@ -41,7 +41,6 @@ class OpponentState(NamedTuple):
     dones: jax.Array
     step: jax.Array
     key: jax.Array
-    opponent_action: jax.Array
 
 
 def _validate_teams(env: AeroJAX) -> None:
@@ -210,11 +209,12 @@ class PolicyMatch:
 class OpponentEnv:
     """Expose one team against any functional team policy.
 
-    An opponent action is computed at reset and after every transition, then cached
-    for the following step. Policy state therefore describes that cached action.
-    Runtime opponent parameters must be supplied to reset and each step; parameter
-    changes affect the next cached action. ``key=None`` continues the state's RNG
-    stream; an explicit step key replaces that stream for the transition.
+    Reset initializes policy state. Each step computes the opponent's action from
+    the current observation and runtime parameters, then advances the simulator.
+    Policy state advances once per transition; parameters stay outside env state.
+
+    ``key=None`` continues ``state.key``; an explicit step key replaces that stream.
+    Each step splits the key for the opponent, simulator, and continuation stream.
 
     The learner's configured control mode is retained. The opponent's policy
     selects its own mode. Both teams must be nonempty; roster order is arbitrary.
@@ -260,18 +260,15 @@ class OpponentEnv:
         )
 
     def reset(self, key: jax.Array, opponent_params: Any = ()) -> tuple[jax.Array, OpponentState]:
+        """Reset the simulator and initialize the opponent's recurrent state."""
         key, reset_key, opponent_key = jax.random.split(key, 3)
         observation, env_state = self.env.reset(reset_key)
-        init_key, action_key = jax.random.split(opponent_key)
         policy_state = self.opponent_policy.initial_state(
-            opponent_params, observation[self.opponent_indices], init_key
+            opponent_params, observation[self.opponent_indices], opponent_key
         )
         dones = jnp.zeros(self.env.n_agents, dtype=bool)
         step = jnp.int32(0)
-        action, policy_state = self._opponent_action(
-            opponent_params, policy_state, observation, env_state, dones, step, action_key
-        )
-        state = OpponentState(env_state, observation, policy_state, dones, step, key, action)
+        state = OpponentState(env_state, observation, policy_state, dones, step, key)
         return observation[self.learner_indices], state
 
     def step(
@@ -281,24 +278,25 @@ class OpponentEnv:
         key: jax.Array | None = None,
         opponent_params: Any = (),
     ) -> tuple[jax.Array, OpponentState, jax.Array, jax.Array, jax.Array]:
+        """Compute the opponent action with current parameters and advance both teams."""
         if learner_action.shape != (self.n_agents, self.action_dim):
             raise ValueError(f"Learner action must have shape {(self.n_agents, self.action_dim)}.")
         key, env_key, opponent_key = jax.random.split(state.key if key is None else key, 3)
-        joint = jnp.zeros((self.env.n_agents, self.action_dim), dtype=jnp.float32)
-        joint = joint.at[self.learner_indices].set(learner_action.astype(jnp.float32))
-        joint = joint.at[self.opponent_indices].set(state.opponent_action.astype(jnp.float32))
-        observation, env_state, reward, dones, done = self.env.step(state.env_state, joint, env_key)
-        step = state.step + 1
         action, policy_state = self._opponent_action(
             opponent_params,
             state.opponent_policy_state,
-            observation,
-            env_state,
-            dones,
-            step,
+            state.observation,
+            state.env_state,
+            state.dones,
+            state.step,
             opponent_key,
         )
-        next_state = OpponentState(env_state, observation, policy_state, dones, step, key, action)
+        joint = jnp.zeros((self.env.n_agents, self.action_dim), dtype=jnp.float32)
+        joint = joint.at[self.learner_indices].set(learner_action.astype(jnp.float32))
+        joint = joint.at[self.opponent_indices].set(action)
+        observation, env_state, reward, dones, done = self.env.step(state.env_state, joint, env_key)
+        step = state.step + 1
+        next_state = OpponentState(env_state, observation, policy_state, dones, step, key)
         rows = self.learner_indices
         return observation[rows], next_state, reward[rows], dones[rows], done
 
