@@ -6,30 +6,24 @@ import jax.numpy as jnp
 from aerojax.builtin_maps import get_builtin_maps
 from aerojax.jax_utils import Box
 
-# --- Main Environment Class --- #
-
 
 class AeroJAX:
-    """Multi-agent aerial combat environment with simplified 3D flight dynamics.
+    """Multi-agent aerial combat with three-dimensional flight dynamics.
 
-    AeroJAX is a low-fidelity, aerial-platform-based, multi-agent reinforcement
-    learning environment with simplified 3D physics for tactical scenarios including
-    within-visual-range (WVR) combat, beyond-visual-range (BVR) combat, hide-and-seek,
-    and waypoint following.
+    Aircraft have continuous controls, cone-based sensing, sustained-tracking
+    damage, and team communication. Per-aircraft parameters support heterogeneous
+    thrust, health, and sensing ranges. Scripted controllers can use a setpoint
+    flight model instead of control-surface inputs.
 
-    The environment features:
-        - Simplified arcade-style flight physics with realistic 3D characteristics
-        - Cone-based sensor modeling with stochastic detection
-        - Lock-on damage mechanics requiring sustained tracking
-        - Heterogeneous agent capabilities (thrust, health, range)
-        - Partial observability and communication modeling
-        - JAX-based implementation for fast parallel simulation
+    State is an explicit ``(aircraft, map)`` pair of array dictionaries. Reset and
+    step accept JAX random keys and support ``jax.jit`` and ``jax.vmap``. Configure
+    the environment before compiling bound methods.
 
     Attributes:
-        n_agents: Total number of agents in the environment.
-        action_space: Box space defining valid action ranges.
-        observation_space: Box space defining observation vector dimensions.
-        limits: Tuple of (x, y, z) boundaries in km.
+        n_agents: Total aircraft count across both teams.
+        action_space: Bounds for a single aircraft's three controls.
+        observation_space: Shape and dtype of a single aircraft's observation.
+        limits: Arena dimensions ``(x, y, z)`` in kilometres.
     """
 
     def __init__(
@@ -57,14 +51,14 @@ class AeroJAX:
         waypoint_size: float = 1.2,
         n_agents: int = 10,
         maps: str = "empty",
-        per_agent_type: jax.Array = None,
-        per_agent_thrust: jax.Array = None,
-        per_agent_max_health: jax.Array = None,
-        per_agent_range: jax.Array = None,
-        per_agent_damage_range: jax.Array = None,
-        per_agent_team: jax.Array = None,
-        per_agent_idle_reward: jax.Array = None,
-        num_agent_types: int = None,
+        per_agent_type: jax.Array | None = None,
+        per_agent_thrust: jax.Array | None = None,
+        per_agent_max_health: jax.Array | None = None,
+        per_agent_range: jax.Array | None = None,
+        per_agent_damage_range: jax.Array | None = None,
+        per_agent_team: jax.Array | None = None,
+        per_agent_idle_reward: jax.Array | None = None,
+        num_agent_types: int | None = None,
         reward_game_won=10,
         reward_defeat_one_opponent=100,
         reward_detection=0,
@@ -76,73 +70,80 @@ class AeroJAX:
         reward_hit_waypoint=0,
         divide_reward_by_team_size=True,
         max_agent_in_vec_obs: int = 15,
-        max_episode_length: int = 1000,
+        max_episode_length: int | None = 1000,
         episode_ends_one_team_dead: bool = True,
         heuristic_model_team0: bool = False,
         heuristic_model_team1: bool = False,
         debug_reward: bool = False,
-    ):
-        """Initialize the AeroJAX environment with specified parameters.
+    ) -> None:
+        """Configure dynamics, sensing, combat, rewards, and observation layout.
+
+        Distances are in kilometres, speeds in metres per second, angles in radians,
+        and durations in seconds. Per-aircraft arrays have shape ``(n_agents,)``.
 
         Args:
-            very_close_cone_depth: Guaranteed detection range in km. Defaults to 1.0.
-            cone_depth: View cone detection range in km. Defaults to 8.0.
-            cone_horizontal_angle: View cone horizontal angle in radians. Defaults to 135°.
-            cone_vertical_angle: View cone vertical angle in radians. Defaults to 60°.
-            damage_cone_depth: Weapon range in km. Defaults to 4.0.
-            damage_cone_horizontal_angle: Weapon cone horizontal angle in radians. Defaults to 60°.
-            damage_cone_vertical_angle: Weapon cone vertical angle in radians. Defaults to 30°.
-            damage_per_second: Damage rate per second. Defaults to 0.1.
-            min_tracking_time: Minimum lock-on time before damage in seconds. Defaults to 3.
-            max_tracking_time: Time for maximum damage in seconds. Defaults to 10.
-            communication_range: Allied communication range in km. Defaults to 8.
-            healing_per_second: Health regeneration rate per second. Defaults to 0.01.
-            use_stochastic_obs: Enable stochastic detection. Defaults to True.
-            use_stochastic_comm: Enable stochastic communication. Defaults to True.
-            enable_waypoints: Enable waypoint objectives. Defaults to False.
-            collision_range: Agent collision radius (x/y) in km. Defaults to 0.8.
-            collision_altitude: Agent collision tolerance (z) in km. Defaults to 0.4.
-            limit_x: Environment boundary in x dimension in km. Defaults to 20.
-            limit_y: Environment boundary in y dimension in km. Defaults to 20.
-            limit_z: Environment boundary in z dimension in km. Defaults to 15.
-            waypoint_size: Waypoint capture box size in km. Defaults to 1.2.
-            n_agents: Total number of agents. Defaults to 10.
-            maps: Map configuration ("empty", "all", or specific map name). Defaults to "empty".
-            per_agent_type: Array of agent type IDs. Defaults to all type 1.
-            per_agent_thrust: Array of thrust multipliers. Defaults to all 1.0.
-            per_agent_max_health: Array of max health values. Defaults to all 1.0.
-            per_agent_range: Array of detection range multipliers. Defaults to all 1.0.
-            per_agent_damage_range: Array of weapon range multipliers. Defaults to all 1.0.
-            per_agent_team: Array of team assignments (0 or 1). Defaults to split evenly.
-            per_agent_idle_reward: Array of per-timestep idle rewards. Defaults to all 0.0.
-            num_agent_types: Number of unique agent types for observation encoding. Auto-detected if None.
-            reward_game_won: Reward for eliminating enemy team. Defaults to 10.
-            reward_defeat_one_opponent: Reward for destroying enemy agent. Defaults to 100.
-            reward_detection: Dense reward for detecting enemies. Defaults to 0.0.
-            reward_damage: Dense reward for dealing damage. Defaults to 0.0.
-            reward_idle: Dense penalty per timestep for idle behavior. Defaults to 0.0.
-            reward_agent_disabled: Sparse penalty when agent is destroyed. Defaults to 0.0.
-            reward_collision_agent: Sparse penalty for agent collisions. Defaults to 0.0.
-            reward_collision_obstacle: Sparse penalty for obstacle/boundary collisions. Defaults to 0.0.
-            reward_hit_waypoint: Sparse reward for reaching waypoints. Defaults to 0.0.
-            divide_reward_by_team_size: Normalize rewards by team size (not total agent count).
-                This ensures proper reward scaling across different team sizes. Defaults to True.
-            max_agent_in_vec_obs: Maximum agents in observation vector. Defaults to 15.
-            max_episode_length: Maximum timesteps per episode. Defaults to 500.
-            episode_ends_one_team_dead: End episode when one team eliminated. Defaults to True.
-            heuristic_model_team0: Use heuristic physics for team 0. Defaults to False.
-            heuristic_model_team1: Use heuristic physics for team 1. Defaults to False.
-            jit: Enable JIT compilation for step/reset. Defaults to True.
-            debug_reward: Include detailed reward breakdown in state. Defaults to False.
+            very_close_cone_depth: Detection distance independent of view direction.
+            cone_depth: Sensor range before per-aircraft scaling.
+            cone_horizontal_angle: Horizontal sensor half-angle, capped at pi.
+            cone_vertical_angle: Vertical sensor half-angle, capped at pi/2.
+            damage_cone_depth: Weapon range before per-aircraft scaling.
+            damage_cone_horizontal_angle: Horizontal weapon half-angle, capped at pi.
+            damage_cone_vertical_angle: Vertical weapon half-angle, capped at pi/2.
+            damage_per_second: Damage coefficient applied to accumulated tracking.
+            min_tracking_time: Tracking duration required before applying damage.
+            max_tracking_time: Duration used to cap accumulated tracking.
+            communication_range: Maximum range for sharing allied detections.
+            healing_per_second: Health regeneration applied alongside damage.
+            use_stochastic_obs: Sample detections according to sensor confidence.
+            use_stochastic_comm: Sample communication according to distance.
+            enable_waypoints: Include waypoint objectives and observation features.
+            collision_range: Horizontal aircraft collision distance.
+            collision_altitude: Vertical aircraft collision tolerance.
+            limit_x: Arena extent along x.
+            limit_y: Arena extent along y.
+            limit_z: Arena ceiling.
+            waypoint_size: Width of the waypoint capture box.
+            n_agents: Total aircraft count.
+            maps: ``"empty"``, ``"all"``, or a built-in map name.
+            per_agent_type: Zero-based type indices for one-hot encoding; defaults to
+                all ones. ``ScenarioBuilder`` remaps arbitrary IDs to dense indices.
+            per_agent_thrust: Thrust multipliers; defaults to all ones.
+            per_agent_max_health: Maximum health; defaults to all ones.
+            per_agent_range: Sensor range multipliers; defaults to all ones.
+            per_agent_damage_range: Weapon range multipliers; defaults to all ones.
+            per_agent_team: Team IDs 0 or 1; defaults to contiguous teams with
+                ``n_agents // 2`` aircraft on team 0 and the remainder on team 1.
+            per_agent_idle_reward: Constant per-step reward; defaults to all zeros.
+            num_agent_types: One-hot width; defaults to 1 without inferring type IDs.
+            reward_game_won: Coefficient for eliminating the opposing team.
+            reward_defeat_one_opponent: Coefficient for team death-count differences.
+            reward_detection: Coefficient for detections and exposure.
+            reward_damage: Coefficient for damage dealt and received.
+            reward_idle: Coefficient for a constant per-step penalty.
+            reward_agent_disabled: Coefficient for own aircraft death penalties.
+            reward_collision_agent: Coefficient for aircraft collision penalties.
+            reward_collision_obstacle: Coefficient for obstacle and boundary penalties.
+            reward_hit_waypoint: Coefficient for waypoint capture rewards.
+            divide_reward_by_team_size: Divide rewards by the total aircraft count
+                across both teams, despite the parameter name.
+            max_agent_in_vec_obs: Maximum aircraft slots per observation, including ego.
+            max_episode_length: Step limit; ``None`` disables the horizon.
+            episode_ends_one_team_dead: End on either team's elimination. Mutual
+                destruction always ends the episode.
+            heuristic_model_team0: Interpret team 0 actions as heading, speed, and
+                altitude setpoints instead of aileron, elevator, and throttle.
+            heuristic_model_team1: Select the setpoint flight model for team 1.
+            debug_reward: Store reward components before auxiliary scaling and
+                normalization in the map state.
         """
-        # --- Basic Environment Parameters --- #
+        # Basic Environment Parameters
         self.n_agents = n_agents
         self.max_agent_in_vec_obs = min(self.n_agents, max_agent_in_vec_obs)
         self.max_episode_length = max_episode_length
         self.episode_ends_one_team_dead = episode_ends_one_team_dead
         self.debug_reward = debug_reward
 
-        # --- Heterogeneous Agent Configuration --- #
+        # Heterogeneous Agent Configuration
         if per_agent_type is None:
             per_agent_type = jnp.ones(n_agents, dtype=jnp.int32)
         self._per_agent_type = per_agent_type
@@ -166,7 +167,7 @@ class AeroJAX:
             num_agent_types = 1
         self._num_agent_types = num_agent_types
 
-        # --- Sensor and Detection Parameters --- #
+        # Sensor and Detection Parameters
         self.very_close_cone_depth = jnp.square(very_close_cone_depth)
         self.cone_depth = jnp.square(cone_depth)
         self.view_range_sq = (self.cone_depth * (self._per_agent_range**2))[None, :]
@@ -174,7 +175,7 @@ class AeroJAX:
         self.cone_vertical_angle = jnp.clip(cone_vertical_angle, 0.0, 0.5 * jnp.pi)
         self.use_stochastic_obs = use_stochastic_obs
 
-        # --- Weapon and Damage Parameters --- #
+        # Weapon and Damage Parameters
         self.damage_cone_depth = jnp.square(damage_cone_depth)
         self.damage_range_sq = (self.damage_cone_depth * (self._per_agent_damage_range**2))[None, :]
         self.damage_cone_horizontal_angle = jnp.clip(damage_cone_horizontal_angle, 0.0, jnp.pi)
@@ -184,23 +185,23 @@ class AeroJAX:
         self.max_tracking_time = max_tracking_time
         self.healing_per_second = healing_per_second
 
-        # --- Communication Parameters --- #
+        # Communication Parameters
         self.max_communication_range = communication_range
         self.use_stochastic_comm = use_stochastic_comm
 
-        # --- Collision Parameters --- #
+        # Collision Parameters
         self.collision_range = jnp.square(collision_range)
         self.collision_altitude = collision_altitude
 
-        # --- Waypoint Parameters --- #
+        # Waypoint Parameters
         self.enable_waypoints = enable_waypoints
         self.waypoint_size = waypoint_size
 
-        # --- Physics Model Selection --- #
+        # Physics Model Selection
         self.heuristic_model_team0 = heuristic_model_team0
         self.heuristic_model_team1 = heuristic_model_team1
 
-        # --- Reward Parameters --- #
+        # Reward Parameters
         self.reward_game_won = reward_game_won
         self.reward_defeat_one_opponent = reward_defeat_one_opponent
         self.reward_detection = reward_detection
@@ -212,7 +213,7 @@ class AeroJAX:
         self.reward_hit_waypoint = reward_hit_waypoint
         self.divide_reward_by_team_size = divide_reward_by_team_size
 
-        # --- Team Configuration --- #
+        # Team Configuration
         if per_agent_team is None:
             team0_count = self.n_agents // 2
             team1_count = self.n_agents - team0_count
@@ -237,26 +238,26 @@ class AeroJAX:
         self._team0_mask = self._per_agent_team == 0
         self._team1_mask = self._per_agent_team == 1
 
-        # --- Time Parameters --- #
+        # Time Parameters
         # Environment simulation timestep in seconds (10 Hz update rate).
-        # NOTE: Reward parameters, tracking timers, and waypoint timers are all specified
-        # in real-time seconds and automatically scale with this timestep.
+        # Tracking, healing, and dense reward terms use this duration.
         self.time_delta = 0.1  # seconds per timestep (10 Hz)
 
-        # --- Map Configuration --- #
+        # Map Configuration
         self.limits = (
             limit_x,
             limit_y,
             limit_z,
         )  # Environment boundaries in km (x, y, z)
         self.z_max = limit_z
-        # Spawn safety margins: keep initial positions away from ground/ceiling to prevent immediate collisions
+        # Spawn safety margins: keep initial positions away from ground/ceiling to prevent immediate
+        # collisions
         self.spawn_altitude_min_km = 0.15 * self.z_max  # 15% above ground
         self.spawn_altitude_max_km = 0.85 * self.z_max  # 85% below ceiling
         self._maps_names = maps
         self._maps = get_builtin_maps(maps, self.limits)
 
-        # --- Simplified Physics Parameters --- #
+        # Simplified Physics Parameters
         # Gravitational acceleration
         self.g = 9.81  # m/s^2
 
@@ -275,8 +276,7 @@ class AeroJAX:
         self.angle_of_attack_max = jnp.deg2rad(25.0)  # rad - maximum AoA
         self.angle_of_attack_min = jnp.deg2rad(-12.0)  # rad - minimum AoA
 
-        # Neutral trim angle of attack for stable level flight initialization.
-        # Slightly positive (nose-up) for natural equilibrium. Policies learn their own trim.
+        # Initial nose pitch offset from the level flight path.
         self.aoa_trim = jnp.deg2rad(2.0)  # rad
         # Derived pitch angle limits: sum of flight path angle and AoA, avoiding gimbal lock
         self.pitch_angle_max = jnp.minimum(
@@ -292,12 +292,10 @@ class AeroJAX:
         self.max_roll_rate = jnp.deg2rad(180.0)  # rad/s - roll rate at full stick
         self.max_g = 9.0  # Maximum positive G load factor
         self.min_g = -1.0  # Minimum negative G load factor
-        self.accel_rate = 9.0  # m/s^2 - maximum acceleration/deceleration
+        self.accel_rate = 9.0  # m/s^2 - thrust acceleration before per-aircraft scaling
 
-        # --- Arcade attitude + decoupled velocity parameters (learnable, future-proof) --- #
-        # Actions are interpreted as: aileron -> roll rate, elevator -> angle_of_attack rate (Option 2),
-        # throttle -> target speed. Orientation can change faster than velocity direction, enabling
-        # "pointing" maneuvers (nose/attitude decoupled from flight path).
+        # Attitude can change faster than velocity direction. Aileron commands roll rate,
+        # elevator commands angle-of-attack rate, and throttle commands thrust fraction.
         self.roll_cmd_max = jnp.deg2rad(80.0)  # rad - max commanded bank angle
         self.pitch_cmd_max = jnp.deg2rad(40.0)  # rad - max commanded pitch angle (nose)
         # Rate-command limits for 10 Hz control (absolute rate commands)
@@ -320,7 +318,8 @@ class AeroJAX:
         self.align_rate = 1.6  # 1/s
 
         # How quickly the nose heading is softly pulled toward the actual velocity track (1/s).
-        # Helps prevent heading/track divergence artifacts at higher frame rates, while still allowing pointing.
+        # Helps prevent heading/track divergence artifacts at higher frame rates, while still
+        # allowing pointing.
         self.hdg_track_rate = 2.5  # 1/s
 
         # Maximum allowed angle between nose forward direction and velocity direction.
@@ -340,7 +339,7 @@ class AeroJAX:
         # Parasitic drag: baseline aero drag toward v_min (helps give a natural cruise speed).
         self.parasitic_drag = 0.03  # 1/s
 
-        # --- Observation Space Configuration --- #
+        # Observation Space Configuration
         self.obs_var_shared_count = (
             8 * self.max_agent_in_vec_obs + self._num_agent_types * self.max_agent_in_vec_obs
         )
@@ -374,129 +373,63 @@ class AeroJAX:
         )
         self.observation_space = obs_spec
 
-        # --- Action Space Configuration --- #
+        # Action Space Configuration
         self.action_space = Box(low=-jnp.ones(3), high=jnp.ones(3))
 
-        # --- Initialize vectorized helper functions --- #
+        # Initialize vectorized helper functions
         self.v_step = jax.vmap(self.step)
         self.v_reset = jax.vmap(self.reset)
         self.v_set_aux_reward_factor = jax.vmap(self.set_aux_reward_factor, in_axes=(0, None))
         self.v_get_observation = jax.vmap(self.get_observation, in_axes=(None, None, None, 0, 0))
         self._v_step_models = jax.vmap(self._step_agent_models, in_axes=(0, 0, 0, 0, 0))
 
-    # --- Properties and Configuration Methods --- #
+    # Properties and Configuration Methods
 
     @property
-    def teams(self):
-        """Get array of team assignments for all agents.
-
-        Returns:
-            Array of shape (n_agents,) with team IDs (0 or 1).
-        """
+    def teams(self) -> jax.Array:
+        """Team IDs for all aircraft, in state and action order."""
         return self._per_agent_team
 
     def set_heuristic_model_team0(self, enabled: bool = True) -> None:
-        """Enable or disable heuristic physics model for team 0.
-
-        Args:
-            enabled: Whether to use heuristic physics. Defaults to True.
-        """
+        """Select team 0's setpoint flight model before compiling reset or step."""
         self.heuristic_model_team0 = enabled
 
     def set_heuristic_model_team1(self, enabled: bool = True) -> None:
-        """Enable or disable heuristic physics model for team 1.
-
-        Args:
-            enabled: Whether to use heuristic physics. Defaults to True.
-        """
+        """Select team 1's setpoint flight model before compiling reset or step."""
         self.heuristic_model_team1 = enabled
 
-    # --- Physics Models --- #
+    # Physics Models
 
     def _heuristic_step_agents(
         self, state: dict, action: jax.Array, _max_thrust_unused: float
     ) -> dict:
-        """Apply heuristic setpoint-based autopilot physics for scripted agents.
+        """Advance aircraft using heading, speed, and altitude setpoints.
 
-        This physics model implements a simplified autopilot system where actions directly
-        command desired heading, speed, and altitude setpoints. First-order controllers
-        with rate limits drive the aircraft toward these setpoints, making it easier to
-        script rule-based opponent behaviors without worrying about detailed control inputs.
+        Actions in ``[-1, 1]`` map to headings in ``[-pi, pi]``, speeds in
+        ``[v_min, v_max]`` m/s, and altitudes in ``[0, z_max]`` km. A rate-limited
+        heading controller, cascaded altitude controller, and first-order speed
+        response determine the trajectory. Bank and load factor are inferred from
+        the commanded rates; control-surface fields are display indicators.
 
-        Physics Model Overview:
-            Unlike the learnable physics model (_step_agents), this heuristic model:
-            - **Direct setpoints**: Actions specify target heading [-180°, 180°], target speed
-              [v_min, v_max], and target altitude [0, z_max] rather than control surface rates.
-            - **Automatic control**: Built-in controllers handle the details of achieving
-              setpoints while respecting rate limits and physical constraints.
-            - **Coordinated flight**: Automatically computes proper bank angle and load factor
-              for coordinated turns based on desired heading rate.
-            - **Energy management**: Gravity effects on speed are handled automatically during
-              climbs and dives.
-
-            This model is preserved for backward compatibility and for implementing simple
-            rule-based/scripted opponents (e.g., "fly toward nearest enemy at constant altitude").
-
-        Control Scheme (actions in [-1, 1]):
-            - **Heading setpoint**: Maps to absolute heading command [-π, π] radians
-            - **Speed setpoint**: Maps to desired speed [v_min, v_max] m/s
-            - **Altitude setpoint**: Maps to desired altitude [0, z_max] km
-
-        Controller Architecture:
-            1. **Heading controller**: Proportional controller with rate limits
-               - Computes heading error and commands turn rate
-               - Rate-limited to realistic yaw rates
-
-            2. **Altitude controller**: Cascaded altitude → flight path angle controller
-               - Altitude error → desired climb rate (with limits)
-               - Climb rate → desired flight path angle via arctan
-               - First-order lag filter for smooth transitions
-
-            3. **Speed controller**: First-order speed tracking with gravity compensation
-               - Exponential convergence to target speed
-               - Gravity component: lose speed climbing, gain speed diving
-
-            4. **Load factor inference**: Derives bank angle and G-load from kinematics
-               - Uses turn coordination equations to compute required roll
-               - Calculates load factor from vertical and lateral accelerations
-
-        Design Goals:
-            - Simple scripted behaviors: Easy to command "fly to waypoint" or "intercept target"
-            - Stable at 10 Hz: Properly scaled dynamics for dt=0.1s timesteps
-            - Backward compatible: Maintains behavior of older checkpoint agents
-            - Automatic coordination: Handles turn coordination without manual control
-
-        Physics Verification (10 Hz):
-            ✓ All time constants use exponential blends: (1 - exp(-dt/τ))
-            ✓ Rate integrations properly scaled by dt
-            ✓ Gravity acceleration properly scaled by dt
-            ✓ Position kinematics properly scaled by dt
-            → Confirmed stable and correct at dt=0.1s (10 Hz)
-
-        Args:
-            state: Agent state dictionary with position, velocity, angles, health, alive status.
-            action: Action array [heading_setpoint, speed_setpoint, altitude_setpoint] in [-1, 1].
-            _max_thrust_unused: Thrust parameter (unused in this autopilot model).
-
-        Returns:
-            Updated state dictionary with new positions, velocities, angles, and derived quantities.
+        ``_max_thrust_unused`` is accepted by the shared flight-model interface but
+        does not affect this model.
         """
 
-        # --- Helper Functions --- #
+        # Helper Functions
 
         def wrap_pi(angle):
-            """Wrap angle to [-π, π] for continuous angle representation."""
+            """Wrap angles to the half-open interval [-pi, pi)."""
             return (angle + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
 
-        # --- Environment Parameters (with fallbacks for backward compatibility) --- #
+        # Time, speed, and altitude limits
 
-        dt = getattr(self, "time_delta", 1.0)  # s - timestep (should be 0.1s for 10 Hz)
+        dt = getattr(self, "time_delta", 1.0)  # s
         g = getattr(self, "g", 9.81)  # m/s² - gravitational acceleration
         v_min = getattr(self, "v_min", 100.0)  # m/s - minimum airspeed
         v_max = getattr(self, "v_max", 480.0)  # m/s - maximum airspeed
         z_max = getattr(self, "z_max", 15.0)  # km - maximum altitude
 
-        # --- State Unpacking --- #
+        # State Unpacking
 
         # Position (km)
         x, y, z = state["x"], state["y"], state["z"]
@@ -510,7 +443,7 @@ class AeroJAX:
         # Previous throttle command for smooth throttle transitions
         throttle_prev = state.get("thr_cmd", jnp.full_like(x, 0.5))
 
-        # --- Action Decoding (Setpoints) --- #
+        # Action Decoding (Setpoints)
 
         action_clipped = jnp.clip(action, -1.0, 1.0)
 
@@ -523,14 +456,14 @@ class AeroJAX:
         # Altitude setpoint: [-1, 1] → [0, z_max] km
         altitude_setpoint = 0.5 * (action_clipped[..., 2] + 1.0) * z_max
 
-        # --- Heading Controller (Proportional with Rate Limits) --- #
+        # Heading Controller (Proportional with Rate Limits)
         # Proportional controller: commands turn rate proportional to heading error
         # Rate-limited to prevent unrealistic instantaneous turns
 
         heading_gain = jnp.asarray(1.2)  # 1/s - proportional gain
         max_heading_rate = jnp.asarray(0.8)  # rad/s - maximum turn rate (~46°/s)
 
-        # Compute shortest-path heading error (wrapped to [-π, π])
+        # Compute shortest-path heading error in [-pi, pi).
         heading_error = wrap_pi(heading_setpoint - heading)
 
         # Command heading rate (proportional control with saturation)
@@ -541,7 +474,7 @@ class AeroJAX:
         # Integrate heading rate
         heading_next = wrap_pi(heading + dt * heading_rate_cmd)
 
-        # --- Altitude Controller (Cascaded: Altitude → Climb Rate → Flight Path Angle) --- #
+        # Altitude Controller (Cascaded: Altitude → Climb Rate → Flight Path Angle)
         # Two-stage cascade:
         # 1. Altitude error → Desired climb rate (proportional with limits)
         # 2. Desired climb rate → Desired flight path angle (kinematic conversion)
@@ -558,9 +491,7 @@ class AeroJAX:
             altitude_gain * altitude_error, -max_climb_rate_kms, max_climb_rate_kms
         )
 
-        # Apply kinematic constraint: climb rate cannot exceed what's achievable at current speed
-        # w = V·sin(γ), so γ_max determines w_max
-        # Use a safety factor (0.90) to keep within comfortable flight path angle limits
+        # Bound the climb command using the tangent-based flight-path approximation below.
         v_safe = jnp.maximum(v, 150.0)  # Minimum speed for flight path angle calculation
         flight_path_angle_limit = 0.90 * self.flight_path_angle_max  # rad - conservative limit
         max_achievable_climb_kms = (v_safe * jnp.tan(flight_path_angle_limit)) / 1000.0
@@ -587,7 +518,7 @@ class AeroJAX:
             dt, 1e-6
         )
 
-        # --- Speed Controller (First-Order Tracking with Gravity Compensation) --- #
+        # Speed Controller (First-Order Tracking with Gravity Compensation)
         # Exponentially converge to target speed while accounting for gravity effects
 
         speed_time_constant = jnp.asarray(1.0)  # s - speed response time constant
@@ -608,22 +539,15 @@ class AeroJAX:
             v + speed_blend * (speed_setpoint - v) + gravity_speed_change, v_min, v_max
         )
 
-        # --- Load Factor and Bank Angle (Kinematic Inference) --- #
-        # Infer the required bank angle and load factor from the commanded maneuver
-        # using coordinated turn equations. This ensures realistic G-loads and roll angles.
-
-        # For coordinated turn with changing flight path angle:
-        # Vertical acceleration component: a_z = g·[cos(γ) + (V/g)·γ̇]
-        # Lateral acceleration component: a_y = (V·cos(γ)/g)·ψ̇
-        # Load factor: n = √(a_z² + a_y²) / g
-        # Bank angle: φ = arctan(a_y / a_z)
+        # Load Factor and Bank Angle (Kinematic Inference)
+        # Dimensionless normal and lateral load components determine bank and load factor.
 
         V_safe = jnp.maximum(v_next, 1.0)  # Avoid division by zero
 
-        # Vertical acceleration component (in g's, excluding gravity)
+        # Normal load component: cos(gamma) + (V/g) * gamma_rate
         accel_z_component = jnp.cos(flight_path_angle_next) + (V_safe / g) * flight_path_angle_rate
 
-        # Lateral acceleration component (in g's) from turn rate
+        # Lateral load component: (V * cos(gamma) / g) * heading_rate
         accel_y_component = (V_safe * jnp.cos(flight_path_angle_next) / g) * heading_rate_cmd
 
         # Total load factor (Pythagorean combination)
@@ -632,7 +556,7 @@ class AeroJAX:
         # Bank angle (roll) from lateral vs vertical acceleration
         roll_angle = jnp.arctan2(accel_y_component, accel_z_component)
 
-        # --- Angle of Attack (Estimated from Load Factor) --- #
+        # Angle of Attack (Estimated from Load Factor)
         # Approximate angle of attack based on load factor
         # Higher G-load requires higher AoA to generate lift
 
@@ -650,13 +574,13 @@ class AeroJAX:
             self.pitch_angle_max,
         )
 
-        # --- Kinematics (Position Integration) --- #
+        # Kinematics (Position Integration)
         # Compute velocity components and integrate position
 
         # Horizontal velocity component (m/s)
         velocity_horizontal = v_next * jnp.cos(flight_path_angle_next)
 
-        # Velocity components in body axes (m/s)
+        # World-frame velocity components (m/s)
         vx_ms = velocity_horizontal * jnp.cos(heading_next)
         vy_ms = velocity_horizontal * jnp.sin(heading_next)
         vz_ms = v_next * jnp.sin(flight_path_angle_next)
@@ -671,7 +595,7 @@ class AeroJAX:
         y_next = y + dt * vy_kms
         z_next = z + dt * vz_kms
 
-        # --- Control Surface Indicators (for visualization/logging) --- #
+        # Control Surface Indicators (for visualization/logging)
         # Compute "virtual" control surface deflections for display purposes
         # These don't affect the physics but help visualize what the autopilot is doing
 
@@ -695,8 +619,8 @@ class AeroJAX:
         # Reference: n=6g → full pull (5g above 1g baseline)
         elevator_cmd = jnp.clip((load_factor - 1.0) / 5.0, -1.0, 1.0)
 
-        # --- Dead Agent Masking --- #
-        # Freeze state of dead agents (alive=0) to their previous values
+        # Dead Agent Masking
+        # Preserve the selected fields below for dead aircraft.
 
         x_next = alive * x_next + (1.0 - alive) * state["x"]
         y_next = alive * y_next + (1.0 - alive) * state["y"]
@@ -712,7 +636,6 @@ class AeroJAX:
         )
         throttle_cmd = alive * throttle_cmd + (1.0 - alive) * throttle_prev
 
-        # --- Return Updated State --- #
         return {
             "x": x_next,
             "y": y_next,
@@ -737,73 +660,29 @@ class AeroJAX:
         }
 
     def _step_agents(self, state: dict, action: jax.Array, max_thrust: float) -> dict:
-        """Apply arcade-style 3D flight physics with decoupled attitude and velocity.
+        """Advance aircraft using aileron, elevator, and throttle inputs.
 
-        This physics model implements a simplified yet intuitive flight dynamics system where
-        the aircraft's nose direction (attitude) can temporarily diverge from its velocity
-        direction (flight path), enabling realistic pointing maneuvers and post-stall dynamics.
+        Actions in ``[-1, 1]`` command roll rate, angle-of-attack rate, and thrust.
+        Attitude and velocity direction evolve separately: velocity aligns toward
+        the nose under gravity and angular limits. Speed integrates thrust, drag,
+        and gravity before position is advanced. ``max_thrust`` scales propulsion.
 
-        Physics Model Overview:
-            The model separates two key concepts:
-            - **Attitude (nose direction)**: Controlled by roll, pitch, and heading angles.
-              Represents where the aircraft is pointing.
-            - **Velocity direction (flight path)**: The actual direction of motion through space.
-              Gradually aligns with attitude via aerodynamic forces.
-
-            Key state variables:
-            - flight_path_angle (γ): Vertical angle of velocity vector (climb/dive angle)
-            - angle_of_attack (α): Nose pitch offset from flight path (lift-generating angle)
-            - pitch (θ): Absolute nose pitch = flight_path_angle + angle_of_attack
-            - roll (φ): Bank angle for coordinated turns
-            - heading (ψ): Horizontal nose direction
-
-        Control Scheme (actions in [-1, 1]):
-            - **Aileron**: Commands roll rate (rad/s). Controls bank angle for turning.
-            - **Elevator**: Commands angle_of_attack rate (rad/s). Controls pull/push relative
-              to flight path, generating lift and normal acceleration.
-            - **Throttle**: Commands thrust fraction [0, 1]. Controls longitudinal acceleration.
-
-        Energy Management:
-            Speed changes due to:
-            - Thrust: Propulsion force (scaled by max_thrust for heterogeneous agents)
-            - Parasitic drag: Baseline aerodynamic resistance
-            - Induced drag: Energy bleed from sustained high-G turns (proportional to load factor)
-            - Gravity: Energy gain when diving, loss when climbing
-
-        Dynamics:
-            1. Roll dynamics: Direct rate integration with bank limits
-            2. Speed dynamics: Energy equation with thrust, drag, and gravity
-            3. Heading dynamics: Coordinated turn approximation from bank angle
-            4. Velocity direction: Gradual alignment toward nose + gravity pull + flight limits
-            5. Position: Kinematic integration of velocity vector
-
-        Design Goals:
-            - Arcade-friendly: Stable, learnable controls for RL agents
-            - Physically motivated: Key flight concepts (energy, lift, turns) are represented
-            - Smooth at 10 Hz: Numerically stable with dt=0.1s timesteps
-            - Pointing allowed: Nose can lead velocity for realistic combat maneuvering
-
-        Args:
-            state: Agent state dictionary with position, velocity, angles, health, alive status.
-            action: Action array [aileron, elevator, throttle] with values in [-1, 1].
-            max_thrust: Per-agent thrust multiplier for heterogeneous capabilities.
-
-        Returns:
-            Updated state dictionary with new positions, velocities, angles, and derived quantities.
+        Positions use kilometres, velocity components use metres per second, and
+        angles use radians.
         """
 
-        # --- Helper Functions --- #
+        # Helper Functions
 
         def wrap_pi(angle):
-            """Wrap angle to [-π, π] for continuous angle representation."""
+            """Wrap angles to the half-open interval [-pi, pi)."""
             return (angle + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
 
         def normalize(vec, eps: float = 1e-8):
-            """Normalize vector to unit length, avoiding division by zero."""
+            """Scale vectors by their length plus ``eps``."""
             norm = jnp.linalg.norm(vec, axis=-1, keepdims=True)
             return vec / (norm + eps)
 
-        # --- State Unpacking --- #
+        # State Unpacking
 
         # Position (km)
         x, y, z = state["x"], state["y"], state["z"]
@@ -815,7 +694,7 @@ class AeroJAX:
         pitch = state["pitch"]
         alive = state["alive"]
 
-        # Velocity vector (m/s) - backward compatible with older checkpoints
+        # World-frame velocity (m/s), reconstructed if components are absent
         if "vx" in state:
             vx, vy, vz = state["vx"], state["vy"], state["vz"]
         else:
@@ -826,14 +705,14 @@ class AeroJAX:
             vy = v_horizontal * jnp.sin(heading)
             vz = v * jnp.sin(flight_path_angle)
 
-        # --- Action Decoding --- #
+        # Action Decoding
 
         action_clipped = jnp.clip(action, -1.0, 1.0)
         aileron_cmd = action_clipped[..., 0]  # Roll rate command
         elevator_cmd = action_clipped[..., 1]  # Angle of attack rate command
         throttle_cmd = action_clipped[..., 2]  # Thrust command
 
-        # --- Control Command Processing --- #
+        # Control Command Processing
 
         # Aileron → Roll rate (rad/s)
         roll_rate_cmd = aileron_cmd * self.roll_rate_max
@@ -849,12 +728,12 @@ class AeroJAX:
         # Throttle → Thrust fraction [0, 1]
         thrust_fraction = 0.5 * (throttle_cmd + 1.0)
 
-        # --- Roll Dynamics (Bank Angle) --- #
+        # Roll Dynamics (Bank Angle)
         # Integrate roll rate and clamp to maximum bank angle
         roll_next = wrap_pi(roll + roll_rate_cmd * self.time_delta)
         roll_next = jnp.clip(roll_next, -self.roll_cmd_max, self.roll_cmd_max)
 
-        # --- Speed Dynamics (Energy Equation) --- #
+        # Speed Dynamics (Energy Equation)
         # Speed changes based on thrust, drag, and gravity components
 
         # Thrust acceleration (m/s²)
@@ -896,15 +775,15 @@ class AeroJAX:
         )
         v_next = jnp.clip(v + total_acceleration * self.time_delta, self.v_min, self.v_max)
 
-        # --- Heading Dynamics (Yaw from Coordinated Turn) --- #
+        # Heading Dynamics (Yaw from Coordinated Turn)
         # Arcade approximation: heading rate from bank angle (coordinated turn)
-        # For banked turn: ψ̇ = (g·tan(φ)) / V
+        # Heading rate: ψ̇ = -turn_gain · g · tan(φ) / V
         v_safe = jnp.maximum(v_next, 1.0)  # Avoid division by zero
         heading_rate = -self.turn_gain * self.g * jnp.tan(roll_next) / v_safe
         heading_rate = jnp.clip(heading_rate, -self.max_yaw_rate, self.max_yaw_rate)
         heading_next = wrap_pi(heading + heading_rate * self.time_delta)
 
-        # --- Velocity Direction Evolution --- #
+        # Velocity Direction Evolution
         # The velocity direction evolves based on:
         # 1. Previous velocity direction
         # 2. Gravity pull (downward bias)
@@ -967,7 +846,7 @@ class AeroJAX:
             axis=-1,
         )
 
-        # --- Angle of Attack Dynamics --- #
+        # Angle of Attack Dynamics
         # Elevator commands change angle of attack (nose pitch relative to flight path)
         # This generates lift and normal acceleration for maneuvering
 
@@ -993,7 +872,7 @@ class AeroJAX:
         )
         pitch_next = jnp.clip(pitch_next, -jnp.deg2rad(89.5), jnp.deg2rad(89.5))
 
-        # --- Nose Direction (Forward Vector from Attitude) --- #
+        # Nose Direction (Forward Vector from Attitude)
         # Compute 3D forward vector from heading and pitch angles
         cos_pitch_next = jnp.cos(pitch_next)
         sin_pitch_next = jnp.sin(pitch_next)
@@ -1008,13 +887,13 @@ class AeroJAX:
             axis=-1,
         )
 
-        # --- Velocity Alignment Toward Nose (Aerodynamic Coupling) --- #
+        # Velocity Alignment Toward Nose (Aerodynamic Coupling)
         # Velocity gradually aligns with nose direction (simulates aerodynamic forces)
         # Uses exponential blend for smooth, dt-consistent behavior
         alignment_blend = 1.0 - jnp.exp(-self.align_rate * self.time_delta)
         velocity_dir = normalize(velocity_dir + alignment_blend * (forward_vector - velocity_dir))
 
-        # --- Misalignment Clamping (Prevent Excessive Divergence) --- #
+        # Misalignment Clamping (Prevent Excessive Divergence)
         # Limit the angle between nose and velocity to max_nose_vel_angle
         # Uses spherical linear interpolation (SLERP) only when needed
 
@@ -1038,7 +917,7 @@ class AeroJAX:
 
         velocity_dir = jnp.where(needs_clamping[..., None], velocity_dir_clamped, velocity_dir)
 
-        # --- Re-enforce Flight Path Angle Limits (Part 2) --- #
+        # Re-enforce Flight Path Angle Limits (Part 2)
         # After alignment/clamping, re-apply flight path limits to maintain consistency
 
         velocity_horizontal_norm2 = jnp.linalg.norm(velocity_dir[..., :2], axis=-1)
@@ -1073,7 +952,7 @@ class AeroJAX:
         )
         pitch_next = jnp.clip(pitch_next, -jnp.deg2rad(89.5), jnp.deg2rad(89.5))
 
-        # --- Heading-Track Coupling --- #
+        # Heading-Track Coupling
         # Softly pull nose heading toward velocity track to reduce drift at 10 Hz
         # Still allows pointing maneuvers, just prevents excessive divergence
         heading_track_blend = 1.0 - jnp.exp(-self.hdg_track_rate * self.time_delta)
@@ -1083,7 +962,7 @@ class AeroJAX:
             heading_next,
         )
 
-        # --- Final Misalignment Check (After Heading Coupling) --- #
+        # Final Misalignment Check (After Heading Coupling)
         # Recompute forward vector with updated heading and re-apply misalignment clamp
 
         cos_pitch_final = jnp.cos(pitch_next)
@@ -1124,20 +1003,20 @@ class AeroJAX:
             needs_clamping_final[..., None], velocity_dir_clamped_final, velocity_dir
         )
 
-        # --- Velocity Vector Reconstruction --- #
+        # Velocity Vector Reconstruction
         # Combine speed magnitude with finalized velocity direction
         velocity_vector_next = v_next[..., None] * velocity_dir
         vx_next = velocity_vector_next[..., 0]
         vy_next = velocity_vector_next[..., 1]
         vz_next = velocity_vector_next[..., 2]
 
-        # --- Position Integration --- #
+        # Position Integration
         # Integrate velocity to update position (convert m/s to km/s with 0.001 factor)
         x_next = x + vx_next * self.time_delta * 0.001  # km
         y_next = y + vy_next * self.time_delta * 0.001  # km
         z_next = z + vz_next * self.time_delta * 0.001  # km
 
-        # --- Derived State Variables --- #
+        # Derived State Variables
         # Compute flight path angle and angle of attack from final velocity and pitch
         flight_path_angle_next = jnp.arcsin(
             jnp.clip(vz_next / jnp.maximum(v_next, 1e-6), -1.0, 1.0)
@@ -1147,8 +1026,8 @@ class AeroJAX:
         # Load factor for observations and logging (from coordinated turn model)
         load_factor_next = load_factor
 
-        # --- Dead Agent Masking --- #
-        # Freeze state of dead agents (alive=0) to their previous values
+        # Dead Agent Masking
+        # Preserve the selected fields below for dead aircraft.
         x_next = alive * x_next + (1.0 - alive) * x
         y_next = alive * y_next + (1.0 - alive) * y
         z_next = alive * z_next + (1.0 - alive) * z
@@ -1169,7 +1048,6 @@ class AeroJAX:
             "n", jnp.ones_like(alive)
         )
 
-        # --- Return Updated State --- #
         return {
             "x": x_next,
             "y": y_next,
@@ -1208,33 +1086,26 @@ class AeroJAX:
             operand=None,
         )
 
-    # --- Main Environment API --- #
+    # Main Environment API
 
     def step(self, states: tuple[dict, dict], actions: jax.Array | int, key: jax.Array):
-        """Execute one timestep of the environment dynamics.
-
-        This method advances the environment by one timestep, updating agent physics,
-        checking for detections/damage/collisions, computing rewards, and generating
-        new observations.
+        """Advance dynamics, combat, rewards, and observations by one timestep.
 
         Args:
-            states: Tuple of (agent_states, map_state) dictionaries containing full
-                environment state.
-            actions: Action array of shape (n_agents, 3) with values in [-1, 1].
-            key: JAX random key for stochastic elements.
+            states: ``(aircraft, map)`` dictionaries from reset or a previous step.
+            actions: Joint controls of shape ``(n_agents, 3)``, clipped to [-1, 1].
+                Each team's flight model determines their meaning.
+            key: Random key for sensing, communication, and waypoint sampling.
 
         Returns:
-            Tuple of (obs, next_states, reward, dones, episode_done):
-                - obs: Observation array of shape (n_agents, obs_dim)
-                - next_states: Updated (agent_states, map_state) tuple
-                - reward: Reward array of shape (n_agents,)
-                - dones: Boolean array of shape (n_agents,) indicating dead agents
-                - episode_done: Boolean scalar indicating episode termination
+            ``(observation, next_states, reward, dones, episode_done)``. Observations
+            have shape ``(n_agents, obs_dim)``; rewards and death flags have shape
+            ``(n_agents,)``. Episode completion is a separate boolean scalar.
         """
-        # --- Pre-process actions --- #
+        # Pre-process actions
         actions = jnp.clip(actions, -1.0, 1.0)
 
-        # --- Step through individual agent physics models --- #
+        # Step through individual agent physics models
         agent_states, map_state = states
         agent_states = self._v_step_models(
             agent_states,
@@ -1257,7 +1128,7 @@ class AeroJAX:
         alive_team0_pre = jnp.sum(alive * (teams == 0))
         alive_team1_pre = jnp.sum(alive * (teams == 1))
 
-        # --- Check waypoint status, if enabled --- #
+        # Check waypoint status, if enabled
         hit_waypoint = 0
         waypoint_location = map_state["waypoint_location"]
         waypoint_enabled = map_state["waypoint_enabled"]
@@ -1298,7 +1169,7 @@ class AeroJAX:
             waypoint_enabled = jnp.maximum(waypoint_enabled, 0)
             waypoint_enabled = waypoint_enabled + waypoint_appear * new_waypoint_time
 
-        # --- Check if any agents are out of bounds --- #
+        # Check if any agents are out of bounds
         out_of_bounds = (
             (x < 0)
             | (x > self.limits[0])
@@ -1309,7 +1180,7 @@ class AeroJAX:
         )
         alive = alive * (1 - out_of_bounds)
 
-        # --- Check collisions --- #
+        # Check collisions
         dx = x[:, None] - x[None, :]
         dy = y[:, None] - y[None, :]
         dz = z[:, None] - z[None, :]
@@ -1324,7 +1195,7 @@ class AeroJAX:
         collided = jnp.sum(collided, axis=1) > 0
         alive = alive * (1 - collided)
 
-        # --- Check obstacle collisions --- #
+        # Check obstacle collisions
         boxes = self._maps["boxes"][map_state["map_idx"]]
         hit_box = (
             (x[:, None] > boxes[None, :, 0])
@@ -1336,7 +1207,7 @@ class AeroJAX:
         hit_box = hit_box.astype(jnp.float32)
         alive = alive * (1 - hit_box)
 
-        # --- Check detection and damage --- #
+        # Check detection and damage
         dist_3d = dx * dx + dy * dy + dz * dz
         very_close = (dist_3d) < self.very_close_cone_depth
 
@@ -1401,7 +1272,7 @@ class AeroJAX:
             jnp.abs(pitch_error) <= self.damage_cone_vertical_angle / 2
         )
 
-        # Normalized distance scores: 0 = at sensor/weapon, 1 = at max range
+        # Squared distance ratios: zero at the observer, one at the maximum range.
         distance_ratio_view = dist_3d / self.view_range_sq
         distance_ratio_damage = dist_3d / self.damage_range_sq
 
@@ -1414,7 +1285,7 @@ class AeroJAX:
                 stochastic_detection_key, shape=detection_probability.shape
             )
             stochastic_detected = detection_probability < random_threshold
-            # Always detect targets in weapon cone within range (high fidelity)
+            # Always detect targets in the weapon cone within sensor range.
             stochastic_detected = stochastic_detected | (
                 (distance_ratio_view <= 1.0) & in_damage_cone
             )
@@ -1494,16 +1365,10 @@ class AeroJAX:
 
         if self.reward_defeat_one_opponent > 0:
             reward_defeat_one_opponent = (
-                (alive_team0 - alive_team0_pre)  #  * 0.5
-                * (teams == 0)
-                * alive
-                / (alive_team0 + 1)
+                (alive_team0 - alive_team0_pre) * (teams == 0) * alive / (alive_team0 + 1)
                 - (alive_team1 - alive_team1_pre) * (teams == 0) * alive / (alive_team0 + 1)
                 - (alive_team0 - alive_team0_pre) * (teams == 1) * alive / (alive_team1 + 1)
-                + (alive_team1 - alive_team1_pre)  #  * 0.5
-                * (teams == 1)
-                * alive
-                / (alive_team1 + 1)
+                + (alive_team1 - alive_team1_pre) * (teams == 1) * alive / (alive_team1 + 1)
             )
             reward = reward + self.reward_defeat_one_opponent * reward_defeat_one_opponent
             reward_info["reward_defeat_one_opponent"] = (
@@ -1511,8 +1376,7 @@ class AeroJAX:
             )
 
         if self.reward_detection > 0:
-            # Positive reward for detecting other agents
-            # Negative reward for being detected (weighted less than detecting to encourage exploration)
+            # Reward detections and penalize exposure at a lower weight.
             reward_detection = (
                 0.5 * enemies_detected_count * self.time_delta * alive
                 - 0.2 * detected_by_count * self.time_delta * alive
@@ -1521,9 +1385,7 @@ class AeroJAX:
             reward_info["reward_detection"] = self.reward_detection * reward_detection
 
         if self.reward_damage > 0:
-            # Positive reward for dealing damage to other agents
-
-            # Negative reward for taking damage from other agents
+            # Reward damage dealt and penalize damage received at half weight.
             reward_damage = (
                 damage_dealt_to_enemies * self.time_delta * alive
                 - 0.5 * damage_received_per_agent * self.time_delta * alive
@@ -1536,9 +1398,6 @@ class AeroJAX:
             reward_idle = 0.01 * self.time_delta * alive
             reward = reward - self.reward_idle * reward_idle
             reward_info["reward_idle"] = -self.reward_idle * reward_idle
-
-        # Negative reward for collisions, going out of bounds and hitting boxes
-        # Negative reward for dying (health drops to 0)
 
         if self.reward_collision_agent > 0:
             reward_collision_agent = collided
@@ -1561,16 +1420,15 @@ class AeroJAX:
                 -self.reward_agent_disabled * reward_agent_disabled
             )
 
-        # Positive reward for winning the game (weighted by number of agents alive)
+        # Award each surviving aircraft when the opposing team has been eliminated.
         game_won_reward = (alive_team1 == 0) * (teams == 0) * alive + (alive_team0 == 0) * (
             teams == 1
         ) * alive
-        # Enable curriculum learning by scaling the auxiliary reward
-        # if aux factor is set to zero only the end of the winning of the game will give a reward
+        # Scale auxiliary terms separately from the elimination bonus.
         reward = map_state["aux_rewards_factor"] * reward + self.reward_game_won * game_won_reward
         reward_info["reward_game_won"] = self.reward_game_won * game_won_reward
 
-        # normalize reward to number of agents. Make the reward in a similar level for different number of agents
+        # Normalize by both teams' combined aircraft count.
         if self.divide_reward_by_team_size:
             reward = reward / num_agents
         reward = reward * alive_pre  # if agent was already dead, reward is zero
@@ -1617,35 +1475,30 @@ class AeroJAX:
         return obs, next_states, reward, dones, episode_done
 
     def get_dones(self, states):
-        """Get agent alive status from states.
+        """Return alive flags, despite the method name.
 
-        Args:
-            states: Tuple of (agent_states, map_state).
-
-        Returns:
-            Array of alive flags for all agents.
+        For per-aircraft death flags, use the ``dones`` result returned by ``step``.
         """
         return states[0]["alive"]
 
     def get_observation(self, states: tuple[dict, dict], has_detected, took_damage, rng, agent_id):
-        """Generate observation vector for a single agent.
+        """Build one aircraft's observation, with ego first and contacts by distance.
 
-        Constructs the observation in the agent's body frame, including:
-            - Sorted list of detected agents (closest first, then by distance)
-            - Position, velocity, heading, health of detected agents
-            - Agent type one-hot encoding
-            - Ego-specific features (attitude angles, roll)
-            - Optional waypoint and obstacle information
+        Each aircraft slot contains seen status, relative team, position, heading,
+        speed, health, and one-hot type. Ego position, heading, and speed are absolute;
+        contact positions use the ego body frame and visibility masking. Four ego
+        attitude features follow the aircraft slots, then optional waypoint and
+        obstacle features.
 
         Args:
-            states: Tuple of (agent_states, map_state).
-            has_detected: Detection matrix of shape (n_agents, n_agents).
-            took_damage: Boolean array indicating which agents took damage this step.
-            rng: JAX random key for stochastic communication.
-            agent_id: Index of the agent to generate observation for.
+            states: ``(aircraft, map)`` state dictionaries.
+            has_detected: Detection matrix indexed by target row and observer column.
+            took_damage: Accepted by the observation interface; currently unused.
+            rng: Random key for communication.
+            agent_id: Aircraft index whose observation is requested.
 
         Returns:
-            Observation vector of shape (obs_dim,) in agent's body frame.
+            A vector of shape ``(obs_dim,)`` after detection sharing.
         """
         agent_states, map_state = states
         num_agents = agent_states["x"].shape[0]
@@ -1660,7 +1513,7 @@ class AeroJAX:
             jnp.square(x[agent_id] - x) + jnp.square(y[agent_id] - y) + jnp.square(z[agent_id] - z)
         )
 
-        # --- Determine comms --- #
+        # Determine comms
         if self.use_stochastic_comm:
             # Scale distance by max communication range, can be greater than 1 which is clipped
             rescaled_distance = distance / self.max_communication_range
@@ -1673,28 +1526,20 @@ class AeroJAX:
             rand = jax.random.uniform(rng, shape=rescaled_distance.shape, dtype=jnp.float32)
             communicate = rescaled_distance <= rand
 
-            # Only pass through detections from allies that you can communicate with
-            # `has_detected + eye` is saying take all direct detections, and also treat
-            # each observer as if they at least ‘detect themselves’ on their own column
-            # Remember, columns are observers, rows are targets
-            # Multiplying this by `communicate` therefore gives us both direct ally info
-            # and whatever that ally is seeing, if they're within communication range
+            # Rows are targets and columns are observers. Add observer self-visibility,
+            # then retain reports from living allies that can communicate with ego.
             seen = (has_detected + jnp.eye(has_detected.shape[0], dtype=jnp.float32)) * communicate
         else:
-            # Only pass through detections from allies that you can communicate with
+            # Combine all detections with living teammate self-visibility.
             seen = has_detected + jnp.eye(has_detected.shape[0], dtype=jnp.float32) * (
                 teams[agent_id] == teams[None, :]
             ) * (alive[None, :] > 0)
 
-        # This collapses the matrix to "which targets do I know about right now, either
-        # because I saw them myself, or an in-comms ally told me". This is because we sum
-        # over columns, which is the observer axis that's already been filtered by `communicate`,
-        # making sure the sum operation only takes into account comms-range observers and
-        # their visibility status on their targets.
+        # A target is visible if any retained observer reports it.
         seen = jnp.sum(seen, axis=1) > 0
 
-        # --- Sort indices so ego is first and nearest visible agents follow --- #
-        # Use the "seen" status to set unseen agents' distances as infinite so they get placed last after sorting
+        # Sort indices so ego is first and nearest visible agents follow
+        # Rank unseen aircraft after visible aircraft using a value beyond the arena diagonal.
         ranking = jnp.where(
             seen,
             distance,
@@ -1705,7 +1550,7 @@ class AeroJAX:
         # Sort agent rankings; order is ego -> seen agents by order of distance -> unseen agents
         sorted_indices = jnp.argsort(ranking).flatten()
 
-        # --- Build relative features --- #
+        # Build relative features
         relative_team = (teams == teams[agent_id]).astype(jnp.float32)
         # Get positions of other agents relative to ego agent
         relative_x = agent_states["x"] - agent_states["x"][agent_id]
@@ -1758,7 +1603,7 @@ class AeroJAX:
         relative_heading = relative_heading.at[agent_id].set(agent_states["heading"][agent_id])
         relative_v = relative_v.at[agent_id].set(agent_states["v"][agent_id])
 
-        # --- Build observation vector for detected agents --- #
+        # Build observation vector for detected agents
         # Binary flag indicating whether agent is detected/known
         seen_obs = seen[sorted_indices][: self.max_agent_in_vec_obs][..., None]
         # Binary flag indicating whether detected agent is on same team
@@ -1814,7 +1659,7 @@ class AeroJAX:
         )
         vector_obs = vector_obs.flatten()
 
-        # --- Build "ego-specific" observations --- #
+        # Build "ego-specific" observations
         ego_specific_obs = jnp.array(
             [
                 (agent_states["angle_of_attack"][agent_id] - self.angle_of_attack_min)
@@ -1828,7 +1673,7 @@ class AeroJAX:
         )
         vector_obs = jnp.concatenate([vector_obs, ego_specific_obs])
 
-        # --- Build optional waypoint/box obs --- #
+        # Build optional waypoint/box obs
         additional_obs = []
         if self.enable_waypoints:
             wp_normalizer_sub = jnp.array(
@@ -1871,24 +1716,13 @@ class AeroJAX:
 
         return vector_obs
 
-    # --- Utility Methods --- #
+    # Utility Methods
 
     def get_render_data(self, states: tuple[dict, dict]):
-        """Extract lightweight snapshot of agent states for visualization.
+        """Return aircraft IDs, teams, alive flags, positions, and headings.
 
-        Returns minimal data needed for rendering: positions, headings, teams, alive status.
-        This method is JIT-compiled and returns only serializable arrays.
-
-        Args:
-            states: Tuple of (agent_states, map_state).
-
-        Returns:
-            Dictionary with keys:
-                - agent_id: Agent indices
-                - team: Team assignments
-                - alive: Alive status
-                - x, y, z: 3D positions
-                - heading: Agent headings
+        The resulting dictionary contains JAX arrays and can be produced under JIT.
+        Positions are in kilometres and headings are in radians.
         """
         agent_states, _ = states
         x = agent_states["x"]
@@ -1910,43 +1744,25 @@ class AeroJAX:
         return meta
 
     def set_aux_reward_factor(self, state: tuple[dict, dict], aux_rewards_factor):
-        """Set auxiliary reward scaling factor in map state.
+        """Update the map state's auxiliary reward multiplier and return the state.
 
-        This allows dynamic adjustment of auxiliary rewards (detection, damage, idle)
-        during training without affecting game-won rewards.
-
-        Args:
-            state: Tuple of (agent_states, map_state).
-            aux_rewards_factor: Scaling factor for auxiliary rewards.
-
-        Returns:
-            Updated state tuple with modified aux_rewards_factor.
+        Mutates the supplied map dictionary. The multiplier scales all reward terms
+        except the game-won term, before normalization and dead-aircraft masking.
         """
         agent_states, map_states = state
         map_states["aux_rewards_factor"] = aux_rewards_factor
         return (agent_states, map_states)
 
     def reset(self, key: jax.Array) -> tuple[jax.Array, tuple[dict, dict]]:
-        """Reset the environment to initial conditions.
+        """Sample a map and initial aircraft state, then return observations and state.
 
-        Randomly initializes:
-            - Agent positions within team-specific spawn regions
-            - Agent headings based on map configuration
-            - Agent speeds near cruise velocity (290-310 m/s)
-            - Agent attitudes (level flight: roll=0, flight_path_angle=0)
-            - Map selection from available maps
-            - Performs anti-collision resampling (3 iterations)
-
-        Args:
-            key: JAX random key for stochastic initialization.
-
-        Returns:
-            Tuple of (obs, states):
-                - obs: Initial observation array of shape (n_agents, obs_dim)
-                - states: Initial (agent_states, map_state) tuple
+        Positions and headings use team-specific spawn regions. Initial speeds are
+        290--310 m/s, roll and flight-path angle are zero, and angle of attack uses
+        the configured trim value. Three position-resampling passes reduce initial
+        collisions. ``key`` controls all initialization and observation randomness.
         """
 
-        # --- Select map --- #
+        # Select map
         key, map_key = jax.random.split(key, 2)
         n_maps = self._maps["boxes"].shape[0]  # number of map instances
         map_idx = jax.random.randint(map_key, shape=(), minval=0, maxval=n_maps)
@@ -1958,7 +1774,7 @@ class AeroJAX:
             "episode_length": jnp.int32(0),
         }
 
-        # --- Initialize spawn positions --- #
+        # Initialize spawn positions
         key, x_key_team_a, x_key_team_b = jax.random.split(key, 3)
         x = self._per_agent_team * jax.random.uniform(
             x_key_team_a,
@@ -2005,7 +1821,7 @@ class AeroJAX:
         # Keep spawn altitudes safely away from the ground/ceiling.
         z = jnp.clip(z, self.spawn_altitude_min_km, self.spawn_altitude_max_km)
 
-        # --- Initialize headings --- #
+        # Initialize headings
         key, heading_key_team_a, heading_key_team_b = jax.random.split(key, 3)
         heading = self._per_agent_team * jax.random.uniform(
             heading_key_team_a,
@@ -2021,7 +1837,7 @@ class AeroJAX:
             dtype=jnp.float32,
         )
 
-        # --- Initialize speeds --- #
+        # Initialize speeds
         key, speed_key_team_a, speed_key_team_b = jax.random.split(key, 3)
         speed = self._per_agent_team * jax.random.uniform(
             speed_key_team_a,
@@ -2037,21 +1853,22 @@ class AeroJAX:
             dtype=jnp.float32,
         )
 
-        # --- Initialize angles --- #
+        # Initialize angles
         roll = jnp.zeros(self.n_agents, dtype=jnp.float32)
         flight_path_angle = jnp.zeros(self.n_agents, dtype=jnp.float32)
         angle_of_attack = jnp.ones(self.n_agents, dtype=jnp.float32) * self.aoa_trim
         pitch = flight_path_angle + angle_of_attack
-        # Initial velocity vector (m/s). Start aligned with flight-path direction (flight_path_angle) and heading.
+        # Initial velocity vector (m/s). Start aligned with flight-path direction
+        # (flight_path_angle) and heading.
         vxy = speed * jnp.cos(flight_path_angle)
         vx = vxy * jnp.cos(heading)
         vy = vxy * jnp.sin(heading)
         vz = speed * jnp.sin(flight_path_angle)
 
-        # --- Initialize starting Gs --- #
+        # Initialize starting Gs
         n = jnp.ones(self.n_agents, dtype=jnp.float32)
 
-        # --- Initialize stick/throttle controls --- #
+        # Initialize stick/throttle controls
         ail_cmd = jnp.zeros(self.n_agents, dtype=jnp.float32)
         ele_cmd = jnp.zeros(self.n_agents, dtype=jnp.float32)
         thr_cmd = (self.parasitic_drag * jnp.maximum(speed - self.v_min, 0.0)) / (
@@ -2060,7 +1877,7 @@ class AeroJAX:
         thr_cmd = jnp.clip(thr_cmd, 0.0, 1.0)
         thr_cmd = 2.0 * thr_cmd - 1.0
 
-        # --- Anti-collision re-sampling --- #
+        # Anti-collision re-sampling
         # Iteratively resample colliding agents to prevent spawn-kill scenarios
         for _ in range(3):
             safety_margin = 0.2  # km - extra buffer beyond collision radius
@@ -2200,22 +2017,12 @@ class AeroJAX:
         return obs, state
 
     def reset_done_episodes(self, obs, states: tuple[dict, dict], ep_dones, rng_key):
-        """Reset only the episodes that have terminated in a vectorized batch.
+        """Replace completed rows in a batch with fresh observations and states.
 
-        Used for efficient parallel training where multiple environment instances
-        run simultaneously. Only resets environments where ep_dones is True.
-
-        Args:
-            obs: Current observation array of shape (batch_size, n_agents, obs_dim).
-            states: Current states tuple for batch.
-            ep_dones: Boolean array of shape (batch_size,) indicating which
-                episodes are done.
-            rng_key: JAX random key for reset randomization.
-
-        Returns:
-            Tuple of (obs, reset_states):
-                - obs: Observation array with done episodes reset
-                - reset_states: State tuple with done episodes reset
+        A full batch of resets is sampled, then rows are selected using ``ep_dones``.
+        Other rows retain their supplied observations and state. ``obs`` has shape
+        ``(batch_size, n_agents, obs_dim)`` and state leaves have the same batch axis.
+        ``rng_key`` is split into one reset key per row.
         """
         batch_size = ep_dones.shape[0]
         rng_key = jax.random.split(rng_key, batch_size)

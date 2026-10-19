@@ -1,66 +1,30 @@
-"""Utility classes for JAX-based action and observation spaces.
-
-This module provides lightweight implementations of Box and Discrete spaces
-compatible with JAX's functional programming paradigm.
-"""
+"""Lightweight JAX action and observation spaces."""
 
 import jax
 import jax.numpy as jnp
 from jax import Array
 
-# ============================================================================ #
-# --- Space Classes --- #
-# ============================================================================ #
-
 
 class Box:
-    """Continuous multi-dimensional space bounded by low and high values.
-
-    Represents a space where each dimension is bounded by [low, high] values,
-    typically used for continuous control actions or observations.
-
-    Attributes:
-        low: Lower bounds for each dimension (jax.Array).
-        high: Upper bounds for each dimension (jax.Array).
-    """
+    """An array-valued space with elementwise lower and upper bounds."""
 
     def __init__(self, low: Array, high: Array) -> None:
-        """Initialize a Box space.
-
-        Args:
-            low: Array of lower bounds for each dimension.
-            high: Array of upper bounds for each dimension.
-        """
+        """Store the space parameters without validation or conversion."""
         self.low = low
         self.high = high
 
     @property
     def shape(self) -> tuple[int, ...]:
-        """Get the shape of the space.
-
-        Returns:
-            Tuple representing the dimensionality of the space.
-        """
+        """Shape of a sample, taken from the lower-bound array."""
         return self.low.shape
 
     @property
     def dtype(self) -> jnp.dtype:
-        """Get the data type of the space.
-
-        Returns:
-            The dtype of the low array.
-        """
+        """Dtype used when sampling."""
         return self.low.dtype
 
     def sample(self, rng: Array) -> Array:
-        """Sample uniformly from the box space.
-
-        Args:
-            rng: JAX random number generator key.
-
-        Returns:
-            Random sample from the space with shape matching self.shape.
-        """
+        """Draw a uniform sample using the supplied random key."""
         return (
             jax.random.uniform(rng, self.low.shape, self.low.dtype) * (self.high - self.low)
             + self.low
@@ -68,48 +32,22 @@ class Box:
 
 
 class Discrete:
-    """Discrete space with n possible integer values [0, n-1].
-
-    Represents a space with a finite number of discrete choices,
-    typically used for discrete actions.
-
-    Attributes:
-        n: Number of discrete values (int).
-    """
+    """Integer choices from zero up to, but excluding, ``n``."""
 
     def __init__(self, n: int) -> None:
-        """Initialize a Discrete space.
-
-        Args:
-            n: Number of discrete values in the space.
-        """
+        """Store the space parameters without validation or conversion."""
         self.n = n
 
     @property
-    def shape(self) -> tuple:
-        """Get the shape of the space.
-
-        Returns:
-            Empty tuple (scalar space).
-        """
+    def shape(self) -> tuple[()]:
+        """Empty shape for scalar samples."""
         return ()
 
     @property
-    def dtype(self) -> jnp.dtype:
-        """Get the data type of the space.
-
-        Returns:
-            jnp.int32 dtype.
-        """
+    def dtype(self) -> type[jnp.int32]:
+        """Dtype used when sampling."""
         return jnp.int32
 
     def sample(self, rng: Array) -> Array:
-        """Sample uniformly from the discrete space.
-
-        Args:
-            rng: JAX random number generator key.
-
-        Returns:
-            Random integer in range [0, n-1].
-        """
+        """Draw a uniform sample using the supplied random key."""
         return jax.random.randint(rng, (), 0, self.n)

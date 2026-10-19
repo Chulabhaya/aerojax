@@ -94,7 +94,7 @@ class ScriptedOpponent:
         return jnp.ones((self.n_agents, self.action_dim), dtype=bool)
 
     def learner_won(self, state: OpponentState) -> jax.Array:
-        """Strict survivor-count comparison; ties and mutual destruction are losses."""
+        """Whether team 0 has more survivors; evaluate at episode completion for a win."""
         alive = state.state[0]["alive"]
         return jnp.sum(alive[: self.n_agents]) > jnp.sum(alive[self.n_agents :])
 

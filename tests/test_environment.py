@@ -216,3 +216,35 @@ def test_raw_joint_action_api_is_seeded_and_jittable():
     assert_trees_equal(transition, step(state, action, key))
     assert transition[2].shape == transition[3].shape == (4,)
     assert transition[4].shape == ()
+
+
+@pytest.mark.parametrize("privileged", [False, True])
+def test_policy_boundary_avoidance_turns_inward_and_reduces_speed(privileged):
+    env = make_dogfight(2)
+    observation, state = env.reset(jax.random.PRNGKey(3))
+    own = jax.tree.map(lambda x: x[2:], state[0])
+    enemy = jax.tree.map(lambda x: x[:2], state[0])
+    enemy = {**enemy, "x": jnp.full(2, 10.0), "y": jnp.full(2, 10.0)}
+    obs = jnp.zeros_like(observation[2:])
+    obs = obs.at[:, 2:5].set(0.5)
+    policy = HeuristicPolicy(env)
+    action_fn = policy.privileged_action if privileged else policy.observation_action
+
+    @jax.jit
+    def commands(obs):
+        return action_fn(
+            jax.random.PRNGKey(4),
+            obs,
+            jnp.zeros((2, 3)),
+            jnp.int32(0),
+            (own, state[1]),
+            (enemy, state[1]),
+        )
+
+    interior_action = commands(obs)
+    boundary_obs = obs.at[:, 2].set(jnp.array([0.01, 0.99]))
+    boundary_action = commands(boundary_obs)
+    assert bool(jnp.all(boundary_action[:, 1] < interior_action[:, 1]))
+    heading = boundary_action[:, 0] * jnp.pi
+    inward_component = jnp.cos(heading) * jnp.array([1, -1])
+    assert bool(jnp.all(inward_component > 0.95))

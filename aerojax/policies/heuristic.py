@@ -2,7 +2,7 @@
 # Adapted from the Mava AeroJAX adapter, 2026.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Observation-based and privileged scripted flight policies."""
+"""Deterministic tactical controllers for the setpoint flight model."""
 
 import jax
 import jax.numpy as jnp
@@ -10,12 +10,45 @@ import jax.numpy as jnp
 from aerojax.aerojax_env import AeroJAX
 
 
-class HeuristicPolicy:
-    """Scripted controller; pair it with the environment's heuristic flight model.
+def _wrap_to_pi(angle: jax.Array) -> jax.Array:
+    """Wrap angles to [-pi, pi)."""
+    return (angle + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
 
-    ``observation_action`` uses local sensing; ``privileged_action`` can access
-    the full enemy state. Both accept
-    ``(key, observation, spawn_xyz, step, own_state, enemy_state)`` inputs.
+
+def _boundary_repulsion(
+    x: jax.Array, y: jax.Array, z: jax.Array, limits: tuple[float, float, float]
+) -> tuple[jax.Array, jax.Array]:
+    """Return horizontal and vertical repulsion within 15% of arena boundaries.
+
+    Cubic strength is zero away from the boundary, one at the boundary, and can
+    exceed one outside the arena.
+    """
+    lim_x, lim_y, z_max = limits
+    boundary_threshold = 0.15
+
+    def repulsion(distance):
+        normalized_dist = (boundary_threshold - distance) / boundary_threshold
+        linear_repulsion = jnp.maximum(0.0, normalized_dist)
+        return linear_repulsion**3
+
+    x_min = repulsion(x / lim_x)
+    x_max = repulsion((lim_x - x) / lim_x)
+    y_min = repulsion(y / lim_y)
+    y_max = repulsion((lim_y - y) / lim_y)
+    z_min = repulsion(z / z_max)
+    z_max_repulsion = repulsion((z_max - z) / z_max)
+    horizontal = jnp.maximum(jnp.maximum(x_min, x_max), jnp.maximum(y_min, y_max))
+    vertical = jnp.maximum(z_min, z_max_repulsion)
+    return horizontal, vertical
+
+
+class HeuristicPolicy:
+    """Alternate pursuit and flanking, with boundary avoidance.
+
+    Both methods return ``[heading, speed, altitude]`` commands in ``[-1, 1]``.
+    Enable the receiving team's heuristic flight model before applying them.
+    ``key`` and ``home_xyz`` are accepted for a common controller interface but
+    do not affect either policy.
     """
 
     def __init__(self, env: AeroJAX):
@@ -30,25 +63,12 @@ class HeuristicPolicy:
         state_own_team: tuple[dict, dict],
         state_enemy_team: tuple[dict, dict],
     ) -> jax.Array:
-        """Generate coordinated heuristic actions with group tactics.
+        """Choose targets from full enemy positions and alive flags.
 
-        Agents split into groups with different behaviors:
-        - Group 1 (even indices): Aggressive pursuit of nearest enemy
-        - Group 2 (odd indices): Flanking maneuver around enemy positions
-
-        Args:
-        ----
-            key: Random key for stochastic behaviors.
-            obs: Agent observations (N, obs_dim).
-            home_xyz: Spawn positions [x, y, z] in km for each agent (N, 3).
-            t_step: Current timestep.
-            state_own_team: State information for the team using this heuristic.
-            state_enemy_team: State information for the enemy team.
-
-        Returns:
-        -------
-            Actions as [heading, speed, altitude] normalized to [-1,1]^3.
-
+        ``obs`` supplies own positions. Team states are ``(aircraft, map)`` pairs,
+        sliced to each team; ``t_step`` advances the flanking phase. Dead own aircraft
+        receive zero commands. The result has shape ``(team_size, 3)`` and float32
+        dtype.
         """
         dtype = jnp.float32
         num_agents = obs.shape[0]
@@ -71,10 +91,6 @@ class HeuristicPolicy:
 
         # Extract own team alive status
         own_alive = state_own_team[0]["alive"]
-
-        # Helper function to wrap angles to [-pi, pi]
-        def wrap_to_pi(angle):
-            return (angle + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
 
         # Calculate distances to all enemies for each agent
         # Shape: (num_agents, num_enemies)
@@ -103,10 +119,10 @@ class HeuristicPolicy:
         is_group1 = agent_indices % 2 == 0  # Aggressive pursuers
 
         # GROUP 1: Aggressive pursuit - head directly toward nearest enemy
-        pursuit_heading = wrap_to_pi(
+        pursuit_heading = _wrap_to_pi(
             jnp.arctan2(nearest_enemy_y - agent_y, nearest_enemy_x - agent_x)
         )
-        pursuit_speed = jnp.asarray(200.0, dtype=dtype)  # High speed
+        pursuit_speed = jnp.asarray(200.0, dtype=dtype)  # m/s
         pursuit_altitude = nearest_enemy_z + 0.5  # Slight altitude advantage
 
         # GROUP 2: Flanking maneuver - circle widely around enemy centroid
@@ -115,8 +131,8 @@ class HeuristicPolicy:
         # Add large perpendicular offset to create wide circling motion
         # Base offset of π/2 makes them fly perpendicular to centroid, oscillation varies it
         flank_offset = jnp.pi / 2.0 + jnp.pi / 4.0 * jnp.sin(t_step * 0.03)
-        flank_heading = wrap_to_pi(to_centroid_angle + flank_offset)
-        flank_speed = jnp.asarray(180.0, dtype=dtype)  # Moderate speed
+        flank_heading = _wrap_to_pi(to_centroid_angle + flank_offset)
+        flank_speed = jnp.asarray(180.0, dtype=dtype)  # m/s
         # Alternate altitude to create 3D flanking
         flank_altitude = enemy_centroid_z + 1.5 * jnp.cos(t_step * 0.03)
 
@@ -125,51 +141,20 @@ class HeuristicPolicy:
         speed_values = jnp.where(is_group1, pursuit_speed, flank_speed)
         altitude_values = jnp.where(is_group1, pursuit_altitude, flank_altitude)
 
-        # === BOUNDARY AVOIDANCE (HIGHEST PRIORITY) ===
-        # Define boundary threshold - increased for safety margin
-        boundary_threshold = 0.15  # Start avoiding when within 30% of boundary
-
-        # Calculate distances to boundaries (normalized to [0, 1])
-        # Coordinate system is [0, lim_x] x [0, lim_y] x [0, z_max]
-        dist_to_x_min = agent_x / lim_x  # distance from x=0
-        dist_to_x_max = (lim_x - agent_x) / lim_x  # distance from x=lim_x
-        dist_to_y_min = agent_y / lim_y  # distance from y=0
-        dist_to_y_max = (lim_y - agent_y) / lim_y  # distance from y=lim_y
-        dist_to_z_min = agent_z / z_max  # distance from z=0 (ground)
-        dist_to_z_max = (z_max - agent_z) / z_max  # distance from z=z_max (ceiling)
-
-        # Calculate repulsion strength with cubic scaling for very aggressive avoidance
-        # Result: 0 = far from boundary, 1 = at boundary
-        def calc_repulsion(dist_to_boundary: jax.Array) -> jax.Array:
-            normalized_dist = (boundary_threshold - dist_to_boundary) / boundary_threshold
-            linear_repulsion = jnp.maximum(0.0, normalized_dist)
-            # Cubic scaling makes it extremely aggressive near boundaries
-            return linear_repulsion**3
-
-        repulsion_x_min = calc_repulsion(dist_to_x_min)
-        repulsion_x_max = calc_repulsion(dist_to_x_max)
-        repulsion_y_min = calc_repulsion(dist_to_y_min)
-        repulsion_y_max = calc_repulsion(dist_to_y_max)
-        repulsion_z_min = calc_repulsion(dist_to_z_min)
-        repulsion_z_max = calc_repulsion(dist_to_z_max)
-
-        # Find maximum repulsion from any boundary (most critical one)
-        max_horizontal_repulsion = jnp.maximum(
-            jnp.maximum(repulsion_x_min, repulsion_x_max),
-            jnp.maximum(repulsion_y_min, repulsion_y_max),
+        # Blend tactical commands with boundary avoidance.
+        max_horizontal_repulsion, max_vertical_repulsion = _boundary_repulsion(
+            agent_x, agent_y, agent_z, self._env.limits
         )
-        max_vertical_repulsion = jnp.maximum(repulsion_z_min, repulsion_z_max)
 
-        # Calculate direction toward map center (always safe)
+        # Direction toward the horizontal map centre
         center_x, center_y = lim_x * 0.5, lim_y * 0.5  # Map center
-        to_center_heading = wrap_to_pi(jnp.arctan2(center_y - agent_y, center_x - agent_x))
+        to_center_heading = _wrap_to_pi(jnp.arctan2(center_y - agent_y, center_x - agent_x))
 
         # Use exponential scaling for blend weight to make boundary avoidance dominant
-        # Even more aggressive: at 30% from boundary, this should kick in strongly
         blend_weight = 1.0 - jnp.exp(-6.0 * max_horizontal_repulsion)
 
         # Override tactical heading with center-seeking when near boundaries
-        heading_rad = wrap_to_pi(
+        heading_rad = _wrap_to_pi(
             (1.0 - blend_weight) * heading_rad + blend_weight * to_center_heading
         )
 
@@ -198,7 +183,7 @@ class HeuristicPolicy:
         # Pack into action vector
         actions = jnp.stack([heading_norm, speed_norm, altitude_norm], axis=1).astype(dtype)
 
-        # If agent is dead, return zero action (though this shouldn't affect anything)
+        # Mask commands for dead aircraft.
         actions = jnp.where(own_alive[:, None], actions, 0.0)
 
         return actions
@@ -212,27 +197,12 @@ class HeuristicPolicy:
         state_own_team: tuple[dict, dict],
         state_enemy_team: tuple[dict, dict],
     ) -> jax.Array:
-        """Generate coordinated heuristic actions using ONLY observation information.
+        """Choose targets using sensed contacts, falling back to the map centre.
 
-        This version provides a fair comparison to learned policies by only using
-        information available through partial observations (sensor detections).
-        Unlike _heuristic_team_action, this does NOT use privileged state information.
-
-        Key differences from privileged version:
-        - Only sees detected enemies (subject to sensor cone and range limits)
-        - Positions may be stale or incomplete
-        - Must handle cases where no enemies are detected (falls back to flying toward map center)
-        - Uses body-frame relative positions that need transformation
-
-        Args:
-        ----
-            key: Random key for stochastic behaviors.
-            obs: Agent observations (N, obs_dim) containing partial enemy information.
-            t_step: Current timestep.
-
-        Returns:
-        -------
-            Actions as [heading, speed, altitude] normalized to [-1,1]^3.
+        Contact positions are transformed from the ego body frame to world axes.
+        ``t_step`` advances the flanking phase. Both state arguments are unused, so
+        the policy cannot access aircraft hidden from ``obs``. The result has shape
+        ``(team_size, 3)`` and float32 dtype.
         """
         dtype = jnp.float32
         num_agents = obs.shape[0]
@@ -242,7 +212,8 @@ class HeuristicPolicy:
         v_min, v_max = self._env.v_min, self._env.v_max
 
         # Parse observation structure
-        # Each agent observation has: [seen, relative_team, x, y, z, heading, speed, health, type_onehot...]
+        # Each agent observation has: [seen, relative_team, x, y, z, heading, speed, health,
+        # type_onehot...]
         # The first agent (index 0) is always the ego agent itself
         obs_per_agent = 8 + self._env._num_agent_types  # 8 features + one-hot type encoding
         max_agents_in_obs = self._env.max_agent_in_vec_obs
@@ -255,7 +226,7 @@ class HeuristicPolicy:
         ego_heading = obs[:, 5] * jnp.pi  # Absolute heading for ego
 
         # Extract ego agent's attitude for coordinate transformation
-        # These come from the last 4 values of the observation (ego-specific features)
+        # Four ego attitude features follow the aircraft slots, before optional features.
         ego_obs_start = max_agents_in_obs * obs_per_agent
         ego_pitch_norm = obs[:, ego_obs_start + 2]
         ego_roll_norm = obs[:, ego_obs_start + 3]
@@ -331,10 +302,6 @@ class HeuristicPolicy:
         # Mark as valid enemy if seen AND not a teammate
         detected_enemies_mask = seen * (1.0 - is_teammate)  # (num_agents, max_agents-1)
 
-        # Helper function to wrap angles to [-pi, pi]
-        def wrap_to_pi(angle):
-            return (angle + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
-
         # Calculate distances to detected enemies
         dx = detected_enemies_x - ego_x[:, None]
         dy = detected_enemies_y - ego_y[:, None]
@@ -382,15 +349,15 @@ class HeuristicPolicy:
         is_group1 = agent_indices % 2 == 0  # Aggressive pursuers
 
         # GROUP 1: Aggressive pursuit - head directly toward nearest detected enemy
-        pursuit_heading = wrap_to_pi(jnp.arctan2(nearest_enemy_y - ego_y, nearest_enemy_x - ego_x))
-        pursuit_speed = jnp.asarray(200.0, dtype=dtype)  # High speed
+        pursuit_heading = _wrap_to_pi(jnp.arctan2(nearest_enemy_y - ego_y, nearest_enemy_x - ego_x))
+        pursuit_speed = jnp.asarray(200.0, dtype=dtype)  # m/s
         pursuit_altitude = nearest_enemy_z + 0.5  # Slight altitude advantage
 
         # GROUP 2: Flanking maneuver - circle widely around detected enemy centroid
         to_centroid_angle = jnp.arctan2(enemy_centroid_y - ego_y, enemy_centroid_x - ego_x)
         flank_offset = jnp.pi / 2.0 + jnp.pi / 4.0 * jnp.sin(t_step * 0.03)
-        flank_heading = wrap_to_pi(to_centroid_angle + flank_offset)
-        flank_speed = jnp.asarray(180.0, dtype=dtype)  # Moderate speed
+        flank_heading = _wrap_to_pi(to_centroid_angle + flank_offset)
+        flank_speed = jnp.asarray(180.0, dtype=dtype)  # m/s
         flank_altitude = enemy_centroid_z + 1.5 * jnp.cos(t_step * 0.03)
 
         # Combine behaviors based on group membership
@@ -398,43 +365,18 @@ class HeuristicPolicy:
         speed_values = jnp.where(is_group1, pursuit_speed, flank_speed)
         altitude_values = jnp.where(is_group1, pursuit_altitude, flank_altitude)
 
-        # === BOUNDARY AVOIDANCE (HIGHEST PRIORITY) ===
-        boundary_threshold = 0.15
-
-        # Calculate distances to boundaries
-        dist_to_x_min = ego_x / lim_x
-        dist_to_x_max = (lim_x - ego_x) / lim_x
-        dist_to_y_min = ego_y / lim_y
-        dist_to_y_max = (lim_y - ego_y) / lim_y
-        dist_to_z_min = ego_z / z_max
-        dist_to_z_max = (z_max - ego_z) / z_max
-
-        # Calculate repulsion strength
-        def calc_repulsion(dist_to_boundary: jax.Array) -> jax.Array:
-            normalized_dist = (boundary_threshold - dist_to_boundary) / boundary_threshold
-            linear_repulsion = jnp.maximum(0.0, normalized_dist)
-            return linear_repulsion**3
-
-        repulsion_x_min = calc_repulsion(dist_to_x_min)
-        repulsion_x_max = calc_repulsion(dist_to_x_max)
-        repulsion_y_min = calc_repulsion(dist_to_y_min)
-        repulsion_y_max = calc_repulsion(dist_to_y_max)
-        repulsion_z_min = calc_repulsion(dist_to_z_min)
-        repulsion_z_max = calc_repulsion(dist_to_z_max)
-
-        max_horizontal_repulsion = jnp.maximum(
-            jnp.maximum(repulsion_x_min, repulsion_x_max),
-            jnp.maximum(repulsion_y_min, repulsion_y_max),
+        # Blend tactical commands with boundary avoidance.
+        max_horizontal_repulsion, max_vertical_repulsion = _boundary_repulsion(
+            ego_x, ego_y, ego_z, self._env.limits
         )
-        max_vertical_repulsion = jnp.maximum(repulsion_z_min, repulsion_z_max)
 
         # Calculate direction toward map center
         center_x, center_y = lim_x * 0.5, lim_y * 0.5
-        to_center_heading = wrap_to_pi(jnp.arctan2(center_y - ego_y, center_x - ego_x))
+        to_center_heading = _wrap_to_pi(jnp.arctan2(center_y - ego_y, center_x - ego_x))
 
         # Blend tactical heading with boundary avoidance
         blend_weight = 1.0 - jnp.exp(-6.0 * max_horizontal_repulsion)
-        heading_rad = wrap_to_pi(
+        heading_rad = _wrap_to_pi(
             (1.0 - blend_weight) * heading_rad + blend_weight * to_center_heading
         )
 

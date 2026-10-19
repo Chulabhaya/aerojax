@@ -85,8 +85,25 @@ from aerojax import HeuristicPolicy
 
 raw_env = make_dogfight(4)
 raw_env.set_heuristic_model_team1(True)
+observation, raw_state = raw_env.reset(jax.random.PRNGKey(0))
+n = raw_env.n_agents_team0
+own = jax.tree.map(lambda x: x[n:], raw_state[0])
+enemy = jax.tree.map(lambda x: x[:n], raw_state[0])
+spawn_xyz = jnp.stack([own[axis] for axis in ("x", "y", "z")], axis=-1)
 controller = HeuristicPolicy(raw_env)
 policy = jax.jit(controller.observation_action)
+opponent_action = policy(
+    jax.random.PRNGKey(1),
+    observation[n:],
+    spawn_xyz,
+    0,
+    (own, raw_state[1]),
+    (enemy, raw_state[1]),
+)
+joint_action = jnp.concatenate([jnp.zeros((n, 3)), opponent_action])
+observation, raw_state, reward, agent_done, episode_done = raw_env.step(
+    raw_state, joint_action, jax.random.PRNGKey(2)
+)
 ```
 
 `with_heuristic_opponent` handles team slicing, initial positions, random keys,
@@ -98,7 +115,7 @@ policy. This composition requires contiguous, nonempty teams 0 and 1.
 | Property | Behavior |
 | --- | --- |
 | Opponent timing | An action is computed at reset and after each step, then cached for the next transition |
-| Rewards | Kill and win terms, divided by total aircraft count when normalization is enabled; dead aircraft receive zero |
+| Rewards | Kill and win terms, divided by total aircraft count when normalization is enabled; aircraft dead before the transition receive zero |
 | Per-aircraft done | Indicates aircraft death, separately from episode completion |
 | Episode completion | Team elimination, mutual destruction, or horizon |
 | Win | Team 0 has strictly more surviving aircraft than team 1 at episode completion |

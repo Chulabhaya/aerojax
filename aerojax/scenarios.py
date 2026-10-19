@@ -1,9 +1,4 @@
-"""Scenario builder and pre-configured scenarios for AeroJAX environment.
-
-This module provides a flexible ScenarioBuilder class for creating custom
-multi-agent scenarios, as well as a collection of pre-configured scenarios
-for common use cases like hide-and-seek, waypoint following, and team combat.
-"""
+"""Scenario construction and named configurations."""
 
 import copy
 from typing import Any
@@ -11,6 +6,65 @@ from typing import Any
 import jax.numpy as jnp
 
 from aerojax.aerojax_env import AeroJAX
+
+_AGENT_PRESETS = {
+    "default": {
+        "type": 1,
+        "max_health": 1,
+        "range": 1,
+        "damage_range": 1,
+        "idle_reward": 0,
+        "thrust": 1,
+    },
+    "more_health": {
+        "type": 7,
+        "max_health": 3,
+        "range": 1,
+        "damage_range": 1,
+        "idle_reward": 0,
+        "thrust": 1,
+    },
+    "more_range": {
+        "type": 3,
+        "max_health": 0.5,
+        "range": 2,
+        "damage_range": 1,
+        "idle_reward": 0,
+        "thrust": 1,
+    },
+    "faster": {
+        "type": 5,
+        "max_health": 1,
+        "range": 1,
+        "damage_range": 1,
+        "idle_reward": 0,
+        "thrust": 2,
+    },
+    "super": {
+        "type": 6,
+        "max_health": 3,
+        "range": 1,
+        "damage_range": 1,
+        "idle_reward": 0,
+        "thrust": 0.8,
+    },
+    "seeker": {
+        "type": 2,
+        "max_health": 1,
+        "range": 1,
+        "damage_range": 1,
+        "idle_reward": 0,
+        "thrust": 1,
+    },
+    "hider": {
+        "type": 4,
+        "max_health": 1,
+        "range": 1,
+        "damage_range": 0,
+        "idle_reward": 1,
+        "thrust": 1,
+    },
+}
 
 
 def make_dogfight(team_size: int = 8, **kwargs) -> AeroJAX:
@@ -32,26 +86,19 @@ def make_dogfight(team_size: int = 8, **kwargs) -> AeroJAX:
     return builder.make(**({"max_episode_length": 5000} | kwargs))
 
 
-# ============================================================================ #
-# --- Scenario Builder Class --- #
-# ============================================================================ #
+# Scenario Builder Class
 
 
 class ScenarioBuilder:
-    """Builder class for constructing multi-agent scenarios with heterogeneous agents.
+    """Collect aircraft parameters and map settings before constructing AeroJAX.
 
-    This class provides a fluent interface for configuring teams, agent types,
-    and scenario parameters before instantiating a AeroJAX.
-
-    Example:
-        >>> builder = ScenarioBuilder()
-        >>> builder.add_type(team=0, agent_type="default")
-        >>> builder.add_type(team=1, agent_type="faster")
-        >>> env = builder.make()
+    Aircraft retain insertion order. Type IDs are remapped to dense zero-based
+    indices when constructor arguments are generated. Mutator methods return
+    ``None``; call ``make`` to create an environment.
     """
 
     def __init__(self) -> None:
-        """Initialize an empty scenario builder."""
+        """Start with no aircraft and an empty map."""
         self._per_agent_team: list[int] = []
         self._per_agent_type: list[int] = []
         self._per_agent_max_health: list[float] = []
@@ -64,24 +111,14 @@ class ScenarioBuilder:
         self._kwargs: dict[str, Any] = {}
 
     def add_kwarg(self, k: str, v: Any) -> None:
-        """Add a custom keyword argument to pass to AeroJAX constructor.
-
-        Args:
-            k: Keyword argument name.
-            v: Keyword argument value.
-        """
+        """Store a constructor override, applied after generated scenario arguments."""
         self._kwargs[k] = v
 
     def set_map(self, map: str, map_size: tuple[float, float] | None = None) -> None:
-        """Set the map type for the scenario.
+        """Choose a map and optionally set its horizontal extent in kilometres.
 
-        Args:
-            map: Map name. Options: "all", "empty", "two_rooms1", "four_rooms",
-                "center_block".
-            map_size: Optional custom map size as (width, height) tuple in km.
-
-        Raises:
-            ValueError: If unknown map name is specified.
+        Accepted names are ``all``, ``empty``, ``two_rooms1``, ``four_rooms``, and
+        ``center_block``. Omitting ``map_size`` retains any previously set extent.
         """
         if map not in ("all", "empty", "two_rooms1", "four_rooms", "center_block"):
             raise ValueError(f"Unknown map {map}")
@@ -90,16 +127,9 @@ class ScenarioBuilder:
             self._map_size = map_size
 
     def _remap_arbitrary_types_to_contiguous_types(self) -> tuple[list[int], int]:
-        """Remap arbitrary type IDs to contiguous 0..K-1 range.
+        """Map sorted unique type IDs to dense indices and retain the mapping.
 
-        This ensures type IDs are dense and start from 0, which is required
-        for one-hot encoding in observations.
-
-        Returns:
-            Tuple of (remapped_types, num_unique_types).
-
-        Example:
-            [1, 7, 3, 7] -> [0, 2, 1, 2] with 3 unique types
+        For example, ``[1, 7, 3, 7]`` becomes ``[0, 2, 1, 2]`` with three types.
         """
         unique = sorted(set(self._per_agent_type))
         mapping = {old: i for i, old in enumerate(unique)}
@@ -139,120 +169,26 @@ class ScenarioBuilder:
         self._per_agent_idle_reward.append(idle_reward)
 
     def add_type(self, team: int, agent_type: str) -> None:
-        """Add a pre-configured agent type to the scenario.
+        """Append one aircraft using a named parameter preset.
 
-        Args:
-            team: Team ID (0 or 1).
-            agent_type: Agent type name. Options:
-                - "default": Standard balanced agent
-                - "more_health": 3x health, reduced range
-                - "more_range": 2x range, reduced health
-                - "faster": 2x thrust, standard stats
-                - "super": Powerful agent with high health and reduced thrust
-                - "seeker": Standard agent (for hide-and-seek scenarios)
-                - "hider": Cannot deal damage, gets idle reward
-
-        Raises:
-            ValueError: If unknown agent type is specified.
+        ``default`` and ``seeker`` use unit multipliers. ``more_health`` has triple
+        health; ``more_range`` has double sensing range and half health; ``faster``
+        has double thrust; ``super`` has triple health and 0.8 thrust. ``hider`` has
+        zero damage range and an idle reward of one. Types have distinct IDs.
         """
-        if agent_type == "default":
-            self.add(
-                team=team,
-                type=1,
-                max_health=1,
-                range=1,
-                damage_range=1,
-                idle_reward=0,
-                thrust=1,
-            )
-        elif agent_type == "more_health":
-            self.add(
-                team=team,
-                type=7,
-                max_health=3,
-                range=1,
-                damage_range=1,
-                idle_reward=0,
-                thrust=1,
-            )
-        elif agent_type == "more_range":
-            self.add(
-                team=team,
-                type=3,
-                max_health=0.5,
-                range=2,
-                damage_range=1,
-                idle_reward=0,
-                thrust=1,
-            )
-        elif agent_type == "faster":
-            self.add(
-                team=team,
-                type=5,
-                max_health=1,
-                range=1,
-                damage_range=1,
-                idle_reward=0,
-                thrust=2,
-            )
-        elif agent_type == "super":
-            self.add(
-                team=team,
-                type=6,
-                max_health=3,
-                range=1,
-                damage_range=1,
-                idle_reward=0,
-                thrust=0.8,
-            )
-        elif agent_type == "seeker":
-            self.add(
-                team=team,
-                type=2,
-                max_health=1,
-                range=1,
-                damage_range=1,
-                idle_reward=0,
-                thrust=1,
-            )
-        elif agent_type == "hider":
-            self.add(
-                team=team,
-                type=4,
-                max_health=1,
-                range=1,
-                damage_range=0,
-                idle_reward=1,
-                thrust=1,
-            )
-        else:
+        if agent_type not in _AGENT_PRESETS:
             raise ValueError(f"Unknown agent type {agent_type}")
+        self.add(team=team, **_AGENT_PRESETS[agent_type])
 
     def make(self, **kwargs) -> AeroJAX:
-        """Instantiate a AeroJAX based on the configured scenario.
-
-        Args:
-            **kwargs: Additional keyword arguments passed to AeroJAX constructor.
-                These override any conflicting arguments from the scenario config.
-
-        Returns:
-            Configured AeroJAX instance ready for training.
-        """
+        """Construct an environment, applying stored overrides then call-time overrides."""
         scenario_args = self.get_kwargs()
-        for k, v in self._kwargs.items():
-            scenario_args[k] = v
-
-        # Override with make() arguments
-        for k, v in kwargs.items():
-            scenario_args[k] = v
+        scenario_args.update(self._kwargs)
+        scenario_args.update(kwargs)
         return AeroJAX(**scenario_args)
 
     def get_kwargs(self) -> dict[str, Any]:
-        """Get the keyword arguments dictionary for AeroJAX construction.
-
-        Returns:
-            Dictionary of parameters to pass to AeroJAX.__init__().
-        """
+        """Generate constructor arguments without applying stored overrides."""
         remapped_types, num_types = self._remap_arbitrary_types_to_contiguous_types()
 
         kwargs = {
@@ -274,26 +210,12 @@ class ScenarioBuilder:
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "ScenarioBuilder":
-        """Create a ScenarioBuilder from a configuration dictionary.
+        """Build aircraft in team order from a configuration dictionary.
 
-        Args:
-            config: Dictionary with keys:
-                - "team_0": Dict mapping agent_type -> count
-                - "team_1": Dict mapping agent_type -> count
-                - "map": Optional map name
-                - "map_size": Optional (width, height) tuple
-                - "kwargs": Optional dict of additional AeroJAX parameters
-
-        Returns:
-            Configured ScenarioBuilder instance.
-
-        Example:
-            >>> config = {
-            ...     "team_0": {"default": 3, "faster": 2},
-            ...     "team_1": {"default": 5},
-            ...     "map": "empty",
-            ... }
-            >>> builder = ScenarioBuilder.from_config(config)
+        ``team_0`` and ``team_1`` map preset names to counts. Optional ``map`` defaults
+        to ``all``; ``map_size`` sets horizontal extent in kilometres. Entries in
+        ``kwargs`` are stored as constructor overrides and take precedence over the
+        generated map and aircraft arguments.
         """
         builder = cls()
         for agents_type, num in config["team_0"].items():
@@ -312,9 +234,7 @@ class ScenarioBuilder:
         return builder
 
 
-# ============================================================================ #
-# --- Built-in Base Scenarios --- #
-# ============================================================================ #
+# Built-in Base Scenarios
 
 
 _builtin_base_scenarios = {
@@ -474,38 +394,16 @@ _builtin_base_scenarios = {
 }
 
 
-# ============================================================================ #
-# --- Scenario Variant Generators --- #
-# ============================================================================ #
+# Scenario Variant Generators
 
 
 def _make_action_space(scenarios: dict[str, Any]) -> dict[str, Any]:
-    """Generate continuous action space variants of scenarios.
-
-    Args:
-        scenarios: Dictionary of base scenarios.
-
-    Returns:
-        Dictionary with "_cont" suffix variants added.
-    """
-    modified_scenarios = {}
-    for name, scenario in scenarios.items():
-        cont_name = name + "_cont"
-        cont_scenario = copy.deepcopy(scenario)
-        modified_scenarios[cont_name] = cont_scenario
-
-    return modified_scenarios
+    """Copy configurations under names with the ``_cont`` suffix."""
+    return {name + "_cont": copy.deepcopy(scenario) for name, scenario in scenarios.items()}
 
 
 def _make_with_and_without_maps(scenarios: dict[str, Any]) -> dict[str, Any]:
-    """Generate map variants (with obstacles vs empty) of scenarios.
-
-    Args:
-        scenarios: Dictionary of base scenarios.
-
-    Returns:
-        Dictionary with "_maps" and "_void" suffix variants added.
-    """
+    """Copy configurations with ``_maps`` and ``_void`` names and ``maps`` fields."""
     modified_scenarios = {}
     for name, scenario in scenarios.items():
         map_name = name + "_maps"
@@ -522,32 +420,12 @@ def _make_with_and_without_maps(scenarios: dict[str, Any]) -> dict[str, Any]:
 
 
 def _make_obs(scenarios: dict[str, Any]) -> dict[str, Any]:
-    """Generate vector observation variants of scenarios.
-
-    Args:
-        scenarios: Dictionary of base scenarios.
-
-    Returns:
-        Dictionary with "_vec" suffix variants added.
-    """
-    modified_scenarios = {}
-    for name, scenario in scenarios.items():
-        vec_name = name + "_vec"
-        vec_scenario = copy.deepcopy(scenario)
-        modified_scenarios[vec_name] = vec_scenario
-
-    return modified_scenarios
+    """Copy configurations under names with the ``_vec`` suffix."""
+    return {name + "_vec": copy.deepcopy(scenario) for name, scenario in scenarios.items()}
 
 
 def _make_partially_and_fully_observable(scenarios: dict[str, Any]) -> dict[str, Any]:
-    """Generate observability variants (partial vs full) of scenarios.
-
-    Args:
-        scenarios: Dictionary of base scenarios.
-
-    Returns:
-        Dictionary with "_pobs" (partial) and "_fobs" (full) suffix variants.
-    """
+    """Copy configurations with ``_pobs`` and ``_fobs`` observation overrides."""
     modified_scenarios = {}
 
     for name, scenario in scenarios.items():
@@ -574,9 +452,7 @@ def _make_partially_and_fully_observable(scenarios: dict[str, Any]) -> dict[str,
     return modified_scenarios
 
 
-# ============================================================================ #
-# --- Scenario Registry --- #
-# ============================================================================ #
+# Scenario Registry
 
 
 # Generate all scenario variants
@@ -587,13 +463,11 @@ _builtin_scenarios = _make_action_space(
 )
 
 
-# ============================================================================ #
-# --- Public API Functions --- #
-# ============================================================================ #
+# Public API Functions
 
 
 def make_scenario(name: str, **kwargs) -> AeroJAX:
-    """Instantiate a AeroJAX by the name of a built-in scenario.
+    """Instantiate AeroJAX by the name of a built-in scenario.
 
     Args:
         name: Scenario name. Use ``aerojax.list_scenarios()`` to see all
@@ -608,14 +482,15 @@ def make_scenario(name: str, **kwargs) -> AeroJAX:
         ValueError: If scenario name is not found.
 
     Example:
+        >>> import jax
         >>> from aerojax import make_scenario
-        >>> env = make_scenario("identical_2_vs_2_cont_void_vec_pobs")
-        >>> obs, state = env.reset(rng_key)
+        >>> env = make_scenario("identical_2_vs_2_pobs_vec_void_cont")
+        >>> obs, state = env.reset(jax.random.PRNGKey(0))
     """
-    if name not in _builtin_scenarios.keys() and name not in _builtin_base_scenarios:
+    if name not in _builtin_scenarios and name not in _builtin_base_scenarios:
         raise ValueError(f"Scenario {name} not found.")
 
-    if name in _builtin_scenarios.keys():
+    if name in _builtin_scenarios:
         scenario = _builtin_scenarios[name]
     else:
         scenario = _builtin_base_scenarios[name]
@@ -624,22 +499,11 @@ def make_scenario(name: str, **kwargs) -> AeroJAX:
 
 
 def list_scenarios() -> list[str]:
-    """Get list of all available built-in scenario names.
-
-    Returns:
-        List of scenario name strings.
-
-    Example:
-        >>> from aerojax import list_scenarios
-        >>> scenarios = list_scenarios()
-        >>> print(f"Available scenarios: {len(scenarios)}")
-    """
+    """List generated scenario names in registry order."""
     return list(_builtin_scenarios.keys())
 
 
-# ============================================================================ #
-# --- Script Entry Point --- #
-# ============================================================================ #
+# Script Entry Point
 
 
 if __name__ == "__main__":

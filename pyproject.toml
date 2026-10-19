@@ -64,13 +64,6 @@ select = [
 ]
 ignore = []
 
-[tool.ruff.lint.per-file-ignores]
-# Allow descriptive calculations and intermediate results in simulation code.
-"aerojax/aerojax_env.py" = ["E501", "F841"]
-"aerojax/policies/heuristic.py" = ["E501", "F841"]
-"aerojax/builtin_maps.py" = ["B007"]
-"aerojax/scenarios.py" = ["SIM118"]
-
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"

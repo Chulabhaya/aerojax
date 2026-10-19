@@ -1,27 +1,11 @@
-"""Built-in map definitions and utilities for AeroJAX environment.
-
-This module defines the obstacle layouts, spawn positions, and initial headings
-for various tactical scenarios in the AeroJAX environment.
-"""
+"""Obstacle layouts and team spawn regions."""
 
 import jax.numpy as jnp
 from jax import Array
 
-# ============================================================================ #
-# --- Helper Functions --- #
-# ============================================================================ #
-
 
 def flip_start_pos(map: dict[str, Array]) -> dict[str, Array]:
-    """Swap the starting positions and headings of both teams.
-
-    Args:
-        map: Dictionary containing map configuration including start positions
-            and headings for both teams.
-
-    Returns:
-        New map dictionary with team positions and headings swapped.
-    """
+    """Copy a map and swap team XY spawn regions and headings; retain altitudes."""
     map = map.copy()
     map["start_pos_team_a"], map["start_pos_team_b"] = (
         map["start_pos_team_b"],
@@ -32,11 +16,6 @@ def flip_start_pos(map: dict[str, Array]) -> dict[str, Array]:
         map["start_heading_team_a"],
     )
     return map
-
-
-# ============================================================================ #
-# --- Built-in Map Definitions --- #
-# ============================================================================ #
 
 
 _builtin_maps = {}
@@ -109,16 +88,11 @@ _builtin_maps["center_block"] = {
 _builtin_maps["center_block_flipped"] = flip_start_pos(_builtin_maps["center_block"])
 
 
-# ============================================================================ #
-# --- Map Processing Functions --- #
-# ============================================================================ #
-
-
 def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str, Array]:
-    """Get built-in map configurations scaled to specified limits.
+    """Stack selected maps, padding obstacles and scaling horizontal coordinates.
 
-    All maps are defined in a normalized [0, 10] x [0, 10] coordinate system
-    and are scaled to match the specified environment limits.
+    XY coordinates use a [0, 10] reference square and scale to ``limits[:2]``.
+    Spawn altitudes (kilometres) and headings (radians) remain unchanged.
 
     Args:
         maps: Name of map or map set to load. Options:
@@ -157,7 +131,7 @@ def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str,
 
     # --- Pad Maps to Same Size --- #
     # Required for vmapping across different maps
-    max_map_size = max([m["boxes"].shape[0] for m in list_of_maps.values()])
+    max_map_size = max(m["boxes"].shape[0] for m in list_of_maps.values())
     maps_boxes = []
     maps_start_pos_a = []
     maps_start_pos_b = []
@@ -166,7 +140,7 @@ def get_builtin_maps(maps: str, limits: tuple[float, float, float]) -> dict[str,
     maps_heading_a = []
     maps_heading_b = []
 
-    for k, v in list_of_maps.items():
+    for v in list_of_maps.values():
         maps_boxes.append(jnp.pad(v["boxes"], ((0, max_map_size - v["boxes"].shape[0]), (0, 0))))
         maps_start_pos_a.append(v["start_pos_team_a"])
         maps_start_pos_b.append(v["start_pos_team_b"])
